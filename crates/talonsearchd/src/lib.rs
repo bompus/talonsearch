@@ -101,6 +101,37 @@ impl Drop for ConnGuard {
     }
 }
 
+/// Identity of an on-disk physical index incarnation so `--read-only-live` detects when a
+/// directory at the same path was deleted and recreated (e.g., blue/green index reuse).
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct IndexIdentity {
+    #[cfg(unix)]
+    dir_id: (u64, u64),
+    #[cfg(unix)]
+    shm_id: (u64, u64),
+    #[cfg(not(unix))]
+    dir_created: Option<SystemTime>,
+    #[cfg(not(unix))]
+    shm_created: Option<SystemTime>,
+}
+
+impl IndexIdentity {
+    fn of(dir: &Path) -> Option<Self> {
+        let shm_meta = fs::symlink_metadata(dir.join("state.shm")).ok()?;
+        let dir_meta = fs::symlink_metadata(dir).ok()?;
+        Some(Self {
+            #[cfg(unix)]
+            dir_id: (dir_meta.dev(), dir_meta.ino()),
+            #[cfg(unix)]
+            shm_id: (shm_meta.dev(), shm_meta.ino()),
+            #[cfg(not(unix))]
+            dir_created: dir_meta.created().ok(),
+            #[cfg(not(unix))]
+            shm_created: shm_meta.created().ok(),
+        })
+    }
+}
+
 /// An open index and how long its searches took.
 pub(crate) struct Served {
     engine: Arc<TalonEngine>,
@@ -109,6 +140,8 @@ pub(crate) struct Served {
     source: Option<String>,
     /// What `TalonEngine::version` was, and since when.
     written: Mutex<((u64, u64), Instant)>,
+    /// On-disk incarnation identity recorded when opened in `--read-only-live` mode.
+    identity: Option<IndexIdentity>,
     /// Number of in-flight requests currently operating on this index so `delete` waits for them
     /// to finish before closing the engine and removing its files.
     inflight: Mutex<usize>,
@@ -160,12 +193,21 @@ impl Served {
     }
 
     fn with(engine: Arc<TalonEngine>, source: Option<String>) -> Arc<Self> {
+        Self::with_identity(engine, source, None)
+    }
+
+    fn with_identity(
+        engine: Arc<TalonEngine>,
+        source: Option<String>,
+        identity: Option<IndexIdentity>,
+    ) -> Arc<Self> {
         let written = Mutex::new((engine.version(), Instant::now()));
         Arc::new(Self {
             engine,
             times: SearchTimes::default(),
             source,
             written,
+            identity,
             inflight: Mutex::new(0),
             drained: Condvar::new(),
         })
@@ -248,12 +290,35 @@ fn has_physical_dir(data_dir: &Path, name: &str) -> bool {
     is_valid_index_name(name) && data_dir.join(name).join("manifest.json").exists()
 }
 
-/// Acquires an OS-level exclusive advisory lock on `<data_dir>/aliases.lock` so concurrent
-/// writable processes serialize read-modify-write transactions on `aliases.json`.
-fn lock_aliases_exclusive(data_dir: &Path) -> std::io::Result<fs::File> {
-    let lock = open_or_create(&data_dir.join(ALIASES_LOCK))?;
-    lock.lock()?;
-    Ok(lock)
+/// Opens a physical index in `--read-only-live` mode while capturing its on-disk incarnation
+/// identity so later catalog refreshes detect delete-and-recreate reuse at the same path.
+fn open_read_only_served(path: &Path) -> std::io::Result<Arc<Served>> {
+    let before = IndexIdentity::of(path);
+    let eng = TalonEngine::open_read_only_live(path)?;
+    let after = IndexIdentity::of(path);
+    let (eng, identity) = if before == after {
+        (eng, before)
+    } else {
+        (TalonEngine::open_read_only_live(path)?, after)
+    };
+    Ok(Served::with_identity(Arc::new(eng), None, identity))
+}
+
+/// Fails with `AlreadyExists` if `name` is already used by a persisted alias in `data_dir/aliases.json`.
+/// Used by CLI entry points (`talonsearch serve`, `import`, `sync`) before creating a fresh physical
+/// index directory so a configured physical index can never silently take over a persisted alias.
+pub fn check_alias_collision(data_dir: &Path, name: &str) -> std::io::Result<()> {
+    let aliases = read_raw_aliases(data_dir)?;
+    if let Some(target) = aliases.get(name) {
+        return Err(std::io::Error::new(
+            ErrorKind::AlreadyExists,
+            format!(
+                "index '{name}' collides with persisted alias '{name}' -> '{target}' in '{}'; delete the alias (`DELETE /aliases/{name}`) or rename the index",
+                data_dir.join(ALIASES_FILE).display()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Reads the raw JSON object stored in `<data_dir>/aliases.json` (or empty map when missing).
@@ -272,14 +337,15 @@ fn read_raw_aliases(data_dir: &Path) -> std::io::Result<BTreeMap<String, String>
     })
 }
 
-fn filter_aliases(
+fn load_aliases(
     data_dir: &Path,
-    parsed: &BTreeMap<String, String>,
     indexes: &FxHashMap<String, Arc<Served>>,
     damaged: &FxHashMap<String, String>,
     outdated: &BTreeMap<String, Outdated>,
     unavailable: &FxHashMap<String, String>,
-) -> BTreeMap<String, String> {
+    reject_collisions: bool,
+) -> std::io::Result<BTreeMap<String, String>> {
+    let parsed = read_raw_aliases(data_dir)?;
     let is_physical = |name: &str| {
         indexes.contains_key(name)
             || damaged.contains_key(name)
@@ -288,7 +354,7 @@ fn filter_aliases(
             || has_physical_dir(data_dir, name)
     };
     let mut aliases = BTreeMap::new();
-    for (alias, target) in parsed {
+    for (alias, target) in &parsed {
         if !is_valid_index_name(alias) || !is_valid_index_name(target) {
             talonsearch_core::log!(
                 "talonsearchd: skipping invalid alias entry '{alias}' -> '{target}' in {ALIASES_FILE}"
@@ -296,9 +362,13 @@ fn filter_aliases(
             continue;
         }
         if is_physical(alias) {
-            talonsearch_core::log!(
-                "talonsearchd: skipping alias '{alias}' -> '{target}': a physical index named '{alias}' already exists"
+            let msg = format!(
+                "persisted alias '{alias}' -> '{target}' collides with physical index '{alias}'; remove the conflicting alias or rename the physical index"
             );
+            if reject_collisions {
+                return Err(std::io::Error::new(ErrorKind::AlreadyExists, msg));
+            }
+            talonsearch_core::log!("talonsearchd: {msg}");
             continue;
         }
         if parsed.contains_key(target) {
@@ -315,18 +385,7 @@ fn filter_aliases(
         }
         aliases.insert(alias.clone(), target.clone());
     }
-    aliases
-}
-
-fn load_aliases(
-    data_dir: &Path,
-    indexes: &FxHashMap<String, Arc<Served>>,
-    damaged: &FxHashMap<String, String>,
-    outdated: &BTreeMap<String, Outdated>,
-    unavailable: &FxHashMap<String, String>,
-) -> std::io::Result<BTreeMap<String, String>> {
-    let parsed = read_raw_aliases(data_dir)?;
-    Ok(filter_aliases(data_dir, &parsed, indexes, damaged, outdated, unavailable))
+    Ok(aliases)
 }
 
 /// Atomically replaces `<data_dir>/aliases.json` via temp file + `sync_data` + `rename`.
@@ -399,6 +458,9 @@ struct IndexRegistry {
     data_dir: PathBuf,
     allow_local_import: bool,
     read_only_live: bool,
+    /// Exclusive OS lock held for the lifetime of a writable daemon so only one writable
+    /// `talonsearchd` owns a `data_dir` at a time (`None` in `--read-only-live` mode).
+    _writer_lock: Option<fs::File>,
     managed: Vec<ManagedIndex>,
     cors_origin: Option<String>,
     /// For TCP. No browser reaches a Unix socket.
@@ -411,6 +473,9 @@ struct IndexRegistry {
     unavailable: Mutex<FxHashMap<String, String>>,
     /// Last observed `aliases.json` + `data_dir` metadata in `--read-only-live` mode.
     live_stamp: Mutex<Option<LiveStamp>>,
+    /// Valid-named subdirectories seen in `data_dir` without a `manifest.json` yet (e.g. in-progress
+    /// index builds) so `--read-only-live` discovers them as soon as `manifest.json` appears.
+    pending_dirs: Mutex<FxHashSet<String>>,
     /// Active sync sessions pinned to `(requested_name, canonical_physical_name)` so an alias swap
     /// mid-sync never strands subsequent batches, commit, or abort calls.
     syncs: Mutex<FxHashMap<String, (String, String)>>,
@@ -481,10 +546,29 @@ impl IndexRegistry {
         slow: SlowLog,
     ) -> std::io::Result<Self> {
         fs::create_dir_all(&data_dir)?;
+        let writer_lock = if read_only_live {
+            None
+        } else {
+            let lock = open_or_create(&data_dir.join(ALIASES_LOCK))?;
+            match lock.try_lock() {
+                Ok(()) => Some(lock),
+                Err(fs::TryLockError::WouldBlock) => {
+                    return Err(std::io::Error::new(
+                        ErrorKind::WouldBlock,
+                        format!(
+                            "data directory '{}' is already open by another writable talonsearchd process; use --read-only-live for concurrent readers",
+                            data_dir.display()
+                        ),
+                    ));
+                }
+                Err(fs::TryLockError::Error(e)) => return Err(e),
+            }
+        };
         let mut map: FxHashMap<String, Arc<Served>> = FxHashMap::default();
         let mut damaged = FxHashMap::default();
         let mut outdated = BTreeMap::new();
         let mut unavailable = FxHashMap::default();
+        let mut pending_dirs = FxHashSet::default();
         for m in &managed {
             let is_twice = Served::managed(m).map_or_else(
                 || outdated.insert(m.name.clone(), Outdated::Upgrading).is_some(),
@@ -500,52 +584,63 @@ impl IndexRegistry {
         for entry in fs::read_dir(&data_dir)? {
             let entry = entry?;
             let path = entry.path();
-            if path.is_dir() && path.join("manifest.json").exists() {
-                if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
-                    let is_known = map.contains_key(name) || outdated.contains_key(name);
-                    if is_known || !is_valid_index_name(name) {
-                        continue;
+            if path.is_dir() {
+                let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if !is_valid_index_name(name) {
+                    continue;
+                }
+                if !path.join("manifest.json").exists() {
+                    if read_only_live {
+                        pending_dirs.insert(name.to_owned());
                     }
-                    if TalonEngine::is_outdated(&path).unwrap_or(false) {
-                        let why = if read_only_live {
-                            talonsearch_core::log!(
-                                "talonsearchd: index '{name}' was made by an earlier version, and this server only reads. The program that writes it has to build it again, or `talonsearch upgrade {}`; it can be searched here after that",
-                                talonsearch_core::quoted(&path)
-                            );
-                            Outdated::WaitsForWriter
-                        } else {
-                            Outdated::Upgrading
-                        };
-                        outdated.insert(name.to_owned(), why);
-                        continue;
-                    }
-                    let res = if read_only_live {
-                        TalonEngine::open_read_only_live(&path)
+                    continue;
+                }
+                let is_known = map.contains_key(name) || outdated.contains_key(name);
+                if is_known {
+                    continue;
+                }
+                if TalonEngine::is_outdated(&path).unwrap_or(false) {
+                    let why = if read_only_live {
+                        talonsearch_core::log!(
+                            "talonsearchd: index '{name}' was made by an earlier version, and this server only reads. The program that writes it has to build it again, or `talonsearch upgrade {}`; it can be searched here after that",
+                            talonsearch_core::quoted(&path)
+                        );
+                        Outdated::WaitsForWriter
                     } else {
-                        TalonEngine::open(&path)
+                        Outdated::Upgrading
                     };
-                    match res {
-                        Ok(eng) => {
-                            map.insert(name.to_owned(), Served::new(Arc::new(eng)));
-                        }
-                        Err(e) => {
-                            talonsearch_core::log!("talonsearchd: skipping index '{name}': {e}");
-                            if is_damaged(&e) {
-                                damaged.insert(name.to_owned(), e.to_string());
-                            } else {
-                                unavailable.insert(name.to_owned(), e.to_string());
-                            }
+                    outdated.insert(name.to_owned(), why);
+                    continue;
+                }
+                let res = if read_only_live {
+                    open_read_only_served(&path)
+                } else {
+                    TalonEngine::open(&path).map(|eng| Served::new(Arc::new(eng)))
+                };
+                match res {
+                    Ok(served) => {
+                        map.insert(name.to_owned(), served);
+                    }
+                    Err(e) => {
+                        talonsearch_core::log!("talonsearchd: skipping index '{name}': {e}");
+                        if is_damaged(&e) {
+                            damaged.insert(name.to_owned(), e.to_string());
+                        } else {
+                            unavailable.insert(name.to_owned(), e.to_string());
                         }
                     }
                 }
             }
         }
-        let aliases = load_aliases(&data_dir, &map, &damaged, &outdated, &unavailable)?;
+        let aliases = load_aliases(&data_dir, &map, &damaged, &outdated, &unavailable, true)?;
         let live_stamp = read_only_live.then(|| LiveStamp::read(&data_dir));
         Ok(Self {
             data_dir,
             allow_local_import,
             read_only_live,
+            _writer_lock: writer_lock,
             managed,
             cors_origin,
             sites: Sites::default(),
@@ -554,6 +649,7 @@ impl IndexRegistry {
             outdated: Mutex::new(outdated),
             unavailable: Mutex::new(unavailable),
             live_stamp: Mutex::new(live_stamp),
+            pending_dirs: Mutex::new(pending_dirs),
             syncs: Mutex::new(FxHashMap::default()),
             several: SearchTimes::default(),
             slow,
@@ -684,15 +780,41 @@ impl IndexRegistry {
         Some((target.to_owned(), cat.indexes.get(target).cloned()?))
     }
 
-    /// Returns the canonical physical index pinned to `sync_id` when the caller names either the
-    /// originally requested name (alias or physical) or the canonical physical index itself.
-    fn sync_target(&self, requested_or_physical: &str, sync_id: &str) -> Option<String> {
+    /// Resolves a sync token for `requested_or_physical`, distinguishing a matching pin from a
+    /// known token presented on an unrelated index.
+    fn sync_route(&self, requested_or_physical: &str, sync_id: &str) -> SyncRoute {
         let syncs = self.syncs.lock();
-        let (requested, physical) = syncs.get(sync_id)?;
+        let Some((requested, physical)) = syncs.get(sync_id) else {
+            return SyncRoute::Unknown;
+        };
         if requested_or_physical == requested || requested_or_physical == physical {
-            Some(physical.clone())
+            SyncRoute::Pinned(physical.clone())
         } else {
-            None
+            SyncRoute::WrongIndex
+        }
+    }
+
+    /// Removes `sync_id` only if it is owned by `owner_physical`, so a failed commit/abort on an
+    /// unrelated index can never erase another index's active sync pin.
+    fn remove_sync_pin(&self, sync_id: &str, owner_physical: &str) {
+        let mut syncs = self.syncs.lock();
+        if syncs.get(sync_id).is_some_and(|(_, phys)| phys == owner_physical) {
+            syncs.remove(sync_id);
+        }
+    }
+
+    /// Revalidates `unavailable` for `name`: if its physical directory no longer exists on disk,
+    /// clears the stale entry so the name can be reused without restarting the daemon.
+    fn is_unavailable_on_disk(&self, name: &str) -> bool {
+        let mut unavailable = self.unavailable.lock();
+        if !unavailable.contains_key(name) {
+            return false;
+        }
+        if has_physical_dir(&self.data_dir, name) {
+            true
+        } else {
+            unavailable.remove(name);
+            false
         }
     }
 
@@ -704,32 +826,66 @@ impl IndexRegistry {
         talonsearch_core::sync_dir(&self.data_dir)
     }
 
-    /// In `--read-only-live` mode, reloads `aliases.json` and opens/drops physical indexes when
-    /// another writer process has created/deleted indexes or updated aliases on disk.
-    pub(crate) fn refresh_read_only_live(&self, target_hint: Option<&str>) {
+    /// In `--read-only-live` mode, reloads `aliases.json` and opens/reopens/drops physical indexes
+    /// when another writer process has created, replaced, or deleted indexes or updated aliases.
+    pub(crate) fn refresh_read_only_live(&self, target_hints: &[&str]) {
         if !self.read_only_live {
             return;
         }
         let stamp = LiveStamp::read(&self.data_dir);
         let mut needs_refresh = self.live_stamp.lock().as_ref() != Some(&stamp);
         if !needs_refresh {
+            let pending = self.pending_dirs.lock();
+            needs_refresh = pending.iter().any(|name| {
+                let dir = self.data_dir.join(name);
+                !dir.is_dir() || dir.join("manifest.json").exists()
+            });
+        }
+        if !needs_refresh {
             let cat = self.catalog.load();
-            if let Some(hint) = target_hint {
-                let resolved = cat.resolve_name(hint);
-                if cat.indexes.contains_key(resolved) {
-                    if !self.is_managed(resolved) && !has_physical_dir(&self.data_dir, resolved) {
-                        needs_refresh = true;
-                    }
-                } else if has_physical_dir(&self.data_dir, resolved)
-                    || has_physical_dir(&self.data_dir, hint)
-                {
-                    needs_refresh = true;
-                }
+            let outdated = self.outdated.lock();
+            let index_changed = |name: &str, served: &Arc<Served>| {
+                !self.is_managed(name)
+                    && (!has_physical_dir(&self.data_dir, name)
+                        || served.identity != IndexIdentity::of(&self.data_dir.join(name)))
+            };
+            if target_hints.is_empty() {
+                needs_refresh =
+                    cat.indexes.iter().any(|(name, served)| index_changed(name, served));
             } else {
-                needs_refresh = cat
-                    .indexes
-                    .keys()
-                    .any(|name| !self.is_managed(name) && !has_physical_dir(&self.data_dir, name));
+                for &hint in target_hints {
+                    let resolved = cat.resolve_name(hint);
+                    if let Some(served) = cat.indexes.get(resolved) {
+                        if index_changed(resolved, served) {
+                            needs_refresh = true;
+                            break;
+                        }
+                    } else {
+                        let candidate = if has_physical_dir(&self.data_dir, resolved) {
+                            Some(resolved)
+                        } else if has_physical_dir(&self.data_dir, hint) {
+                            Some(hint)
+                        } else {
+                            None
+                        };
+                        if let Some(name) = candidate {
+                            let dir = self.data_dir.join(name);
+                            // Outdated indexes are polled by `bring_in_outdated`; only refresh
+                            // once the writer has placed both a current manifest and `state.shm`.
+                            if outdated.contains_key(name) {
+                                if !TalonEngine::is_outdated(&dir).unwrap_or(true)
+                                    && dir.join("state.shm").exists()
+                                {
+                                    needs_refresh = true;
+                                    break;
+                                }
+                            } else {
+                                needs_refresh = true;
+                                break;
+                            }
+                        }
+                    }
+                }
             }
         }
         if !needs_refresh {
@@ -742,14 +898,22 @@ impl IndexRegistry {
             return;
         };
         let mut disk_names: FxHashSet<String> = FxHashSet::default();
+        let mut pending: FxHashSet<String> = FxHashSet::default();
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.is_dir() && path.join("manifest.json").exists() {
-                if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
-                    if is_valid_index_name(name) {
-                        disk_names.insert(name.to_owned());
-                    }
-                }
+            if !path.is_dir() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if !is_valid_index_name(name) {
+                continue;
+            }
+            if path.join("manifest.json").exists() {
+                disk_names.insert(name.to_owned());
+            } else {
+                pending.insert(name.to_owned());
             }
         }
 
@@ -758,7 +922,11 @@ impl IndexRegistry {
         let mut outdated = self.outdated.lock();
         let mut unavailable = self.unavailable.lock();
 
-        next.indexes.retain(|name, _| self.is_managed(name) || disk_names.contains(name));
+        next.indexes.retain(|name, served| {
+            self.is_managed(name)
+                || (disk_names.contains(name)
+                    && served.identity == IndexIdentity::of(&self.data_dir.join(name)))
+        });
         damaged.retain(|name, _| disk_names.contains(name));
         outdated.retain(|name, _| self.is_managed(name) || disk_names.contains(name));
         unavailable.retain(|name, _| disk_names.contains(name));
@@ -774,14 +942,19 @@ impl IndexRegistry {
                 unavailable.remove(name);
                 continue;
             }
-            match TalonEngine::open_read_only_live(&path) {
-                Ok(eng) => {
-                    next.indexes.insert(name.clone(), Served::new(Arc::new(eng)));
+            match open_read_only_served(&path) {
+                Ok(served) => {
+                    next.indexes.insert(name.clone(), served);
                     damaged.remove(name);
                     outdated.remove(name);
                     unavailable.remove(name);
                 }
                 Err(e) => {
+                    if outdated.contains_key(name) {
+                        // Keep reporting `index_outdated` while `bring_in_outdated` waits for
+                        // the writer to finish putting `state.shm` and segment files in place.
+                        continue;
+                    }
                     if is_damaged(&e) {
                         damaged.insert(name.clone(), e.to_string());
                         unavailable.remove(name);
@@ -792,11 +965,13 @@ impl IndexRegistry {
             }
         }
 
-        match load_aliases(&self.data_dir, &next.indexes, &damaged, &outdated, &unavailable) {
+        match load_aliases(&self.data_dir, &next.indexes, &damaged, &outdated, &unavailable, false)
+        {
             Ok(loaded) => next.aliases = loaded,
             Err(e) => talonsearch_core::log!("talonsearchd: failed to reload {ALIASES_FILE}: {e}"),
         }
         drop((damaged, outdated, unavailable));
+        *self.pending_dirs.lock() = pending;
         self.catalog.store(Arc::new(next));
         *self.live_stamp.lock() = Some(stamp);
     }
@@ -807,13 +982,19 @@ impl IndexRegistry {
             write_json_err(out, INDEX_DAMAGED, &format!("index '{name}' cannot be opened: {why}"));
             return ("500 Internal Server Error", None);
         }
-        if let Some(why) = self.unavailable.lock().get(name) {
-            write_json_err(
-                out,
-                "index_unavailable",
-                &format!("index '{name}' is currently unavailable: {why}"),
-            );
-            return ("503 Service Unavailable", None);
+        {
+            let mut unavailable = self.unavailable.lock();
+            if let Some(why) = unavailable.get(name).cloned() {
+                if has_physical_dir(&self.data_dir, name) {
+                    write_json_err(
+                        out,
+                        "index_unavailable",
+                        &format!("index '{name}' is currently unavailable: {why}"),
+                    );
+                    return ("503 Service Unavailable", None);
+                }
+                unavailable.remove(name);
+            }
         }
         let outdated = self.outdated.lock().get(name).copied();
         // It may have come in since.
@@ -903,13 +1084,13 @@ impl IndexRegistry {
             if TalonEngine::is_outdated(&dir)? {
                 return Ok(None);
             }
-            TalonEngine::open_read_only_live(&dir)
+            open_read_only_served(&dir)
         } else {
             let who = format!("talonsearchd: index '{name}'");
-            talonsearch_core::open_upgraded_aloud(&dir, &who)
+            talonsearch_core::open_upgraded_aloud(&dir, &who).map(|eng| Served::new(Arc::new(eng)))
         };
         match opened {
-            Ok(engine) => Ok(Some(Served::new(Arc::new(engine)))),
+            Ok(served) => Ok(Some(served)),
             // `talonsearch upgrade` may be at it.
             Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(None),
             Err(e) => Err(e),
@@ -939,12 +1120,8 @@ impl IndexRegistry {
             ));
         }
         let _guard = self.mutate_lock.lock();
-        let _alias_lock = lock_aliases_exclusive(&self.data_dir)
-            .map_err(|e| ("500 Internal Server Error", "alias_lock_failed", e.to_string()))?;
-        let disk_aliases = read_raw_aliases(&self.data_dir)
-            .map_err(|e| ("500 Internal Server Error", "alias_read_failed", e.to_string()))?;
         let cur = self.catalog.load();
-        if cur.aliases.contains_key(name) || disk_aliases.contains_key(name) {
+        if cur.aliases.contains_key(name) {
             return Err((
                 "409 Conflict",
                 "alias_exists",
@@ -955,7 +1132,7 @@ impl IndexRegistry {
         }
         if cur.indexes.contains_key(name)
             || self.outdated.lock().contains_key(name)
-            || self.unavailable.lock().contains_key(name)
+            || self.is_unavailable_on_disk(name)
             || has_physical_dir(&self.data_dir, name)
         {
             return Err((
@@ -1017,15 +1194,11 @@ impl IndexRegistry {
             ));
         }
         let _guard = self.mutate_lock.lock();
-        let _alias_lock = lock_aliases_exclusive(&self.data_dir)
-            .map_err(|e| ("500 Internal Server Error", "alias_lock_failed", e.to_string()))?;
-        let mut disk_aliases = read_raw_aliases(&self.data_dir)
-            .map_err(|e| ("500 Internal Server Error", "alias_read_failed", e.to_string()))?;
         let cur = self.catalog.load();
         if cur.indexes.contains_key(alias)
             || self.outdated.lock().contains_key(alias)
             || self.damaged.lock().contains_key(alias)
-            || self.unavailable.lock().contains_key(alias)
+            || self.is_unavailable_on_disk(alias)
             || has_physical_dir(&self.data_dir, alias)
         {
             return Err((
@@ -1034,7 +1207,7 @@ impl IndexRegistry {
                 format!("cannot create alias '{alias}': an index with that name already exists"),
             ));
         }
-        if cur.aliases.contains_key(target) || disk_aliases.contains_key(target) {
+        if cur.aliases.contains_key(target) {
             return Err((
                 "400 Bad Request",
                 "chained_alias",
@@ -1051,7 +1224,8 @@ impl IndexRegistry {
                     format!("index '{target}' cannot be opened: {why}"),
                 ));
             }
-            if let Some(why) = self.unavailable.lock().get(target) {
+            if self.is_unavailable_on_disk(target) {
+                let why = self.unavailable.lock().get(target).cloned().unwrap_or_default();
                 return Err((
                     "503 Service Unavailable",
                     "index_unavailable",
@@ -1086,20 +1260,10 @@ impl IndexRegistry {
                 format!("index '{target}' not found"),
             ));
         }
-        let previous = disk_aliases
-            .insert(alias.to_owned(), target.to_owned())
-            .or_else(|| cur.aliases.get(alias).cloned());
-        replace_aliases_file(&self.data_dir, &disk_aliases)
-            .map_err(|e| ("500 Internal Server Error", "alias_persist_failed", e.to_string()))?;
         let mut next = (**cur).clone();
-        next.aliases = filter_aliases(
-            &self.data_dir,
-            &disk_aliases,
-            &next.indexes,
-            &self.damaged.lock(),
-            &self.outdated.lock(),
-            &self.unavailable.lock(),
-        );
+        let previous = next.aliases.insert(alias.to_owned(), target.to_owned());
+        replace_aliases_file(&self.data_dir, &next.aliases)
+            .map_err(|e| ("500 Internal Server Error", "alias_persist_failed", e.to_string()))?;
         // Rename has already committed on disk; publish in memory before syncing the directory so
         // live lookups and deletion guards stay consistent with disk even if directory fsync fails.
         self.catalog.store(Arc::new(next));
@@ -1118,26 +1282,14 @@ impl IndexRegistry {
             ));
         }
         let _guard = self.mutate_lock.lock();
-        let _alias_lock = lock_aliases_exclusive(&self.data_dir)
-            .map_err(|e| ("500 Internal Server Error", "alias_lock_failed", e.to_string()))?;
-        let mut disk_aliases = read_raw_aliases(&self.data_dir)
-            .map_err(|e| ("500 Internal Server Error", "alias_read_failed", e.to_string()))?;
         let cur = self.catalog.load();
-        if !disk_aliases.contains_key(alias) && !cur.aliases.contains_key(alias) {
+        if !cur.aliases.contains_key(alias) {
             return Err(("404 Not Found", "alias_not_found", format!("alias '{alias}' not found")));
         }
-        disk_aliases.remove(alias);
-        replace_aliases_file(&self.data_dir, &disk_aliases)
-            .map_err(|e| ("500 Internal Server Error", "alias_persist_failed", e.to_string()))?;
         let mut next = (**cur).clone();
-        next.aliases = filter_aliases(
-            &self.data_dir,
-            &disk_aliases,
-            &next.indexes,
-            &self.damaged.lock(),
-            &self.outdated.lock(),
-            &self.unavailable.lock(),
-        );
+        next.aliases.remove(alias);
+        replace_aliases_file(&self.data_dir, &next.aliases)
+            .map_err(|e| ("500 Internal Server Error", "alias_persist_failed", e.to_string()))?;
         self.catalog.store(Arc::new(next));
         self.sync_aliases_dir()
             .map_err(|e| ("500 Internal Server Error", "alias_persist_failed", e.to_string()))?;
@@ -1152,10 +1304,8 @@ impl IndexRegistry {
             )));
         }
         let _guard = self.mutate_lock.lock();
-        let alias_lock = lock_aliases_exclusive(&self.data_dir)?;
-        let disk_aliases = read_raw_aliases(&self.data_dir)?;
         let cur = self.catalog.load();
-        if cur.aliases.contains_key(name) || disk_aliases.contains_key(name) {
+        if cur.aliases.contains_key(name) {
             return Err(DeleteError::Conflict(
                 "is_alias",
                 format!(
@@ -1163,13 +1313,11 @@ impl IndexRegistry {
                 ),
             ));
         }
-        let mut referencing: Vec<&str> = disk_aliases
+        let referencing: Vec<&str> = cur
+            .aliases
             .iter()
-            .chain(cur.aliases.iter())
             .filter_map(|(alias, target)| (target == name).then_some(alias.as_str()))
             .collect();
-        referencing.sort_unstable();
-        referencing.dedup();
         if !referencing.is_empty() {
             return Err(DeleteError::Conflict(
                 "index_has_aliases",
@@ -1207,9 +1355,8 @@ impl IndexRegistry {
         let old = next.indexes.remove(name);
         self.catalog.store(Arc::new(next));
         self.syncs.lock().retain(|_, (_, phys)| phys != name);
-        drop(alias_lock);
-        // Wait for any in-flight operations that already resolved this index to finish before
-        // closing the engine and removing its files from disk.
+        // Wait for any in-flight operations (including announced sync batches) that already
+        // resolved this index to finish before closing the engine and removing its files from disk.
         if let Some(eng) = old {
             eng.wait_drained();
             eng.close();
@@ -1224,6 +1371,20 @@ impl IndexRegistry {
         self.unavailable.lock().remove(name);
         Ok(true)
     }
+}
+
+enum SyncRoute {
+    Pinned(String),
+    WrongIndex,
+    Unknown,
+}
+
+/// Admitted sync batch carrying the resolved canonical engine and its [`InFlight`] guard from
+/// pre-body announcement through dispatch so deleting the former alias target waits for the batch.
+struct AdmittedBatch {
+    physical: String,
+    eng: InFlight,
+    _arriving: ArrivingBatch,
 }
 
 /// Index names are 1-64 ASCII letters, digits, `-` or `_`.
@@ -1613,32 +1774,35 @@ fn dispatch_heterogeneous_msearch(
             }
         }
     }
-    let map = reg.indexes.load();
+    let hint_refs: Vec<&str> = item_names.iter().map(String::as_str).collect();
+    reg.refresh_read_only_live(&hint_refs);
+    let cat = reg.catalog.load();
     let mut slots: FxHashMap<String, usize> = FxHashMap::default();
-    let mut resolved: Vec<(String, Arc<Served>, Arc<DocMapper>)> = Vec::new();
+    let mut resolved: Vec<(String, InFlight, Arc<DocMapper>)> = Vec::new();
     let mut item_slots = Vec::with_capacity(raw_reqs.len());
     for name in item_names {
-        if let Some(&slot) = slots.get(&name) {
+        let target = cat.resolve_name(&name);
+        if let Some(&slot) = slots.get(target) {
             item_slots.push(slot);
             continue;
         }
-        let Some(eng) = map.get(&name) else {
-            return reg.write_missing(json_buf, &name, "");
+        let Some(eng) = cat.indexes.get(target) else {
+            return reg.write_missing(json_buf, target, "");
         };
         if eng.is_filling() {
             write_json_err(
                 json_buf,
                 "index_filling",
                 &format!(
-                    "index '{name}' has not been filled from its database yet; try again later"
+                    "index '{target}' has not been filled from its database yet; try again later"
                 ),
             );
             return ("503 Service Unavailable", None);
         }
         let slot = resolved.len();
         let mapper = mapper_for(eng.mapper(), js_numbers);
-        slots.insert(name.clone(), slot);
-        resolved.push((name, Arc::clone(eng), mapper));
+        slots.insert(target.to_owned(), slot);
+        resolved.push((target.to_owned(), InFlight::enter(Arc::clone(eng)), mapper));
         item_slots.push(slot);
     }
     let deadline = Some(reg.deadline());
@@ -2949,13 +3113,14 @@ fn serve_one_http_request(
         }
         place.come_back();
 
-        let (status, extra_hdr) = dispatch_http(
+        let (status, extra_hdr) = dispatch_http_with_admitted(
             method,
             path_only,
             query_str,
             &s.body,
             (js_numbers, accepted),
             reg,
+            arriving.as_ref(),
             &mut s.json_buf,
             &mut s.ids,
         );
@@ -2988,8 +3153,9 @@ fn serve_one_http_request(
     ServeOutcome::Close
 }
 
-/// Announces the batch that a request brings to an open sync.
-fn arriving_batch(reg: &IndexRegistry, method: &str, path: &str) -> Option<ArrivingBatch> {
+/// Announces the batch that a request brings to an open sync, holding an [`InFlight`] guard on the
+/// resolved physical engine until dispatch finishes so a concurrent alias swap + delete waits.
+fn arriving_batch(reg: &IndexRegistry, method: &str, path: &str) -> Option<AdmittedBatch> {
     // Reads the path as `dispatch_http` does.
     let mut parts = path.trim_start_matches('/').split('/');
     let is_index = parts.next() == Some("indexes");
@@ -2998,18 +3164,22 @@ fn arriving_batch(reg: &IndexRegistry, method: &str, path: &str) -> Option<Arriv
     if !is_batch {
         return None;
     }
-    let (resolved, eng) = if let Some(physical) = reg.sync_target(name, id) {
-        let eng = reg.catalog.load().indexes.get(&physical).cloned()?;
-        (physical, eng)
-    } else {
-        reg.resolve(name)?
+    let (physical, eng) = match reg.sync_route(name, id) {
+        SyncRoute::Pinned(physical) => {
+            let eng = reg.catalog.load().indexes.get(&physical).cloned()?;
+            (physical, eng)
+        }
+        SyncRoute::WrongIndex => return None,
+        SyncRoute::Unknown => reg.resolve(name)?,
     };
     // Refused later, and must not hold up the sync that `serve` itself has open.
-    if reg.is_managed(&resolved) {
+    if reg.is_managed(&physical) {
         return None;
     }
+    let eng = InFlight::enter(eng);
     // The answer says why there is no such sync.
-    eng.sync_expect(id).ok()
+    let arriving = eng.sync_expect(id).ok()?;
+    Some(AdmittedBatch { physical, eng, _arriving: arriving })
 }
 
 /// Whether a request writes documents, or makes an index, whose settings can have many synonyms.
@@ -3137,14 +3307,33 @@ fn mapper_for(mapper: &Arc<DocMapper>, js_numbers: bool) -> Arc<DocMapper> {
 }
 
 /// Writes an answer to `json_buf`, except a large one with IDs, which goes to `ids`.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "tests call dispatch_http without admitted batch")
+)]
 #[expect(clippy::too_many_arguments, reason = "the request, the server and where the answer goes")]
 fn dispatch_http(
     method: &str,
     path: &str,
     query_str: &str,
     body: &[u8],
+    meta: (bool, ids::Accepted),
+    reg: &IndexRegistry,
+    json_buf: &mut Vec<u8>,
+    ids: &mut Option<ids::Answer>,
+) -> (&'static str, Option<&'static str>) {
+    dispatch_http_with_admitted(method, path, query_str, body, meta, reg, None, json_buf, ids)
+}
+
+#[expect(clippy::too_many_arguments, reason = "the request, the server and where the answer goes")]
+fn dispatch_http_with_admitted(
+    method: &str,
+    path: &str,
+    query_str: &str,
+    body: &[u8],
     (js_numbers, accepted): (bool, ids::Accepted),
     reg: &IndexRegistry,
+    admitted: Option<&AdmittedBatch>,
     json_buf: &mut Vec<u8>,
     ids: &mut Option<ids::Answer>,
 ) -> (&'static str, Option<&'static str>) {
@@ -3176,7 +3365,7 @@ fn dispatch_http(
                 "Allow: GET, OPTIONS",
             );
         }
-        reg.refresh_read_only_live(None);
+        reg.refresh_read_only_live(&[]);
         let resp = HealthResp {
             ok: true,
             version: talonsearch_core::VERSION,
@@ -3201,7 +3390,7 @@ fn dispatch_http(
             reg.slow.write_json(json_buf);
             return ("200 OK", None);
         }
-        reg.refresh_read_only_live(None);
+        reg.refresh_read_only_live(&[]);
         json_buf.extend_from_slice(metrics::prometheus(reg).as_bytes());
         return ("200 OK", Some(METRICS_TYPE));
     }
@@ -3225,7 +3414,7 @@ fn dispatch_http(
                 "Allow: GET, OPTIONS",
             );
         }
-        reg.refresh_read_only_live(None);
+        reg.refresh_read_only_live(&[]);
         let _ = serde_json::to_writer(&mut *json_buf, &reg.list());
         return ("200 OK", None);
     }
@@ -3237,7 +3426,7 @@ fn dispatch_http(
                 "Allow: GET, OPTIONS",
             );
         }
-        reg.refresh_read_only_live(None);
+        reg.refresh_read_only_live(&[]);
         let cat = reg.catalog.load();
         let _ = serde_json::to_writer(&mut *json_buf, &AliasesResp { aliases: &cat.aliases });
         return ("200 OK", None);
@@ -3457,26 +3646,44 @@ fn dispatch_http(
         return method_not_allowed(json_buf, msg, allow);
     }
 
-    reg.refresh_read_only_live(Some(idx_name));
     let raw_idx_name = idx_name;
-    let sync_override = match (s2, s3) {
-        (Some("sync"), Some(sync_id)) => reg.sync_target(raw_idx_name, sync_id),
-        _ => None,
-    };
-    let (resolved_name, eng) = {
-        let cat = reg.catalog.load();
-        let target = sync_override.as_deref().unwrap_or_else(|| cat.resolve_name(raw_idx_name));
-        let Some(eng) = cat.indexes.get(target).cloned() else {
-            let hint = if target == raw_idx_name {
-                format!("; create it via POST /indexes/{raw_idx_name}")
-            } else {
-                String::new()
-            };
-            return reg.write_missing(json_buf, target, &hint);
+    let owned_eng: Option<(String, InFlight)>;
+    let (idx_name, eng): (&str, &Served) = if let Some(batch) = admitted {
+        (batch.physical.as_str(), &batch.eng)
+    } else {
+        reg.refresh_read_only_live(&[raw_idx_name]);
+        let sync_override = match (s2, s3) {
+            (Some("sync"), Some(sync_id)) => match reg.sync_route(raw_idx_name, sync_id) {
+                SyncRoute::Pinned(physical) => Some(physical),
+                SyncRoute::WrongIndex => {
+                    write_json_err(
+                        json_buf,
+                        "sync_not_found",
+                        &format!("sync session '{sync_id}' not found on index '{raw_idx_name}'"),
+                    );
+                    return ("404 Not Found", None);
+                }
+                SyncRoute::Unknown => None,
+            },
+            _ => None,
         };
-        (target.to_owned(), InFlight::enter(eng))
+        let resolved = {
+            let cat = reg.catalog.load();
+            let target = sync_override.as_deref().unwrap_or_else(|| cat.resolve_name(raw_idx_name));
+            let Some(eng) = cat.indexes.get(target).cloned() else {
+                let hint = if target == raw_idx_name {
+                    format!("; create it via POST /indexes/{raw_idx_name}")
+                } else {
+                    String::new()
+                };
+                return reg.write_missing(json_buf, target, &hint);
+            };
+            (target.to_owned(), InFlight::enter(eng))
+        };
+        owned_eng = Some(resolved);
+        let (name, guard) = owned_eng.as_ref().unwrap();
+        (name.as_str(), guard)
     };
-    let idx_name = resolved_name.as_str();
 
     let full_sync = s2 == Some("sync") || (s2 == Some("documents") && method == "PUT");
     let doc_writes = s2 == Some("documents")
@@ -3539,11 +3746,11 @@ fn dispatch_http(
         ("GET", Some("search"), None) => {
             let asked = read_query_string::<SearchBody>(query_str, mapper, GET_OPTIONS)
                 .and_then(|asked| asked.into_search_request(mapper));
-            reg.answer_search(idx_name, &eng, asked, mapper, json_buf)
+            reg.answer_search(idx_name, eng, asked, mapper, json_buf)
         }
         ("POST", Some("search"), None) => {
             let asked = parse_http_search_body(body, mapper);
-            reg.answer_search(idx_name, &eng, asked, mapper, json_buf)
+            reg.answer_search(idx_name, eng, asked, mapper, json_buf)
         }
         ("GET" | "POST", Some("ids"), None) => {
             if let Some(list) = lists::too_long(body) {
@@ -3551,7 +3758,7 @@ fn dispatch_http(
                 return refuse(reg);
             }
             let asked = if method == "GET" { Err(query_str) } else { Ok(body) };
-            ids::dispatch(reg, (idx_name, &eng, mapper), asked, accepted, json_buf, ids)
+            ids::dispatch(reg, (idx_name, eng, mapper), asked, accepted, json_buf, ids)
         }
         ("POST", Some("msearch"), None) => {
             if let Some(list) = lists::too_long(body) {
@@ -3600,7 +3807,7 @@ fn dispatch_http(
                 Ok(search) => search,
                 Err(e) => return write_failed(json_buf, INDEX_DAMAGED, &e),
             };
-            let run = |r: &SearchRequest| reg.search_with(&search, idx_name, &eng, r);
+            let run = |r: &SearchRequest| reg.search_with(&search, idx_name, eng, r);
             let results: std::io::Result<Vec<_>> = if reqs.len() >= 4 {
                 reqs.par_iter().map(run).collect()
             } else {
@@ -3787,12 +3994,12 @@ fn dispatch_http(
             };
             match eng.sync_commit(id, opts.allow_empty) {
                 Ok(report) => {
-                    reg.syncs.lock().remove(id);
+                    reg.remove_sync_pin(id, idx_name);
                     write_sync_report(json_buf, report)
                 }
                 Err(e) => {
                     if e.kind() == ErrorKind::NotFound {
-                        reg.syncs.lock().remove(id);
+                        reg.remove_sync_pin(id, idx_name);
                     }
                     write_failed(json_buf, "sync_failed", &e)
                 }
@@ -3808,16 +4015,19 @@ fn dispatch_http(
                 Err(e) => write_failed(json_buf, "sync_failed", &e),
             }
         }
-        ("DELETE", Some("sync"), Some(id)) => {
-            reg.syncs.lock().remove(id);
-            match eng.sync_abort(id) {
-                Ok(()) => {
-                    json_buf.extend_from_slice(b"{\"ok\":true}");
-                    ("200 OK", None)
-                }
-                Err(e) => write_failed(json_buf, "sync_failed", &e),
+        ("DELETE", Some("sync"), Some(id)) => match eng.sync_abort(id) {
+            Ok(()) => {
+                reg.remove_sync_pin(id, idx_name);
+                json_buf.extend_from_slice(b"{\"ok\":true}");
+                ("200 OK", None)
             }
-        }
+            Err(e) => {
+                if e.kind() == ErrorKind::NotFound {
+                    reg.remove_sync_pin(id, idx_name);
+                }
+                write_failed(json_buf, "sync_failed", &e)
+            }
+        },
         ("DELETE", Some("documents"), None) => {
             let ids = match mapper.read_ids_body(body) {
                 Ok(ids) => ids,
@@ -6323,39 +6533,36 @@ mod tests {
     }
 
     #[test]
-    fn two_writable_registries_preserve_each_others_aliases() {
-        let dir = std::env::temp_dir().join(format!("talon_alias_rmw_{}", std::process::id()));
+    fn second_writable_registry_is_rejected_while_read_only_live_works() {
+        let dir = std::env::temp_dir().join(format!("talon_alias_single_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        let open = || {
-            IndexRegistry::open(
-                dir.clone(),
-                false,
-                false,
-                Vec::new(),
-                None,
-                SlowLog::new(None, false),
-            )
-            .unwrap()
+        let open = |ro| {
+            IndexRegistry::open(dir.clone(), false, ro, Vec::new(), None, SlowLog::new(None, false))
         };
-        let reg1 = open();
-        let reg2 = open();
-        assert_eq!(http_call(&reg1, "POST", "/indexes/a", "", b"{}").0, "201");
-        assert_eq!(http_call(&reg1, "PUT", "/aliases/live_a", "", br#"{"index":"a"}"#).0, "200");
-        assert_eq!(http_call(&reg2, "POST", "/indexes/b", "", b"{}").0, "201");
-        assert_eq!(http_call(&reg2, "PUT", "/aliases/live_b", "", br#"{"index":"b"}"#).0, "200");
-        // Cross-registry collision and chaining checks see disk aliases.
-        let (st, v) = http_call(&reg2, "POST", "/indexes/live_a", "", b"{}");
-        assert_eq!((st.as_str(), v["code"].as_str()), ("409", Some("alias_exists")));
-        let (st, v) = http_call(&reg2, "PUT", "/aliases/live_c", "", br#"{"index":"live_a"}"#);
-        assert_eq!((st.as_str(), v["code"].as_str()), ("400", Some("chained_alias")));
-        drop((reg1, reg2));
+        let writer = open(false).unwrap();
+        // A second writable daemon on the same data_dir is refused immediately.
+        let Err(err) = open(false) else {
+            panic!("expected second writable registry to fail");
+        };
+        assert_eq!(err.kind(), ErrorKind::WouldBlock, "{err}");
 
-        let reg3 = open();
+        // Concurrent `--read-only-live` readers open cleanly and observe writes atomically.
+        assert_eq!(http_call(&writer, "POST", "/indexes/a", "", b"{}").0, "201");
+        assert_eq!(http_call(&writer, "PUT", "/aliases/live", "", br#"{"index":"a"}"#).0, "200");
+        let reader = open(true).unwrap();
         assert_eq!(
-            http_call(&reg3, "GET", "/aliases", "", b""),
-            ("200".into(), serde_json::json!({"aliases": {"live_a": "a", "live_b": "b"}}))
+            http_call(&reader, "GET", "/aliases", "", b""),
+            ("200".into(), serde_json::json!({"aliases": {"live": "a"}}))
         );
-        drop(reg3);
+        drop((reader, writer));
+
+        // Once the first writer exits, another writable daemon acquires the lock cleanly.
+        let writer2 = open(false).unwrap();
+        assert_eq!(
+            http_call(&writer2, "GET", "/aliases", "", b""),
+            ("200".into(), serde_json::json!({"aliases": {"live": "a"}}))
+        );
+        drop(writer2);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -6403,6 +6610,19 @@ mod tests {
         );
         let (st, found) = http_call(&reg, "POST", "/indexes/live/search", "", br#"{"q":"mug"}"#);
         assert_eq!((st.as_str(), found["hits"][0]["id"].as_u64()), ("200", Some(1)));
+        drop(reg);
+
+        // If the external owner removes `a` after startup, `reg` clears its stale unavailable entry
+        // and allows reusing `a` (as index or alias) without restarting.
+        let held = TalonEngine::open(&dir.join("a")).unwrap();
+        let reg = open();
+        assert_eq!(http_call(&reg, "POST", "/indexes/a", "", b"{}").0, "409");
+        drop(held);
+        delete_index(&dir.join("a")).unwrap();
+        assert_eq!(http_call(&reg, "DELETE", "/aliases/live", "", b"").0, "200");
+        assert_eq!(http_call(&reg, "POST", "/indexes/a", "", b"{}").0, "201");
+        assert_eq!(http_call(&reg, "DELETE", "/indexes/a", "", b"").0, "200");
+        assert_eq!(http_call(&reg, "PUT", "/aliases/a", "", br#"{"index":"b"}"#).0, "200");
         drop(reg);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -6542,19 +6762,34 @@ mod tests {
         // Repoint `live -> v2` mid-sync.
         assert_eq!(http_call(&reg, "PUT", "/aliases/live", "", br#"{"index":"v2"}"#).0, "200");
 
-        // Unrelated physical index cannot hijack v1's sync session.
+        // Unrelated physical index cannot hijack v1's sync session — and failed batch, commit, and
+        // abort attempts on `v2` must all return 404 without erasing `v1`'s active pin!
         assert_eq!(
             http_call(&reg, "POST", &format!("/indexes/v2/sync/{sid}"), "", br#"[{"id":99}]"#).0,
             "404"
         );
+        let (st, err) =
+            http_call(&reg, "POST", &format!("/indexes/v2/sync/{sid}/commit"), "", b"{}");
+        assert_eq!((st.as_str(), err["code"].as_str()), ("404", Some("sync_not_found")));
+        let (st, err) = http_call(&reg, "DELETE", &format!("/indexes/v2/sync/{sid}"), "", b"");
+        assert_eq!((st.as_str(), err["code"].as_str()), ("404", Some("sync_not_found")));
         // Pre-body batch announcement, batch 2 upload, and commit via alias path still hit v1!
         let arriving = arriving_batch(&reg, "POST", &batch_path);
         assert!(arriving.is_some());
-        drop(arriving);
-        assert_eq!(
-            http_call(&reg, "POST", &batch_path, "", br#"[{"id":3,"title":"batch2"}]"#).0,
-            "200"
+        let (mut out, plain) = (Vec::new(), (false, ids::Accepted::default()));
+        let (st, _) = dispatch_http_with_admitted(
+            "POST",
+            &batch_path,
+            "",
+            br#"[{"id":3,"title":"batch2"}]"#,
+            plain,
+            &reg,
+            arriving.as_ref(),
+            &mut out,
+            &mut None,
         );
+        drop(arriving);
+        assert_eq!(&st[..3], "200");
         let (st, report) = http_call(
             &reg,
             "POST",
@@ -6722,6 +6957,276 @@ mod tests {
         drop(ro);
         assert_eq!(http_call(&reg, "DELETE", "/indexes/v1", "", b"").0, "200");
 
+        drop(reg);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_only_live_reopens_recreated_index_after_blue_green_swap() {
+        let dir =
+            std::env::temp_dir().join(format!("talon_alias_blue_green_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let open = |ro| {
+            IndexRegistry::open(dir.clone(), false, ro, Vec::new(), None, SlowLog::new(None, false))
+                .unwrap()
+        };
+        let writer = open(false);
+        assert_eq!(http_call(&writer, "POST", "/indexes/blue", "", b"{}").0, "201");
+        assert_eq!(http_call(&writer, "POST", "/indexes/green", "", b"{}").0, "201");
+        assert_eq!(
+            http_call(
+                &writer,
+                "POST",
+                "/indexes/blue/documents",
+                "",
+                br#"[{"id":1,"title":"oldblue"}]"#,
+            )
+            .0,
+            "200"
+        );
+        assert_eq!(
+            http_call(
+                &writer,
+                "POST",
+                "/indexes/green/documents",
+                "",
+                br#"[{"id":2,"title":"greendoc"}]"#,
+            )
+            .0,
+            "200"
+        );
+        assert_eq!(http_call(&writer, "PUT", "/aliases/live", "", br#"{"index":"blue"}"#).0, "200");
+
+        let reader = open(true);
+        assert_eq!(
+            http_call(&reader, "POST", "/indexes/live/search", "", br#"{"q":"oldblue"}"#).1["hits"]
+                [0]["id"],
+            1
+        );
+
+        // Reader stays completely idle while writer moves live -> green, deletes & recreates blue,
+        // and moves live back to blue.
+        assert_eq!(
+            http_call(&writer, "PUT", "/aliases/live", "", br#"{"index":"green"}"#).0,
+            "200"
+        );
+        assert_eq!(http_call(&writer, "DELETE", "/indexes/blue", "", b"").0, "200");
+        assert_eq!(http_call(&writer, "POST", "/indexes/blue", "", b"{}").0, "201");
+        assert_eq!(
+            http_call(
+                &writer,
+                "POST",
+                "/indexes/blue/documents",
+                "",
+                br#"[{"id":10,"title":"newblue"}]"#,
+            )
+            .0,
+            "200"
+        );
+        assert_eq!(http_call(&writer, "PUT", "/aliases/live", "", br#"{"index":"blue"}"#).0, "200");
+
+        // Reader must NOT serve deleted oldblue documents and MUST follow new writes on new blue.
+        assert_eq!(
+            http_call(&reader, "POST", "/indexes/live/search", "", br#"{"q":"oldblue"}"#).1
+                ["total_hits"],
+            0
+        );
+        assert_eq!(
+            http_call(&reader, "POST", "/indexes/live/search", "", br#"{"q":"newblue"}"#).1["hits"]
+                [0]["id"],
+            10
+        );
+        assert_eq!(
+            http_call(
+                &writer,
+                "POST",
+                "/indexes/blue/documents",
+                "",
+                br#"[{"id":11,"title":"laterblue"}]"#,
+            )
+            .0,
+            "200"
+        );
+        assert_eq!(
+            http_call(&reader, "POST", "/indexes/live/search", "", br#"{"q":"laterblue"}"#).1
+                ["hits"][0]["id"],
+            11
+        );
+        drop((reader, writer));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_and_cli_helper_refuse_physical_index_colliding_with_persisted_alias() {
+        let dir =
+            std::env::temp_dir().join(format!("talon_alias_collision_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let reg = IndexRegistry::open(
+            dir.clone(),
+            false,
+            false,
+            Vec::new(),
+            None,
+            SlowLog::new(None, false),
+        )
+        .unwrap();
+        assert_eq!(http_call(&reg, "POST", "/indexes/products_v2", "", b"{}").0, "201");
+        assert_eq!(
+            http_call(&reg, "PUT", "/aliases/products", "", br#"{"index":"products_v2"}"#).0,
+            "200"
+        );
+        drop(reg);
+
+        // CLI preflight rejects creating physical index `products` without creating its directory.
+        let err = check_alias_collision(&dir, "products").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists, "{err}");
+        assert!(!dir.join("products").exists());
+        assert!(check_alias_collision(&dir, "other").is_ok());
+
+        // Starting a daemon with a physical directory (or managed index) named `products` refuses
+        // startup rather than letting it shadow the persisted alias.
+        let stray =
+            TalonEngine::create_empty(&dir.join("products"), IndexSchema::default()).unwrap();
+        drop(stray);
+        let Err(err) = IndexRegistry::open(
+            dir.clone(),
+            false,
+            false,
+            Vec::new(),
+            None,
+            SlowLog::new(None, false),
+        ) else {
+            panic!("expected startup to refuse alias collision");
+        };
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists, "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_only_live_discovers_completed_build_on_list_and_multi_index_routes() {
+        let dir = std::env::temp_dir().join(format!("talon_alias_pending_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let open = |ro| {
+            IndexRegistry::open(dir.clone(), false, ro, Vec::new(), None, SlowLog::new(None, false))
+                .unwrap()
+        };
+        let writer = open(false);
+        assert_eq!(http_call(&writer, "POST", "/indexes/base", "", b"{}").0, "201");
+        assert_eq!(
+            http_call(
+                &writer,
+                "POST",
+                "/indexes/base/documents",
+                "",
+                br#"[{"id":1,"title":"mug"}]"#
+            )
+            .0,
+            "200"
+        );
+        assert_eq!(http_call(&writer, "PUT", "/aliases/live", "", br#"{"index":"base"}"#).0, "200");
+        let reader = open(true);
+
+        // Simulate an in-progress build: directory exists without `manifest.json` yet.
+        let pending_dir = dir.join("built");
+        fs::create_dir(&pending_dir).unwrap();
+        // Reader polls `GET /indexes` while the directory has no manifest, recording the root stamp.
+        assert_eq!(
+            http_call(&reader, "GET", "/indexes", "", b""),
+            ("200".into(), serde_json::json!(["base"]))
+        );
+
+        // Build finishes inside `built/` (does not change `data_dir` mtime!).
+        let eng = TalonEngine::create_empty(&pending_dir, IndexSchema::default()).unwrap();
+        eng.upsert(eng.mapper().parse_docs(br#"[{"id":2,"title":"mug"}]"#).unwrap()).unwrap();
+        drop(eng);
+
+        // Without any single-index request, `GET /indexes`, `POST /search`, and `POST /msearch`
+        // (including aliases!) immediately discover the completed build.
+        assert_eq!(
+            http_call(&reader, "GET", "/indexes", "", b""),
+            ("200".into(), serde_json::json!(["base", "built"]))
+        );
+        let (st, multi) =
+            http_call(&reader, "POST", "/search", "", br#"{"indexes":["live","built"],"q":"mug"}"#);
+        assert_eq!((st.as_str(), multi["total_hits"].as_u64()), ("200", Some(2)));
+        let (st, het) = http_call(
+            &reader,
+            "POST",
+            "/msearch",
+            "",
+            br#"[{"index":"live","q":"mug"},{"index":"built","q":"mug"}]"#,
+        );
+        assert_eq!(st, "200");
+        assert_eq!(het["results"][0]["hits"][0]["id"], 1);
+        assert_eq!(het["results"][1]["hits"][0]["id"], 2);
+
+        drop((reader, writer));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn announced_sync_batch_drains_before_delete_after_alias_swap() {
+        let dir =
+            std::env::temp_dir().join(format!("talon_alias_sync_drain_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let reg = Arc::new(
+            IndexRegistry::open(
+                dir.clone(),
+                false,
+                false,
+                Vec::new(),
+                None,
+                SlowLog::new(None, false),
+            )
+            .unwrap(),
+        );
+        assert_eq!(http_call(&reg, "POST", "/indexes/v1", "", b"{}").0, "201");
+        assert_eq!(http_call(&reg, "POST", "/indexes/v2", "", b"{}").0, "201");
+        assert_eq!(http_call(&reg, "PUT", "/aliases/live", "", br#"{"index":"v1"}"#).0, "200");
+
+        let (st, begun) = http_call(&reg, "POST", "/indexes/live/sync", "", b"{}");
+        assert_eq!((st.as_str(), begun["index"].as_str()), ("201", Some("v1")));
+        let sid = begun["sync_id"].as_str().unwrap().to_owned();
+        let batch_path = format!("/indexes/live/sync/{sid}");
+
+        // Announce batch while `live -> v1` (body upload still in progress).
+        let admitted = arriving_batch(&reg, "POST", &batch_path).expect("batch should be admitted");
+        // Repoint `live -> v2` and start `DELETE /indexes/v1` while the announced batch is paused.
+        assert_eq!(http_call(&reg, "PUT", "/aliases/live", "", br#"{"index":"v2"}"#).0, "200");
+        let (del_tx, del_rx) = std::sync::mpsc::channel();
+        let reg_d = Arc::clone(&reg);
+        let del_handle = thread::spawn(move || {
+            let res = http_call(&reg_d, "DELETE", "/indexes/v1", "", b"");
+            let _ = del_tx.send(());
+            res
+        });
+
+        // Deletion must wait until the admitted sync batch finishes.
+        assert!(
+            del_rx.recv_timeout(Duration::from_millis(50)).is_err(),
+            "delete finished before announced sync batch drained"
+        );
+
+        // Dispatch the announced batch: it writes to `v1` and leaves `v2` untouched.
+        let (mut out, plain) = (Vec::new(), (false, ids::Accepted::default()));
+        let (st, _) = dispatch_http_with_admitted(
+            "POST",
+            &batch_path,
+            "",
+            br#"[{"id":7,"title":"arrived"}]"#,
+            plain,
+            &reg,
+            Some(&admitted),
+            &mut out,
+            &mut None,
+        );
+        assert_eq!(&st[..3], "200", "{}", String::from_utf8_lossy(&out));
+        drop(admitted);
+
+        // Now `DELETE /indexes/v1` finishes cleanly, and `v2` never received doc 7.
+        let (del_st, _) = del_handle.join().unwrap();
+        assert_eq!(del_st, "200");
+        assert_eq!(http_call(&reg, "GET", "/indexes/v2/stats", "", b"").1["documents"], 0);
         drop(reg);
         let _ = fs::remove_dir_all(&dir);
     }

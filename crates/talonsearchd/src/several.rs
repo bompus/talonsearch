@@ -152,7 +152,8 @@ pub(crate) fn dispatch(
         }
     };
     // All of them, or no answer: one that left out an index would look like a whole one.
-    reg.refresh_read_only_live(None);
+    let hint_refs: Vec<&str> = names.iter().map(String::as_str).collect();
+    reg.refresh_read_only_live(&hint_refs);
     let cat = reg.catalog.load();
     let mut guards = Vec::with_capacity(names.len());
     let mut seen_targets: FxHashMap<&str, &str> = FxHashMap::default();
