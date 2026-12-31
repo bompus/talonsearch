@@ -1,5 +1,6 @@
 // Generates accessible dual-theme SVG benchmark charts in `docs/`
-// and the comparison tables, from `bench/results/compare-10m.json` and `scaling-10m.json`.
+// and the comparison tables, from `bench/results/compare-10m.json`, `scaling-10m.json`
+// and `version-delta.json` (the per-release version-delta chart).
 import fs from "node:fs";
 import path from "node:path";
 import { esc, FONT, PALETTES } from "./chart-style.ts";
@@ -545,6 +546,217 @@ ${body}
 `;
 }
 
+/** The machine-readable record behind the version-delta chart: one family per metric kind. */
+const versionDelta = JSON.parse(
+  fs.readFileSync(path.join(REPO_ROOT, "bench/results/version-delta.json"), "utf8"),
+) as {
+  previous: { label: string; ref: string };
+  current: { label: string; ref: string };
+  date: string;
+  docs: { timed: number; instructions: number; cjk: number };
+  instructions: {
+    id: string;
+    label: string;
+    previous: number;
+    current: number;
+    changePercent: number;
+  }[];
+  timed: { id: string; label: string; previousMs: number; currentMs: number }[];
+  memory: {
+    id: string;
+    label: string;
+    previousMiB: number;
+    currentMiB: number;
+    changePercent: number;
+  }[];
+  diskBuild: { id: string; label: string; unit: string; previous: number; current: number }[];
+  currentOnly: { id: string; label: string; currentMs: number; docs: number }[];
+};
+
+/** Signed percent with the rounding the tables use; a value that rounds to zero reads +0.0%. */
+function deltaPct(row: { previous: number; current: number; changePercent?: number }): number {
+  return row.changePercent ?? (row.current / row.previous - 1) * 100;
+}
+function fmtDeltaPct(pct: number, digits: number): string {
+  const body = Math.abs(pct).toFixed(digits);
+  return `${pct < 0 && Number(body) !== 0 ? "-" : "+"}${body}%`;
+}
+
+/**
+ * Percent change from the previous release to current, one panel per family.
+ * Instruction counts are their own panel: they do not stand in for timed
+ * performance, memory or disk, so no family is plotted as a proxy for another.
+ */
+function makeVersionDeltaSvg(theme: "dark" | "light"): string {
+  const p = PALETTES[theme];
+  const { previous, current, date, docs } = versionDelta;
+  const int = (v: number): string => v.toLocaleString("en-US", { maximumFractionDigits: 0 });
+  const deltaRows = <
+    R extends { label: string; previous: number; current: number; changePercent?: number },
+  >(
+    rows: R[],
+    absolute: (r: R) => string,
+  ) =>
+    rows
+      .map((r) => {
+        if (!(r.previous > 0) || !Number.isFinite(r.current)) {
+          throw new Error(
+            `${r.label}: version-delta needs a positive previous and a finite current`,
+          );
+        }
+        return { label: r.label, pct: deltaPct(r), absolute: absolute(r) };
+      })
+      .toSorted((a, b) => a.pct - b.pct);
+  interface Panel {
+    title: string;
+    note: string;
+    digits: number;
+    rows: { label: string; pct: number; absolute: string }[];
+  }
+  const panels: Panel[] = [
+    {
+      title: "Timed searches (% change) ↓",
+      note: `Median in process at ${docs.timed.toLocaleString("en-US")} documents; most changes are within run-to-run noise.`,
+      digits: 1,
+      rows: deltaRows(
+        versionDelta.timed.map((r) => ({
+          label: r.label,
+          previous: r.previousMs,
+          current: r.currentMs,
+        })),
+        (r) => `${ms(r.previous)} → ${ms(r.current)}`,
+      ),
+    },
+    {
+      title: "Processor instructions (% change) ↓",
+      note: `${docs.instructions.toLocaleString("en-US")} documents, one core; write and merge are single operations, not searches.`,
+      digits: 2,
+      rows: deltaRows(versionDelta.instructions, (r) => `${int(r.previous)} → ${int(r.current)}`),
+    },
+    {
+      title: "Peak memory (% change) ↓",
+      note: "Most memory in one process, same count harness.",
+      digits: 2,
+      rows: deltaRows(
+        versionDelta.memory.map((r) => ({
+          label: r.label,
+          previous: r.previousMiB,
+          current: r.currentMiB,
+          changePercent: r.changePercent,
+        })),
+        (r) => `${r.previous.toFixed(1)} MiB → ${r.current.toFixed(1)} MiB`,
+      ),
+    },
+    {
+      title: "Build time and index size (% change) ↓",
+      note: `At ${docs.timed.toLocaleString("en-US")} documents; the axis is percent change and the units differ per row.`,
+      digits: 1,
+      rows: deltaRows(versionDelta.diskBuild, (r) =>
+        r.unit === "s"
+          ? `${r.previous.toFixed(3)} s → ${r.current.toFixed(3)} s`
+          : `${r.previous.toFixed(2)} MiB → ${r.current.toFixed(2)} MiB`,
+      ),
+    },
+  ];
+  const W = 960;
+  const panelW = W - 32;
+  const plotLeft = 300;
+  const plotRight = 660;
+  const zeroX = (plotLeft + plotRight) / 2;
+  const halfW = (plotRight - plotLeft) / 2;
+  const rowH = 21;
+  const headH = 62;
+  const axisH = 30;
+  const panelH = (rows: number): number => headH + rows * rowH + axisH;
+  const body: string[] = [];
+  let y = 72;
+  for (const panel of panels) {
+    const x0 = 16;
+    const maxAbs = Math.max(...panel.rows.map((r) => Math.abs(r.pct)));
+    const limit = Math.max(5, Math.ceil(maxAbs / 5) * 5);
+    const step = limit >= 10 ? 5 : 2.5;
+    const xFor = (pct: number): number => zeroX + (pct / limit) * halfW;
+    const axisY = y + headH + panel.rows.length * rowH + 6;
+    const ticks: number[] = [];
+    for (let t = -limit; t <= limit + 1e-9; t += step) {
+      ticks.push(t);
+    }
+    const tickText = ticks
+      .map((t) => {
+        const label = t === 0 ? "0%" : `${t > 0 ? "+" : "-"}${Number(Math.abs(t).toFixed(1))}%`;
+        return `  <text x="${xFor(t).toFixed(1)}" y="${axisY + 17}" text-anchor="middle" font-size="10.5" fill="${p.muted}">${label}</text>`;
+      })
+      .join("\n");
+    const rows = panel.rows
+      .map((r, i) => {
+        const ry = y + headH + i * rowH;
+        const endX = xFor(r.pct);
+        const bar =
+          r.pct < 0
+            ? `  <rect x="${endX.toFixed(1)}" y="${ry + 2}" width="${(zeroX - endX).toFixed(1)}" height="13" rx="3" fill="${p.accent}"/>`
+            : r.pct > 0
+              ? `  <rect x="${zeroX}" y="${ry + 2}" width="${(endX - zeroX).toFixed(1)}" height="13" rx="3" fill="${p.warn}"/>`
+              : `  <rect x="${zeroX - 1}" y="${ry + 2}" width="2" height="13" fill="${p.muted}"/>`;
+        const pctLabel = fmtDeltaPct(r.pct, panel.digits);
+        const pctW = pctLabel.length * 6.5;
+        // A long bar's label would crowd the row name (or the values column), so it sits inside the bar.
+        const pctText =
+          r.pct < 0
+            ? endX - 6 - pctW < plotLeft - 2
+              ? `  <text x="${zeroX - 6}" y="${ry + 12.5}" text-anchor="end" font-size="11.5" font-weight="600" fill="${p.bg}">${pctLabel}</text>`
+              : `  <text x="${(endX - 6).toFixed(1)}" y="${ry + 12.5}" text-anchor="end" font-size="11.5" font-weight="600" fill="${p.accent}">${pctLabel}</text>`
+            : r.pct > 0 && endX + 6 + pctW > plotRight + 14
+              ? `  <text x="${zeroX + 6}" y="${ry + 12.5}" font-size="11.5" font-weight="600" fill="${p.bg}">${pctLabel}</text>`
+              : `  <text x="${(endX + 6).toFixed(1)}" y="${ry + 12.5}" font-size="11.5" font-weight="600" fill="${r.pct > 0 ? p.warn : p.muted}">${pctLabel}</text>`;
+        return `  <text x="${plotLeft - 10}" y="${ry + 12}" text-anchor="end" font-size="12" fill="${p.text}">${esc(r.label)}</text>
+${bar}
+${pctText}
+  <text x="${plotRight + 16}" y="${ry + 12.5}" font-size="11" fill="${p.muted}">${esc(r.absolute)}</text>`;
+      })
+      .join("\n");
+    body.push(`  <rect x="${x0}" y="${y}" width="${panelW}" height="${panelH(panel.rows.length)}" rx="10" fill="${p.panel}" stroke="${p.border}"/>
+  <text x="${x0 + 16}" y="${y + 26}" font-size="15" font-weight="700" fill="${p.text}">${esc(panel.title)}</text>
+  <text x="${x0 + 16}" y="${y + 44}" font-size="11.5" fill="${p.muted}">${esc(panel.note)}</text>
+  <line x1="${zeroX}" x2="${zeroX}" y1="${y + headH - 8}" y2="${axisY}" stroke="${p.border}"/>
+${rows}
+  <line x1="${plotLeft}" x2="${plotRight}" y1="${axisY}" y2="${axisY}" stroke="${p.border}"/>
+${tickText}`);
+    y += panelH(panel.rows.length) + 16;
+  }
+  // Features with no baseline: current values only, never an invented change.
+  const coRows = versionDelta.currentOnly
+    .map((r, i) => {
+      const ry = y + headH + i * rowH;
+      return `  <text x="${plotLeft - 10}" y="${ry + 12}" text-anchor="end" font-size="12" fill="${p.text}">${esc(r.label)}</text>
+  <text x="${plotRight + 16}" y="${ry + 12.5}" font-size="11.5" fill="${p.muted}">${esc(ms(r.currentMs))} at ${int(r.docs)} documents</text>`;
+    })
+    .join("\n");
+  body.push(`  <rect x="16" y="${y}" width="${panelW}" height="${panelH(versionDelta.currentOnly.length) - axisH + 14}" rx="10" fill="${p.panel}" stroke="${p.border}"/>
+  <text x="32" y="${y + 26}" font-size="15" font-weight="700" fill="${p.text}">New since ${esc(previous.label)} (current only) — no baseline</text>
+  <text x="32" y="${y + 44}" font-size="11.5" fill="${p.muted}">No ${esc(previous.label)} value exists for these, so no change is shown.</text>
+${coRows}`);
+  y += panelH(versionDelta.currentOnly.length) - axisH + 14 + 16;
+  const H = y + 52;
+  const [timedPanel, instrPanel, memPanel, diskPanel] = panels as [Panel, Panel, Panel, Panel];
+  const at = (panel: Panel, i: number): string =>
+    `${panel.rows[i]!.label} ${fmtDeltaPct(panel.rows[i]!.pct, panel.digits)}`;
+  const desc = `Four percent-change panels plus a current-only list, each panel sorted by percent change from ${previous.label} to ${current.label.toLowerCase()}, lower is better (left of 0%). Timed searches: best ${at(timedPanel, 0)}, worst ${at(timedPanel, timedPanel.rows.length - 1)}; most are within run-to-run noise at ${int(docs.timed)} documents. Instructions: best ${at(instrPanel, 0)}, worst ${at(instrPanel, instrPanel.rows.length - 1)}. Peak memory: from ${fmtDeltaPct(memPanel.rows[0]!.pct, memPanel.digits)} to ${fmtDeltaPct(memPanel.rows.at(-1)!.pct, memPanel.digits)}. Build and disk: ${diskPanel.rows.map((r) => `${r.label} ${fmtDeltaPct(r.pct, diskPanel.digits)}`).join(", ")}. ${versionDelta.currentOnly.length} newer features are listed with current values only and no invented baseline. The tables on the page have every number.`;
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-labelledby="t d">
+  <title id="t">TalonSearch since ${esc(previous.label)}: percent change in timed searches, instructions, memory, build time and index size</title>
+  <desc id="d">${esc(desc)}</desc>
+  <rect width="${W}" height="${H}" rx="12" fill="${p.bg}"/>
+  <g font-family="${FONT}">
+  <text x="16" y="32" font-size="19" font-weight="700" fill="${p.text}">Since ${esc(previous.label)}</text>
+  <text x="16" y="53" font-size="12.5" fill="${p.muted}">Percent change to ${esc(current.label.toLowerCase())}; left of 0% is better in every panel. Measured ${esc(date)}.</text>
+${body.join("\n")}
+  <text x="16" y="${H - 42}" font-size="11" fill="${p.muted}">Percentages come from bench/results/version-delta.json; instruction and memory percentages use unrounded harness values.</text>
+  <text x="16" y="${H - 28}" font-size="11" fill="${p.muted}">Shown millisecond, MiB and second values are rounded as in the tables.</text>
+  <text x="16" y="${H - 14}" font-size="11" fill="${p.muted}">Instruction counts do not stand in for timed performance, memory or disk: each family above is measured separately.</text>
+  </g>
+</svg>
+`;
+}
+
 /** What each engine could not do, or did poorly, in the ten test queries. */
 const GAPS: Record<string, string> = {
   pg_search: "Ties can change order between runs",
@@ -699,6 +911,7 @@ for (const theme of ["dark", "light"] as const) {
   emit(path.join(docsDir, `growth-${theme}.svg`), makeGrowthSvg(theme));
   emit(path.join(docsDir, `queries-10m-${theme}.svg`), makeQueriesSvg(theme, AT_SCALE));
   emit(path.join(docsDir, `scorecard-10m-${theme}.svg`), makeScorecardSvg(theme, AT_SCALE));
+  emit(path.join(docsDir, `version-delta-${theme}.svg`), makeVersionDeltaSvg(theme));
 }
 emitDate("README.md");
 emitDate("docs/benchmarks.md");
