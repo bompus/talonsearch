@@ -1263,7 +1263,7 @@ fn push_cors(head: &mut Vec<u8>, origin: Option<&str>) {
     if let Some(origin) = origin {
         let _ = write!(
             head,
-            "Access-Control-Allow-Origin: {origin}\r\nAccess-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: content-type, authorization\r\n"
+            "Access-Control-Allow-Origin: {origin}\r\nAccess-Control-Allow-Methods: GET, POST, PUT, PATCH, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: content-type, authorization\r\nAccess-Control-Expose-Headers: X-TalonSearch-Id-Type\r\n"
         );
     }
 }

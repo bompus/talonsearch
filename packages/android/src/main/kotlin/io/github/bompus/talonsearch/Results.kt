@@ -103,13 +103,18 @@ public class SimilarWords internal constructor(json: Map<String, Any?>) : Answer
     public val similar: List<String> get() = get("similar")
 }
 
-/** The IDs of all documents that a search matches, not ranked. */
+/** The IDs of all documents that a search matches, unranked by default or ranked when [IdsOptions.includeScores] is true. */
 public class MatchingIds internal constructor(json: Map<String, Any?>, numbers: LongArray) : Answer(json) {
-    /** They rise. Empty in an index with `text_id`. */
+    /** Rising when unranked, or descending by relevance when [scores] is non-null. Empty in an index with `text_id`. */
     public val ids: LongArray = numbers
 
     /** The IDs in an index with `text_id`. */
     public val keys: List<String> get() = get<List<String>?>("ids").orEmpty()
+
+    /** Parallel BM25F relevance scores in descending order when [IdsOptions.includeScores] is true, or null otherwise. */
+    public val scores: FloatArray?
+        get() = get<List<Number>?>("scores")?.let { list -> FloatArray(list.size) { list[it].toFloat() } }
+
     public val totalHits: Long get() = long("total_hits")
     public val similarWords: List<SimilarWords> get() = list("similar_words", ::SimilarWords)
 }

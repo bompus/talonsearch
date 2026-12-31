@@ -90,7 +90,8 @@ struct RunningThreshold {
 
 impl RunningThreshold {
     fn new(k: usize) -> Self {
-        Self { k, heap: std::collections::BinaryHeap::with_capacity(k.saturating_add(1)) }
+        let cap = if k == 0 { 0 } else { k.min(4_096).saturating_add(1) };
+        Self { k, heap: std::collections::BinaryHeap::with_capacity(cap) }
     }
 
     #[inline]
@@ -3005,5 +3006,44 @@ fn execute_infix_and_multi(
         if let Some(fc) = l0_fc {
             merged_facets.add_memory(fc, clock);
         }
+    }
+}
+
+#[cfg(test)]
+mod threshold_tests {
+    use super::*;
+
+    fn hit(ext_id: u64, score: f32) -> InternalHit {
+        InternalHit {
+            ext_id,
+            score,
+            seg_idx: 0,
+            internal_doc: ext_id as u32,
+            body_pos: None,
+            sort_year: 0,
+        }
+    }
+
+    #[test]
+    fn running_threshold_bounds_initial_capacity_and_tracks_kth_score() {
+        let empty = RunningThreshold::new(0);
+        assert_eq!(empty.heap.capacity(), 0);
+        assert_eq!(empty.lower_bound(), 0.0);
+
+        let huge = RunningThreshold::new(10_000_000);
+        assert!(
+            huge.heap.capacity() <= 4_097,
+            "unexpected initial heap capacity: {}",
+            huge.heap.capacity()
+        );
+        assert_eq!(huge.lower_bound(), 0.0);
+
+        let mut rt = RunningThreshold::new(2);
+        rt.push_hits(&[hit(1, 3.0)]);
+        assert_eq!(rt.lower_bound(), 0.0);
+        rt.push_hits(&[hit(2, 5.0), hit(3, 1.0)]);
+        assert_eq!(rt.lower_bound(), just_below(3.0));
+        rt.push_hits(&[hit(4, 7.0), hit(5, 4.0)]);
+        assert_eq!(rt.lower_bound(), just_below(5.0));
     }
 }

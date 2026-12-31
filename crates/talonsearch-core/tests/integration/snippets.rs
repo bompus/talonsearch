@@ -3111,3 +3111,83 @@ fn search_ids_include_scores_ranks_by_relevance_and_streams_json() {
     p.clear();
     assert_eq!(small.write_json(&mut p, 4).unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
 }
+
+#[test]
+fn several_indexes_private_doc_hydration_rehashes_text_id_filter_per_index() {
+    use talonsearch_core::{IndexSchema, SearchBody, SeveralIndexes};
+
+    let schema: IndexSchema = serde_json::from_value(serde_json::json!({
+        "fields": {
+            "sku": "text_id",
+            "title": "title",
+            "body": "text",
+            "notes": "private"
+        }
+    }))
+    .unwrap();
+    let dir_a = temp_dir("several_priv_text_id_a");
+    let dir_b = temp_dir("several_priv_text_id_b");
+    let eng_a = TalonEngine::open_or_create(&dir_a.0, schema.clone()).unwrap();
+    let eng_b = TalonEngine::open_or_create(&dir_b.0, schema).unwrap();
+    let put = |eng: &TalonEngine, rows: &[serde_json::Value]| {
+        let docs: Vec<DocInput> =
+            rows.iter().map(|v| eng.mapper().read_doc(v.as_object().unwrap()).unwrap()).collect();
+        eng.upsert_batch_live(docs).unwrap();
+    };
+    put(
+        &eng_a,
+        &[serde_json::json!({
+            "sku": "a-1",
+            "title": "Alpha mug",
+            "body": "ceramic",
+            "notes": "classified alpha"
+        })],
+    );
+    put(
+        &eng_b,
+        &[serde_json::json!({
+            "sku": "b-2",
+            "title": "Beryl mug",
+            "body": "emerald",
+            "notes": "classified beryl"
+        })],
+    );
+
+    for flush in [false, true] {
+        if flush {
+            eng_a.flush_l0(1).unwrap();
+            eng_b.flush_l0(1).unwrap();
+        }
+        let ab = SeveralIndexes::new(vec![("a", &eng_a), ("b", &eng_b)]).unwrap();
+        let ba = SeveralIndexes::new(vec![("b", &eng_b), ("a", &eng_a)]).unwrap();
+        for (order, multi) in [("AB", &ab), ("BA", &ba)] {
+            let body: SearchBody = serde_json::from_value(serde_json::json!({
+                "q": "beryl",
+                "include_private": true,
+                "include_docs": true,
+                "filter": { "sku": ["b-2"] }
+            }))
+            .unwrap();
+            let res = multi.search(&body.into_search_request(multi.mapper()).unwrap()).unwrap();
+            assert_eq!(res.hits.len(), 1, "order={order}, flush={flush}");
+            let hit = &res.hits[0];
+            assert_eq!(hit.index.as_deref(), Some("b"), "order={order}, flush={flush}");
+            assert_eq!(hit.key.as_deref(), Some("b-2"), "order={order}, flush={flush}");
+            let doc = hit.doc.as_ref().unwrap_or_else(|| {
+                panic!(
+                    "expected hydrated private doc for non-first index (order={order}, flush={flush})"
+                )
+            });
+            assert_eq!(doc.title, "Beryl mug", "order={order}, flush={flush}");
+            let mapped = serde_json::to_value(Mapped {
+                mapper: std::sync::Arc::clone(multi.mapper()),
+                inner: res,
+            })
+            .unwrap();
+            assert_eq!(
+                mapped["hits"][0]["doc"]["notes"], "classified beryl",
+                "order={order}, flush={flush}"
+            );
+        }
+    }
+}

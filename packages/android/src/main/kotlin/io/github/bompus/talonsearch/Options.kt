@@ -46,8 +46,19 @@ public class IdsOptions internal constructor() : MatchOptions() {
     /** The most IDs to return: all when it is null, and 0 only counts. */
     public var limit: Long? = null
 
+    /** Returns matching IDs ranked by descending BM25F relevance alongside [MatchingIds.scores]. */
+    public var includeScores: Boolean = false
+
+    /** Rank the typed form first when [includeScores] is true. Inherits the index setting when null. */
+    public var typedWordsFirst: Boolean? = null
+
     override fun toJson(): Map<String, Any?> =
-        super.toJson() + listOfNotNull(limit?.let { "limit" to it })
+        super.toJson() +
+            listOfNotNull(
+                limit?.let { "limit" to it },
+                if (includeScores) "include_scores" to true else null,
+                typedWordsFirst?.let { "typed_words_first" to it },
+            )
 }
 
 /** Options of [TalonNativeIndex.search]. */

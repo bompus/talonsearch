@@ -677,4 +677,51 @@ mod tests {
         drop(eng);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn cors_exposes_numeric_id_type_header_on_scored_ids() {
+        use std::io::Read;
+        let dir =
+            std::env::temp_dir().join(format!("talon_ids_cors_expose_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let slow = crate::metrics::SlowLog::new(None, false);
+        let reg = Arc::new(
+            IndexRegistry::open(
+                dir.clone(),
+                false,
+                false,
+                Vec::new(),
+                Some("https://app.example.com".to_owned()),
+                slow,
+            )
+            .unwrap(),
+        );
+        let index = reg.create_or_build("a", IndexSchema::default(), None, 1).unwrap();
+        index
+            .upsert_batch_live(vec![DocInput { id: 1, title: "mug".into(), ..DocInput::default() }])
+            .unwrap();
+        let runtime = crate::ServerRuntime::start(Arc::clone(&reg)).unwrap();
+        let (mut client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+        runtime.accept_stream(crate::ConnStream::Unix(server));
+        client
+            .write_all(
+                b"GET /indexes/a/ids?q=nomatch&include_scores=true HTTP/1.1\r\nHost: 127.0.0.1:7700\r\nOrigin: https://app.example.com\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+        let mut raw = Vec::new();
+        client.read_to_end(&mut raw).unwrap();
+        let (head, body) = read(&raw);
+        assert!(head.contains("200 OK"), "{head}");
+        assert!(head.contains("X-TalonSearch-Id-Type: number\r\n"), "{head}");
+        assert!(
+            head.contains("Access-Control-Expose-Headers: X-TalonSearch-Id-Type\r\n"),
+            "{head}"
+        );
+        let answer: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(answer["ids"], serde_json::json!([]));
+        assert_eq!(answer["scores"], serde_json::json!([]));
+        drop((runtime, reg));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

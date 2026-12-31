@@ -131,6 +131,15 @@ impl<'a> SeveralIndexes<'a> {
             if let Some(primaries) = primary_now {
                 let clock = req.clock();
                 let ticks = crate::clock::Ticks::new(&clock);
+                let per_index_filters: Vec<Cow<'_, crate::doc::FilterSpec>> = self
+                    .engines
+                    .iter()
+                    .map(|eng| {
+                        eng.mapper()
+                            .id_key()
+                            .map_or(Cow::Borrowed(&req.filter), |k| req.filter.with_id_key(k))
+                    })
+                    .collect();
                 let mut hydrated = 0usize;
                 for hit in &mut found.hits {
                     if req.only_doc.is_some_and(|only| hit.id != only) {
@@ -144,9 +153,10 @@ impl<'a> SeveralIndexes<'a> {
                     if let Some(pos) =
                         hit.index.as_deref().and_then(|n| self.names.iter().position(|&k| k == n))
                     {
+                        let filter = &per_index_filters[pos];
                         let hydrated = crate::EngineCore::get_doc_in_snap(&primaries[pos], hit.id)?;
-                        hit.doc = hydrated
-                            .filter(|doc| req.filter.is_empty() || req.filter.matches_doc(doc));
+                        hit.doc =
+                            hydrated.filter(|doc| filter.is_empty() || filter.matches_doc(doc));
                     }
                     clock.takes_doc(
                         || hit.doc.as_ref().map_or(0, crate::doc::doc_text_bytes),
