@@ -69,7 +69,7 @@ const MAX_PFOR_EXC: usize = 32;
 /// Bytes that one packed byte stands for at most: four of them can be a block of 128 KiB.
 pub(crate) const MOST_PER_PACKED_BYTE: usize = 32 * 1024;
 /// Upper bound on any single unpacked zstd part or block (matches the format's u32 block limit).
-const MAX_DECOMPRESSED_PART: usize = u32::MAX as usize;
+pub(crate) const MAX_DECOMPRESSED_PART: usize = u32::MAX as usize;
 /// Frames declaring more than this stream piece by piece instead of pre-allocating up front.
 const DIRECT_UNPACK_CAP: usize = 16 * 1024 * 1024;
 
@@ -137,11 +137,13 @@ pub(crate) fn zstd_decompress_into(
     unpack(src, dict, out)
 }
 
-/// Unpacks a part of a file at once into room of the right size, when the part says what that is.
+/// Unpacks a part of a file at once into room of the right size, enforcing `limit` before
+/// allocating or materializing the output.
 #[cfg(not(target_family = "wasm"))]
-pub(crate) fn unpack_part(packed: &[u8]) -> std::io::Result<Vec<u8>> {
+pub(crate) fn unpack_part_with_limit(packed: &[u8], limit: usize) -> std::io::Result<Vec<u8>> {
     use std::io::{Error, ErrorKind};
-    let most = packed.len().saturating_mul(MOST_PER_PACKED_BYTE).min(MAX_DECOMPRESSED_PART);
+    let most =
+        packed.len().saturating_mul(MOST_PER_PACKED_BYTE).min(MAX_DECOMPRESSED_PART).min(limit);
     match zstd::zstd_safe::get_frame_content_size(packed) {
         Ok(Some(size)) => {
             let size = usize::try_from(size).unwrap_or(usize::MAX);
@@ -168,10 +170,22 @@ pub(crate) fn unpack_part(packed: &[u8]) -> std::io::Result<Vec<u8>> {
     }
 }
 
+/// Unpacks a part of a file at once into room of the right size, when the part says what that is.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn unpack_part(packed: &[u8]) -> std::io::Result<Vec<u8>> {
+    unpack_part_with_limit(packed, MAX_DECOMPRESSED_PART)
+}
+
+#[cfg(target_family = "wasm")]
+pub(crate) fn unpack_part_with_limit(packed: &[u8], limit: usize) -> std::io::Result<Vec<u8>> {
+    let most =
+        packed.len().saturating_mul(MOST_PER_PACKED_BYTE).min(MAX_DECOMPRESSED_PART).min(limit);
+    crate::block_zstd::unpack_part_bounded(packed, most)
+}
+
 #[cfg(target_family = "wasm")]
 pub(crate) fn unpack_part(packed: &[u8]) -> std::io::Result<Vec<u8>> {
-    let most = packed.len().saturating_mul(MOST_PER_PACKED_BYTE).min(MAX_DECOMPRESSED_PART);
-    crate::block_zstd::unpack_part_bounded(packed, most)
+    unpack_part_with_limit(packed, MAX_DECOMPRESSED_PART)
 }
 
 /// The bit of a packed frequency that says that the document has the word just as it was typed.

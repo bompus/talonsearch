@@ -40,8 +40,75 @@ fn an_index_opened_by_a_relative_path_stays_the_same_when_the_program_goes_elsew
         }
     }
     upgrade_goes_on_there(&root);
+    empty_source_path_bundle_exports_are_refused(&root);
     std::env::set_current_dir(std::env::temp_dir()).unwrap();
     std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Passing an empty source path (`Path::new("")`) when the working directory is a cold
+/// companion or cold public index must be refused by both stream and file bundle exports.
+fn empty_source_path_bundle_exports_are_refused(root: &Path) {
+    use std::io::ErrorKind;
+    use talonsearch_core::bundle::{write_bundle_file_from_dir, write_bundle_from_dir};
+
+    // 1. Cold private companion index as current working directory.
+    let priv_root = root.join("with_private");
+    let priv_schema: IndexSchema =
+        serde_json::from_str(r#"{"fields": {"title": "title", "secret": "private"}}"#).unwrap();
+    let priv_eng = TalonEngine::create_empty(&priv_root, priv_schema).unwrap();
+    let docs = priv_eng
+        .mapper()
+        .parse_docs(br#"[{"id":1,"title":"Public","secret":"classified_cwd_token"}]"#)
+        .unwrap();
+    priv_eng.upsert_batch_live(docs).unwrap();
+    priv_eng.compact(1).unwrap();
+    drop(priv_eng);
+
+    let companion_dir = priv_root.join("private");
+    let _ = std::fs::remove_file(companion_dir.join("state.shm"));
+    std::env::set_current_dir(&companion_dir).unwrap();
+
+    let err = write_bundle_from_dir(Path::new(""), &mut Vec::new()).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err}");
+    let outside_comp = root.join("comp_from_empty.tsb");
+    let err = write_bundle_file_from_dir(Path::new(""), &outside_comp).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err}");
+    assert!(!outside_comp.exists());
+    let err = write_bundle_file_from_dir(Path::new(""), Path::new("inside.tsb")).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err}");
+    assert!(!companion_dir.join("inside.tsb").exists());
+
+    // 2. Cold public index as current working directory.
+    let pub_root = root.join("public_cold");
+    let pub_eng = TalonEngine::create_empty(&pub_root, IndexSchema::default()).unwrap();
+    pub_eng
+        .upsert_live(DocInput { id: 1, title: "Cold public".into(), ..DocInput::default() })
+        .unwrap();
+    pub_eng.compact(1).unwrap();
+    drop(pub_eng);
+
+    let _ = std::fs::remove_file(pub_root.join("state.shm"));
+    std::env::set_current_dir(&pub_root).unwrap();
+
+    let err = write_bundle_from_dir(Path::new(""), &mut Vec::new()).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err}");
+    let outside_pub = root.join("pub_from_empty.tsb");
+    let err = write_bundle_file_from_dir(Path::new(""), &outside_pub).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err}");
+    assert!(!outside_pub.exists());
+    let err = write_bundle_file_from_dir(Path::new(""), Path::new("inside.tsb")).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err}");
+    assert!(!pub_root.join("inside.tsb").exists());
+
+    // Explicit `.` still enforces the inside-source guard while allowing export outside.
+    let err = write_bundle_file_from_dir(Path::new("."), Path::new("inside.tsb")).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err}");
+    assert!(!pub_root.join("inside.tsb").exists());
+
+    let outside_dot = root.join("pub_from_dot.tsb");
+    let stats = write_bundle_file_from_dir(Path::new("."), &outside_dot).unwrap();
+    assert_eq!(stats.documents, 1);
+    assert!(outside_dot.is_file());
 }
 
 /// The caller of an upgrade can go elsewhere before it begins.

@@ -8,7 +8,9 @@
 
 use crate::checked::Checked;
 use crate::clock::Ticks;
-use crate::codec::{read_varint, unpack_part, write_varint, MOST_PER_PACKED_BYTE};
+use crate::codec::{
+    unpack_part, unpack_part_with_limit, write_varint, MAX_DECOMPRESSED_PART, MOST_PER_PACKED_BYTE,
+};
 use crate::dict::{pack_checked, pack_prefix_u64, CheckedPacker, FrontCodedStrings, FC_BLOCK};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
@@ -99,21 +101,41 @@ fn damaged(what: &str) -> io::Error {
 /// A length of 255 can stand for a much longer word. Read just the block lengths
 /// before making room for the text. Each spelling then has one varint and,
 /// when the index ranks forms, one more byte.
-#[cfg(not(target_family = "wasm"))]
-fn check_long_part(packed: &[u8], size: u64, count: usize) -> io::Result<()> {
-    use std::io::Read;
-    let mut input = zstd::Decoder::with_buffer(packed)?.take(size);
+fn check_long_part_prefix(prefix: &[u8], size: u64, count: usize) -> io::Result<()> {
+    let mut cur = 0usize;
     let mut text = 0u32;
     for _ in 0..count.div_ceil(FC_BLOCK) {
         text = text
-            .checked_add(crate::dict::read_varint_stream(&mut input)?)
+            .checked_add(InfixDict::read_varint_checked(prefix, &mut cur)?)
             .ok_or_else(|| damaged("the word offsets overflow"))?;
     }
-    let remaining = input.limit().saturating_sub(u64::from(text));
+    let remaining = size
+        .checked_sub(cur as u64)
+        .and_then(|r| r.checked_sub(u64::from(text)))
+        .ok_or_else(|| damaged("a part has a wrong length for its blocks"))?;
     if !(count as u64..=6 * count as u64).contains(&remaining) {
         return Err(damaged("a part has a wrong length for its blocks"));
     }
     Ok(())
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn check_long_part(packed: &[u8], size: u64, count: usize) -> io::Result<()> {
+    use std::io::Read;
+    let blocks = count.div_ceil(FC_BLOCK);
+    let max_prefix = blocks.saturating_mul(5);
+    let mut input = zstd::Decoder::with_buffer(packed)?.take(size.min(max_prefix as u64));
+    let mut prefix = Vec::with_capacity(max_prefix);
+    input.read_to_end(&mut prefix)?;
+    check_long_part_prefix(&prefix, size, count)
+}
+
+#[cfg(target_family = "wasm")]
+fn check_long_part(packed: &[u8], size: u64, count: usize) -> io::Result<()> {
+    let blocks = count.div_ceil(FC_BLOCK);
+    let max_prefix = blocks.saturating_mul(5);
+    let prefix = crate::block_zstd::read_part_prefix(packed, max_prefix)?;
+    check_long_part_prefix(&prefix, size, count)
 }
 
 /// The spellings of an open segment.
@@ -200,8 +222,11 @@ impl InfixDict {
     fn keys(&self) -> &BlockKeys {
         let read = || {
             let blocks = self.block_count();
-            let raw = unpack_part(self.section(1)?)?;
-            if raw.len() != blocks * 10 {
+            let expected = blocks
+                .checked_mul(10)
+                .ok_or_else(|| damaged("the list of its blocks has a wrong length"))?;
+            let raw = unpack_part_with_limit(self.section(1)?, expected)?;
+            if raw.len() != expected {
                 return Err(damaged("the list of its blocks has a wrong length"));
             }
             let (first, lengths) = raw.split_at(blocks * 8);
@@ -265,6 +290,29 @@ impl InfixDict {
         Ok(Part { words, of_words, forms })
     }
 
+    fn validate_part_size(&self, at: usize, packed: &[u8], count: usize) -> io::Result<usize> {
+        #[cfg(not(target_family = "wasm"))]
+        let size = zstd::zstd_safe::get_frame_content_size(packed).ok().flatten();
+        #[cfg(target_family = "wasm")]
+        let size = crate::block_zstd::frame_content_size(packed);
+
+        let blocks = count.div_ceil(FC_BLOCK);
+        let most = packed.len().saturating_mul(MOST_PER_PACKED_BYTE).min(MAX_DECOMPRESSED_PART);
+        let size = size.filter(|&size| size <= most as u64);
+        let size = size.ok_or_else(|| damaged("a part has no size that it can have"))?;
+        // With short words each has at most 255 bytes, three u32 varints and an optional form byte.
+        if size > (count * (255 + 15 + 1) + blocks * 5) as u64 {
+            if let Some(keys) = self.keys.get() {
+                let start = at * PART_BLOCKS;
+                if !keys.longest[start..start + blocks].contains(&u8::MAX) {
+                    return Err(damaged("a part is too large for its words"));
+                }
+            }
+            check_long_part(packed, size, count)?;
+        }
+        usize::try_from(size).map_err(|_| damaged("a part has no size that it can have"))
+    }
+
     #[cfg(target_family = "wasm")]
     fn read_part_wasm(&self, at: usize) -> io::Result<Part> {
         let ends = self.section(0)?;
@@ -276,7 +324,8 @@ impl InfixDict {
         }
         let packed = self.file.try_slice(self.sections[2].start + start, end - start)?;
         let count = (self.count - at * PART_BLOCKS * FC_BLOCK).min(PART_BLOCKS * FC_BLOCK);
-        let raw = unpack_part(packed)?;
+        let size = self.validate_part_size(at, packed, count)?;
+        let raw = unpack_part_with_limit(packed, size)?;
         Self::decode_part_bytes(&raw, count)
     }
 
@@ -290,23 +339,9 @@ impl InfixDict {
             return Err(damaged("a part is missing"));
         }
         let packed = self.file.try_slice(self.sections[2].start + start, end - start)?;
-        let size = zstd::zstd_safe::get_frame_content_size(packed).ok().flatten();
         let count = (self.count - at * PART_BLOCKS * FC_BLOCK).min(PART_BLOCKS * FC_BLOCK);
-        let blocks = count.div_ceil(FC_BLOCK);
-        let most = packed.len().saturating_mul(MOST_PER_PACKED_BYTE);
-        let size = size.filter(|&size| size <= most as u64);
-        let size = size.ok_or_else(|| damaged("a part has no size that it can have"))?;
-        // With short words each has at most 255 bytes, three u32 varints and an optional form byte.
-        if size > (count * (255 + 15 + 1) + blocks * 5) as u64 {
-            if let Some(keys) = self.keys.get() {
-                let start = at * PART_BLOCKS;
-                if !keys.longest[start..start + blocks].contains(&u8::MAX) {
-                    return Err(damaged("a part is too large for its words"));
-                }
-            }
-            check_long_part(packed, size, count)?;
-        }
-        let raw = unpacker.decompress(packed, size as usize)?;
+        let size = self.validate_part_size(at, packed, count)?;
+        let raw = unpacker.decompress(packed, size)?;
         Self::decode_part_bytes(&raw, count)
     }
 
@@ -462,26 +497,70 @@ impl InfixDict {
         found
     }
 
+    fn decode_grams(raw: &[u8], lists: &[u8]) -> io::Result<Grams> {
+        // The lists themselves are not packed.
+        let sum = crc32fast::hash(lists).to_le_bytes();
+        if raw.get(..4) != Some(&sum[..]) {
+            return Err(damaged("the lists of its letters are not what was written"));
+        }
+        let (mut cur, mut key, mut end) = (4usize, 0u32, 0u32);
+        let mut grams = Grams::default();
+        while cur < raw.len() {
+            key = key
+                .checked_add(Self::read_varint_checked(raw, &mut cur)?)
+                .ok_or_else(|| damaged("the gram keys overflow"))?;
+            end = end
+                .checked_add(Self::read_varint_checked(raw, &mut cur)?)
+                .ok_or_else(|| damaged("the gram list offsets overflow"))?;
+            grams.keys.push(key);
+            grams.ends.push(end);
+        }
+        if end as usize != lists.len() {
+            return Err(damaged("the lists of its letters have a wrong length"));
+        }
+        Ok(grams)
+    }
+
+    fn unpack_block_list(list: &[u8], blocks: &mut Vec<u32>, ticks: &Ticks<'_>) -> io::Result<()> {
+        ticks.tick_list(list.len() as u32);
+        let (mut cur, mut block) = (0usize, 0u32);
+        while cur < list.len() {
+            block = block
+                .checked_add(Self::read_varint_checked(list, &mut cur)?)
+                .ok_or_else(|| damaged("a block list overflows"))?;
+            blocks.push(block);
+        }
+        Ok(())
+    }
+
+    // Leaves only those that are in `list` too. Both are in order.
+    fn keep_block_list(list: &[u8], blocks: &mut Vec<u32>, ticks: &Ticks<'_>) -> io::Result<()> {
+        let (mut cur, mut block, mut at, mut kept) = (0usize, 0u32, 0usize, 0usize);
+        for turn in 0.. {
+            if cur == list.len() || at == blocks.len() {
+                break;
+            }
+            ticks.turn(turn);
+            block = block
+                .checked_add(Self::read_varint_checked(list, &mut cur)?)
+                .ok_or_else(|| damaged("a block list overflows"))?;
+            while at < blocks.len() && blocks[at] < block {
+                at += 1;
+            }
+            if blocks.get(at) == Some(&block) {
+                blocks[kept] = block;
+                kept += 1;
+                at += 1;
+            }
+        }
+        blocks.truncate(kept);
+        Ok(())
+    }
+
     fn grams(&self, table: usize) -> &Grams {
         let read = || {
             let raw = unpack_part(self.section(3 + 2 * table)?)?;
-            // The lists themselves are not packed.
-            let sum = crc32fast::hash(self.section(4 + 2 * table)?).to_le_bytes();
-            if raw.get(..4).is_some_and(|wanted| wanted != sum) {
-                return Err(damaged("the lists of its letters are not what was written"));
-            }
-            let (mut cur, mut key, mut end) = (4, 0, 0);
-            let mut grams = Grams::default();
-            while cur < raw.len() {
-                key += read_varint(&raw, &mut cur);
-                end += read_varint(&raw, &mut cur);
-                grams.keys.push(key);
-                grams.ends.push(end);
-            }
-            if end as usize != self.sections[4 + 2 * table].len() {
-                return Err(damaged("the lists of its letters have a wrong length"));
-            }
-            Ok(grams)
+            Self::decode_grams(&raw, self.section(4 + 2 * table)?)
         };
         kept(&self.file, &self.grams[table], read)
     }
@@ -497,40 +576,15 @@ impl InfixDict {
             let start = if at == 0 { 0 } else { grams.ends[at - 1] };
             &lists[start as usize..grams.ends[at] as usize]
         };
-        let unpack = |list: &[u8], blocks: &mut Vec<u32>| {
-            ticks.tick_list(list.len() as u32);
-            let (mut cur, mut block) = (0, 0);
-            while cur < list.len() {
-                block += read_varint(list, &mut cur);
-                blocks.push(block);
-            }
-        };
-        // Leaves only those that are in `list` too. Both are in order.
-        let keep = |list: &[u8], blocks: &mut Vec<u32>| {
-            let (mut cur, mut block, mut at, mut kept) = (0, 0, 0, 0);
-            for turn in 0.. {
-                if cur == list.len() || at == blocks.len() {
-                    break;
-                }
-                ticks.turn(turn);
-                block += read_varint(list, &mut cur);
-                while at < blocks.len() && blocks[at] < block {
-                    at += 1;
-                }
-                if blocks.get(at) == Some(&block) {
-                    blocks[kept] = block;
-                    kept += 1;
-                    at += 1;
-                }
-            }
-            blocks.truncate(kept);
-        };
         let mut blocks = Vec::new();
         if let [a, b] = *part {
             let from = gram(&[a, b, 0]);
             let start = grams.keys.partition_point(|&key| key < from);
             let end = grams.keys.partition_point(|&key| key <= from | 0xff);
-            (start..end).for_each(|at| unpack(list(at), &mut blocks));
+            for at in start..end {
+                Self::unpack_block_list(list(at), &mut blocks, ticks)
+                    .unwrap_or_else(|e| self.file.stop(&e));
+            }
             ticks.sort(&mut blocks, u32::cmp);
             blocks.dedup();
             return blocks;
@@ -545,14 +599,15 @@ impl InfixDict {
             (a.len(), a.as_ptr()).cmp(&(b.len(), b.as_ptr()))
         });
         found.dedup_by_key(|list| list.as_ptr());
-        unpack(found[0], &mut blocks);
+        Self::unpack_block_list(found[0], &mut blocks, ticks)
+            .unwrap_or_else(|e| self.file.stop(&e));
         for list in &found[1..] {
             // To look through a few blocks takes less time than another list.
             if blocks.len() <= 8 {
                 break;
             }
             ticks.tick_list(list.len() as u32);
-            keep(list, &mut blocks);
+            Self::keep_block_list(list, &mut blocks, ticks).unwrap_or_else(|e| self.file.stop(&e));
         }
         blocks
     }
@@ -962,5 +1017,168 @@ pub(crate) mod tests {
                 "spelling delta {bad_spelling:?}"
             );
         }
+    }
+
+    #[test]
+    fn gram_table_and_block_lists_reject_truncated_and_overflowing_varints() {
+        let lists = [0u8; 1];
+        let sum = crc32fast::hash(&lists).to_le_bytes();
+
+        // Gram table shorter than 4-byte checksum is rejected.
+        assert!(InfixDict::decode_grams(&[0, 1, 2], &lists).is_err());
+
+        // Truncated continuation byte or overflow in gram key or gram list offset.
+        for tail in [
+            &[0x80][..],
+            &[0x01, 0x80][..],
+            &[0xff, 0xff, 0xff, 0xff, 0x10, 0x01][..],
+            &[0x01, 0xff, 0xff, 0xff, 0xff, 0x10][..],
+        ] {
+            let mut raw = sum.to_vec();
+            raw.extend_from_slice(tail);
+            assert!(InfixDict::decode_grams(&raw, &lists).is_err(), "gram tail {tail:?}");
+        }
+
+        // Truncated continuation byte or overflow in block list unpack & intersect.
+        let clock = Clock::new(Some(0), None);
+        let ticks = Ticks::new(&clock);
+        for bad_list in [
+            &[0x80][..],
+            &[0x00, 0x80][..],
+            &[0xff, 0xff, 0xff, 0xff, 0x10][..],
+            &[0xff, 0xff, 0xff, 0xff, 0x80, 0x00][..],
+        ] {
+            let mut out = Vec::new();
+            assert!(
+                InfixDict::unpack_block_list(bad_list, &mut out, &ticks).is_err(),
+                "unpack {bad_list:?}"
+            );
+            let mut keep_in = vec![0u32, 1, 2];
+            assert!(
+                InfixDict::keep_block_list(bad_list, &mut keep_in, &ticks).is_err(),
+                "keep {bad_list:?}"
+            );
+        }
+
+        // End-to-end `blocks_with` on a crafted infix.zst with a truncated continuation byte in
+        // section 4 (block lists) must return Err via `whole` without panicking.
+        let all = BTreeMap::from([(b"abcdef".to_vec(), Spelling::new(1, 0))]);
+        let raw = bytes_of(&all);
+        let mut lens = [0usize; 7];
+        for (i, len) in lens.iter_mut().enumerate() {
+            *len = u32::from_le_bytes(raw[(i + 3) * 4..(i + 4) * 4].try_into().unwrap()) as usize;
+        }
+        let mut starts = [0usize; 7];
+        let mut off = super::HEADER * 4;
+        for i in 0..7 {
+            starts[i] = off;
+            off += lens[i];
+        }
+        // Replace section 4 (block lists) with a single truncated continuation byte `[0x80]`
+        // and update section 3 (compressed gram table) so its CRC and end offset match.
+        let bad_lists = vec![0x80u8];
+        let mut gram_raw = crc32fast::hash(&bad_lists).to_le_bytes().to_vec();
+        super::write_varint(super::gram(b"abc"), &mut gram_raw);
+        super::write_varint(1, &mut gram_raw);
+        let bad_grams = super::pack_checked(&gram_raw).unwrap();
+
+        let mut rebuilt = Vec::new();
+        rebuilt.extend_from_slice(&raw[..super::HEADER * 4]);
+        let mut new_sections: [Vec<u8>; 7] =
+            std::array::from_fn(|i| raw[starts[i]..starts[i] + lens[i]].to_vec());
+        new_sections[3] = bad_grams;
+        new_sections[4] = bad_lists;
+        for (i, sec) in new_sections.iter().enumerate() {
+            rebuilt[(i + 3) * 4..(i + 4) * 4].copy_from_slice(&(sec.len() as u32).to_le_bytes());
+        }
+        for sec in &new_sections {
+            rebuilt.extend_from_slice(sec);
+        }
+        let hdr_end = super::HEADER * 4 + new_sections[0].len();
+        let hdr_crc = crc32fast::hash(&rebuilt[8..hdr_end]);
+        rebuilt[4..8].copy_from_slice(&hdr_crc.to_le_bytes());
+
+        let len = rebuilt.len();
+        let infix = InfixDict::open(Checked::from_bytes(
+            std::sync::Arc::from(rebuilt),
+            0..len,
+            "bundle".to_owned(),
+            "infix.zst",
+            std::sync::Arc::new(std::sync::OnceLock::new()),
+        ))
+        .unwrap();
+        let err = whole(|| Ok(infix.blocks_with(b"abc", false, &ticks))).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{err}");
+    }
+
+    #[test]
+    fn oversized_key_table_and_inconsistent_long_word_part_are_rejected_within_bounds() {
+        // Compress 1 MiB of zeros (tiny compressed payload, far above a 1-block key table's
+        // 10-byte structural bound).
+        let huge_zeros = vec![0u8; 1024 * 1024];
+        let huge_packed = super::pack_checked(&huge_zeros).unwrap();
+        assert!(huge_packed.len() < 1024);
+        assert!(super::unpack_part_with_limit(&huge_packed, 10).is_err());
+
+        // Replace section 1 (block keys) of a 1-block infix dict with the 1 MiB packed payload.
+        let all = BTreeMap::from([(b"alpha".to_vec(), Spelling::new(1, 0))]);
+        let raw = bytes_of(&all);
+        let mut lens = [0usize; 7];
+        for (i, len) in lens.iter_mut().enumerate() {
+            *len = u32::from_le_bytes(raw[(i + 3) * 4..(i + 4) * 4].try_into().unwrap()) as usize;
+        }
+        let mut starts = [0usize; 7];
+        let mut off = super::HEADER * 4;
+        for i in 0..7 {
+            starts[i] = off;
+            off += lens[i];
+        }
+        let mut sections: [Vec<u8>; 7] =
+            std::array::from_fn(|i| raw[starts[i]..starts[i] + lens[i]].to_vec());
+        sections[1] = huge_packed.clone();
+
+        let mut rebuilt = Vec::new();
+        rebuilt.extend_from_slice(&raw[..super::HEADER * 4]);
+        for (i, sec) in sections.iter().enumerate() {
+            rebuilt[(i + 3) * 4..(i + 4) * 4].copy_from_slice(&(sec.len() as u32).to_le_bytes());
+        }
+        for sec in &sections {
+            rebuilt.extend_from_slice(sec);
+        }
+        let hdr_end = super::HEADER * 4 + sections[0].len();
+        let hdr_crc = crc32fast::hash(&rebuilt[8..hdr_end]);
+        rebuilt[4..8].copy_from_slice(&hdr_crc.to_le_bytes());
+
+        let len = rebuilt.len();
+        let infix = InfixDict::open(Checked::from_bytes(
+            std::sync::Arc::from(rebuilt),
+            0..len,
+            "bundle".to_owned(),
+            "infix.zst",
+            std::sync::Arc::new(std::sync::OnceLock::new()),
+        ))
+        .unwrap();
+        let err = whole(|| Ok(infix.lookup(b"alpha"))).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{err}");
+
+        // An inconsistent long-word part (declared size 1 MiB, block length 0 -> remaining >> 6*count)
+        // is rejected before decompressing the full payload.
+        assert!(super::check_long_part(&huge_packed, huge_zeros.len() as u64, 1).is_err());
+
+        // A valid long word (> 255 bytes) passes structural validation and still loads cleanly.
+        let long_word = vec![b'z'; 1024];
+        let valid_long =
+            BTreeMap::from([(long_word.clone(), Spelling::new(7, super::HAS_ACCENTS))]);
+        let valid_raw = bytes_of(&valid_long);
+        let valid_len = valid_raw.len();
+        let valid_infix = InfixDict::open(Checked::from_bytes(
+            std::sync::Arc::from(valid_raw),
+            0..valid_len,
+            "bundle".to_owned(),
+            "infix.zst",
+            std::sync::Arc::new(std::sync::OnceLock::new()),
+        ))
+        .unwrap();
+        assert_eq!(valid_infix.lookup(&long_word), Some(Spelling::new(7, super::HAS_ACCENTS)));
     }
 }
