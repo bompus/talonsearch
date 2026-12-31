@@ -56,7 +56,9 @@ impl FilterFlags {
 
     #[inline]
     pub(super) fn of(filter: &FilterSpec) -> Self {
-        if filter.id_filter.is_none() && filter.any.is_none() {
+        // One discriminant check for plain filters: `may_have_ids` is false only when
+        // there is no ID filter at the root or in any branch (see `FilterSpec`).
+        if !filter.may_have_ids() {
             return Self::PLAIN;
         }
         Self::of_slow(filter)

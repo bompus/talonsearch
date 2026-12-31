@@ -190,6 +190,11 @@ pub struct FilterSpec {
     /// and every group must match (`AND` across groups and top-level predicates).
     /// Boxed to keep `FilterSpec` compact on the common non-OR filter path.
     pub any: Option<Box<Vec<Vec<FilterSpec>>>>,
+    /// Conservative discriminant: set by `id_filter_mut`, `push_any_group`, and
+    /// `extend_any_groups`, so `false` proves there is no ID filter at the root or in any
+    /// branch. `true` only means ID filters must be checked the slow way. Code that sets
+    /// `id_filter` or `any` directly must set this too.
+    pub ids_may_be_present: bool,
 }
 
 impl FilterSpec {
@@ -205,8 +210,16 @@ impl FilterSpec {
         self.any.as_deref().is_some_and(|g| !g.is_empty())
     }
 
+    /// Whether this filter may carry primary-ID constraints at the root or in any branch.
+    /// `false` is exact (no ID filter anywhere); `true` is conservative.
+    #[inline]
+    pub(crate) fn may_have_ids(&self) -> bool {
+        self.ids_may_be_present
+    }
+
     /// Appends one disjunctive `OR` group of branches.
     pub fn push_any_group(&mut self, group: Vec<FilterSpec>) {
+        self.ids_may_be_present = true;
         self.any.get_or_insert_with(|| Box::new(Vec::new())).push(group);
     }
 
@@ -214,6 +227,7 @@ impl FilterSpec {
     pub fn extend_any_groups(&mut self, groups: impl IntoIterator<Item = Vec<FilterSpec>>) {
         let mut iter = groups.into_iter().peekable();
         if iter.peek().is_some() {
+            self.ids_may_be_present = true;
             self.any.get_or_insert_with(|| Box::new(Vec::new())).extend(iter);
         }
     }
@@ -301,6 +315,7 @@ impl FilterSpec {
 
     /// Returns a mutable reference to the boxed [`IdFilter`], allocating it if needed.
     pub fn id_filter_mut(&mut self) -> &mut IdFilter {
+        self.ids_may_be_present = true;
         self.id_filter.get_or_insert_with(|| Box::new(IdFilter::default()))
     }
 
@@ -1590,6 +1605,32 @@ pub struct SegmentProfile {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The plain-filter discriminant must stay exact: `false` only when no ID filter can
+    /// be present, and set by every mutator that can add one.
+    #[test]
+    fn may_have_ids_discriminant_tracks_id_filter_mutators() {
+        let plain = FilterSpec { status: Some("active".into()), ..FilterSpec::default() };
+        assert!(!plain.may_have_ids() && !plain.has_ids());
+
+        let mut by_id = FilterSpec::default();
+        by_id.id_filter_mut().ids = Some(vec![1]);
+        assert!(by_id.may_have_ids() && by_id.has_ids());
+
+        let mut by_group = FilterSpec::default();
+        by_group.push_any_group(vec![FilterSpec::default()]);
+        assert!(by_group.may_have_ids() && !by_group.has_ids());
+
+        let mut by_extend = FilterSpec::default();
+        by_extend.extend_any_groups([vec![FilterSpec::default()]]);
+        assert!(by_extend.may_have_ids() && !by_extend.has_ids());
+
+        by_extend.extend_any_groups(std::iter::empty());
+        assert!(by_extend.may_have_ids());
+        let mut untouched = FilterSpec::default();
+        untouched.extend_any_groups(std::iter::empty());
+        assert!(!untouched.may_have_ids());
+    }
 
     #[test]
     fn requests_at_the_limits_pass_and_one_more_is_refused() {
