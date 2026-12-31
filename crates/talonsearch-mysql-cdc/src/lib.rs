@@ -251,12 +251,14 @@ pub fn unsupported_where_fk_action_error(
 /// - `ON DELETE CASCADE` on **any** column of the table is rejected (silently deletes matching
 ///   rows).
 /// - Value-mutating actions (`ON DELETE SET NULL`/`SET DEFAULT` and `ON UPDATE
-///   CASCADE`/`SET NULL`/`SET DEFAULT`) on any `source.where` predicate column OR the document-ID
-///   column (`id_col`) are rejected (silently mutate membership or document identity).
+///   CASCADE`/`SET NULL`/`SET DEFAULT`) on any `source.where` predicate column, the document-ID
+///   column (`id_col`), `soft_delete`, or any mapped document column (`mapped_cols`) are rejected
+///   (silently mutate membership, document identity, or indexed content).
 pub fn mysql_where_fk_problems<'a, I>(
     label: &str,
     id_col: &str,
     where_cols: &[&str],
+    mapped_cols: &[&str],
     server_version: &str,
     rows: I,
 ) -> Vec<String>
@@ -279,7 +281,8 @@ where
         }
         let is_where_col = where_cols.iter().any(|c| c.eq_ignore_ascii_case(col));
         let is_id_col = col.eq_ignore_ascii_case(id_col);
-        if !is_where_col && !is_id_col {
+        let is_mapped_col = mapped_cols.iter().any(|c| c.eq_ignore_ascii_case(col));
+        if !is_where_col && !is_id_col && !is_mapped_col {
             continue;
         }
         let mut actions = Vec::new();
@@ -292,8 +295,10 @@ where
         if !actions.is_empty() {
             let target_desc = if is_where_col {
                 format!("`where.{col}`")
-            } else {
+            } else if is_id_col {
                 format!("document ID column `{col}`")
+            } else {
+                format!("mapped column `{col}`")
             };
             problems.push(
                 unsupported_where_fk_action_error(
@@ -620,33 +625,35 @@ impl MysqlCdcProcessor {
         unsigned_flags: Vec<bool>,
         labels: Vec<Option<Vec<String>>>,
     ) {
-        self.gone.remove(&format!("{schema}.{table}"));
-        self.table_columns.insert(format!("{schema}.{table}"), columns);
+        let raw_key = format!("{schema}.{table}");
+        let key = self.canonical_target_key(&raw_key).unwrap_or(raw_key);
+        self.gone.remove(&key);
+        self.table_columns.insert(key.clone(), columns);
         let types = column_types.into_iter().map(|t| {
             let types = binlog_types(&t);
             (t, types)
         });
-        self.table_types.insert(format!("{schema}.{table}"), types.collect());
+        self.table_types.insert(key, types.collect());
         self.decoder.set_table_unsigned(schema, table, unsigned_flags);
         self.decoder.set_table_labels(schema, table, labels);
     }
 
     pub(crate) fn set_charsets(&mut self, key: &str, charsets: Vec<(String, String)>) {
+        let key = self.canonical_target_key(key).unwrap_or_else(|| key.to_owned());
         let map: FxHashMap<String, String> = charsets
             .into_iter()
             .map(|(col, cs)| (col.to_lowercase(), cs.to_ascii_lowercase()))
             .collect();
-        self.charsets.insert(key.to_owned(), map);
+        self.charsets.insert(key, map);
     }
 
     pub(crate) fn set_virtual_columns(&mut self, key: &str, virtual_cols: Vec<String>) {
+        let key = self.canonical_target_key(key).unwrap_or_else(|| key.to_owned());
         if virtual_cols.is_empty() {
-            self.virtual_cols.remove(key);
+            self.virtual_cols.remove(&key);
         } else {
-            self.virtual_cols.insert(
-                key.to_owned(),
-                virtual_cols.into_iter().map(|c| c.to_ascii_lowercase()).collect(),
-            );
+            self.virtual_cols
+                .insert(key, virtual_cols.into_iter().map(|c| c.to_ascii_lowercase()).collect());
         }
     }
 
@@ -972,25 +979,32 @@ impl MysqlCdcProcessor {
     pub fn set_case_insensitive_tables(&mut self, insensitive: bool) {
         self.case_insensitive_tables = insensitive;
         self.decoder.case_insensitive_tables = insensitive;
+        self.targets.set_case_insensitive_tables(insensitive);
     }
 
     /// Resolves a DDL or binlog `schema.table` name to the canonical key registered in
-    /// `self.targets`, matching ASCII-case-insensitively only when `self.case_insensitive_tables`
-    /// is enabled.
+    /// `self.targets`, preferring any direct table mapping over followed-query-only spellings so
+    /// mixed-case direct mappings and followed queries targeting the same physical table under
+    /// `lower_case_table_names != 0` always share one canonical metadata/revalidation key.
     fn canonical_target_key(&self, key: &str) -> Option<String> {
-        if self.targets.is_followed(key) {
-            return Some(key.to_owned());
+        if let Some(direct) = self.targets.table_key(key) {
+            return Some(direct.to_owned());
         }
-        if !self.case_insensitive_tables {
+        if !self.targets.is_followed(key) {
             return None;
         }
-        for m in self.targets.mappings() {
-            let candidate = format!("{}.{}", m.schema, m.table);
-            if candidate.eq_ignore_ascii_case(key) {
-                return Some(candidate);
-            }
-        }
-        None
+        self.targets
+            .mappings()
+            .iter()
+            .map(|m| format!("{}.{}", m.schema, m.table))
+            .find(|candidate| {
+                if self.case_insensitive_tables {
+                    candidate.eq_ignore_ascii_case(key)
+                } else {
+                    candidate == key
+                }
+            })
+            .or_else(|| Some(key.to_owned()))
     }
 
     /// Marks a table as absent/moved away before streaming begins (for example, after an offline
@@ -998,7 +1012,8 @@ impl MysqlCdcProcessor {
     /// `TABLE_MAP` for a recreated table triggers `READ_AGAIN` and full ownership revalidation,
     /// even if `set_table_metadata` is called in between.
     pub fn mark_gone(&mut self, schema: &str, table: &str) {
-        let key = format!("{schema}.{table}");
+        let raw_key = format!("{schema}.{table}");
+        let key = self.canonical_target_key(&raw_key).unwrap_or(raw_key);
         self.evict_table_metadata(&key);
         self.gone.insert(key.clone());
         self.needs_revalidation.insert(key);
@@ -1007,7 +1022,10 @@ impl MysqlCdcProcessor {
     /// `true` when `key` (`schema.table`) was marked absent/moved away and must trigger
     /// `READ_AGAIN` if discovered during startup introspection or binlog replay.
     pub(crate) fn needs_revalidation(&self, key: &str) -> bool {
-        self.needs_revalidation.contains(key)
+        self.canonical_target_key(key).map_or_else(
+            || self.needs_revalidation.contains(key),
+            |k| self.needs_revalidation.contains(&k),
+        )
     }
 
     /// The binlog has no rows for what these statements do to a table.
@@ -1030,11 +1048,21 @@ impl MysqlCdcProcessor {
         let mut gone: Vec<String> =
             ddl.gone.iter().filter_map(|n| self.canonical_target_key(&n.key(schema))).collect();
         if let Some(db) = &ddl.dropped_database {
-            let of_db = self.targets.mappings().iter().filter(|m| {
-                m.schema == *db
-                    || (self.case_insensitive_tables && m.schema.eq_ignore_ascii_case(db))
-            });
-            gone.extend(of_db.map(|m| format!("{}.{}", m.schema, m.table)));
+            let of_db: Vec<String> = self
+                .targets
+                .mappings()
+                .iter()
+                .filter(|m| {
+                    m.schema == *db
+                        || (self.case_insensitive_tables && m.schema.eq_ignore_ascii_case(db))
+                })
+                .filter_map(|m| self.canonical_target_key(&format!("{}.{}", m.schema, m.table)))
+                .collect();
+            for key in of_db {
+                if !gone.contains(&key) {
+                    gone.push(key);
+                }
+            }
         }
         let mut cleared = false;
         for key in &gone {
@@ -2749,17 +2777,44 @@ mod tests {
         assert!(casc.to_string().contains("category_id"));
         assert!(casc.to_string().contains("every"));
 
-        // Shared FK problem detector rejects document-ID ON UPDATE CASCADE on MariaDB / MySQL < 9.6
-        // and accepts MySQL >= 9.6.
-        let id_fk = [("id", "fk_parent_pk", "RESTRICT", "CASCADE")];
-        let maria_problems =
-            mysql_where_fk_problems("app.items", "id", &["published"], "11.4.2-MariaDB", id_fk);
-        assert_eq!(maria_problems.len(), 1, "{maria_problems:?}");
+        // Shared FK problem detector rejects document-ID, `soft_delete`, and mapped content column
+        // mutations on MariaDB / MySQL < 9.6, ignores unrelated unmapped columns, and accepts
+        // MySQL >= 9.6.
+        let fks = [
+            ("id", "fk_parent_pk", "RESTRICT", "CASCADE"),
+            ("deleted_at", "fk_soft_delete", "SET NULL", "NO ACTION"),
+            ("category_label", "fk_mapped_field", "SET NULL", "NO ACTION"),
+            ("unrelated_col", "fk_unrelated", "SET NULL", "CASCADE"),
+        ];
+        let maria_problems = mysql_where_fk_problems(
+            "app.items",
+            "id",
+            &["published"],
+            &["id", "title", "category_label", "deleted_at"],
+            "11.4.2-MariaDB",
+            fks,
+        );
+        assert_eq!(maria_problems.len(), 3, "{maria_problems:?}");
         assert!(maria_problems[0].contains("document ID column `id`"), "{}", maria_problems[0]);
         assert!(maria_problems[0].contains("ON UPDATE CASCADE"), "{}", maria_problems[0]);
-        assert!(maria_problems[0].contains("every"), "{}", maria_problems[0]);
+        assert!(maria_problems[1].contains("mapped column `deleted_at`"), "{}", maria_problems[1]);
+        assert!(maria_problems[1].contains("ON DELETE SET NULL"), "{}", maria_problems[1]);
+        assert!(
+            maria_problems[2].contains("mapped column `category_label`"),
+            "{}",
+            maria_problems[2]
+        );
+        assert!(maria_problems[2].contains("ON DELETE SET NULL"), "{}", maria_problems[2]);
+        assert!(maria_problems[2].contains("every"), "{}", maria_problems[2]);
         assert_eq!(
-            mysql_where_fk_problems("app.items", "id", &["published"], "9.6.0", id_fk),
+            mysql_where_fk_problems(
+                "app.items",
+                "id",
+                &["published"],
+                &["id", "title", "category_label", "deleted_at"],
+                "9.6.0",
+                fks,
+            ),
             Vec::<String>::new()
         );
 
@@ -3118,5 +3173,76 @@ mod tests {
             drop((exact_proc, exact_eng, ci_proc, ci_eng));
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn case_insensitive_direct_mapping_and_followed_query_both_receive_rows_and_revalidate() {
+        let dir = std::env::temp_dir().join(format!("talon_mysql_ci_both_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let schema: IndexSchema =
+            serde_json::from_str(r#"{"fields": {"title": "title"}}"#).unwrap();
+        let direct_eng =
+            Arc::new(TalonEngine::create_empty(&dir.join("direct"), schema.clone()).unwrap());
+        let query_eng = Arc::new(TalonEngine::create_empty(&dir.join("query"), schema).unwrap());
+
+        // Direct filtered mapping uses `app.Items`, while the followed query depends on
+        // lowercase `app.items` (the same physical table when `lower_case_table_names != 0`).
+        let map = TableMapping {
+            schema: "app".into(),
+            table: "Items".into(),
+            soft_delete_col: None,
+            row_predicate: Some(
+                RowPredicate::from_json(&serde_json::json!({"published": true})).unwrap(),
+            ),
+        };
+        let mut proc =
+            MysqlCdcProcessor::new_multi(vec![(map, Arc::clone(&direct_eng))], None).unwrap();
+        proc.follow_query(FollowedQuery {
+            engine: Arc::clone(&query_eng),
+            query: "SELECT id, title FROM app.items".into(),
+            dialect: talonsearch_cdc_common::followed::Dialect::MySql,
+            tables: vec![talonsearch_cdc_common::followed::FollowedTable {
+                schema: "app".into(),
+                table: "items".into(),
+                column: "id".into(),
+            }],
+            compare: Arc::new(|_| Ok(true)),
+            compare_every: Duration::from_secs(3600),
+            compare_in: Duration::from_secs(3600),
+        });
+        proc.set_case_insensitive_tables(true);
+        proc.apply_raw_event(&rotate_frame("mysql-bin.000001", 4, 0)).unwrap();
+        proc.apply_raw_event(&fde_crc32_frame()).unwrap();
+
+        let cols = ["id", "title", "status", "tenant_id", "published"];
+        // Binlog emits lowercase `app.items`: BOTH the direct `app.Items` index AND the `app.items`
+        // followed query must receive the row change!
+        proc.apply_raw_event(&table_map_frame(101, "app", "items", &cols, 200)).unwrap();
+        proc.apply_raw_event(&write_rows_frame(
+            101,
+            &[encode_row(42, "Shared Row", "active", 7, 1)],
+            300,
+        ))
+        .unwrap();
+        assert_eq!(direct_eng.get_doc(42).unwrap().unwrap().title, "Shared Row");
+        assert!(
+            proc.targets.is_unread(),
+            "followed query on `app.items` must record the changed ID alongside direct `app.Items`"
+        );
+
+        // `ALTER TABLE` using EITHER lowercase `items` OR uppercase `Items` must revalidate the
+        // direct filtered mapping (`app.Items`).
+        for ddl_sql in [
+            "ALTER TABLE items DROP INDEX unique_doc_id",
+            "ALTER TABLE Items DROP INDEX unique_doc_id",
+        ] {
+            let err = proc.apply_raw_event(&query_frame("app", ddl_sql, 360)).unwrap_err();
+            assert!(err.to_string().contains(READ_AGAIN), "{ddl_sql}: {err}");
+            assert!(proc.needs_revalidation("app.Items"), "{ddl_sql}");
+            assert!(proc.needs_revalidation("app.items"), "{ddl_sql}");
+        }
+
+        drop((proc, direct_eng, query_eng));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

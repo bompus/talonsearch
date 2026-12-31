@@ -125,6 +125,7 @@ pub(crate) fn mysql_where_fk_problems_from_rows(
     label: &str,
     id_col: &str,
     where_cols: &[&str],
+    mapped_cols: &[&str],
     server_version: &str,
     rows: &[db::Row],
 ) -> Vec<String> {
@@ -132,6 +133,7 @@ pub(crate) fn mysql_where_fk_problems_from_rows(
         label,
         id_col,
         where_cols,
+        mapped_cols,
         server_version,
         rows.iter().map(|row| {
             (
@@ -966,10 +968,12 @@ impl Database {
                 .flatten()
                 .next()
                 .unwrap_or_default();
+            let mapped_refs: Vec<&str> = mapped_cols.iter().map(String::as_str).collect();
             problems.extend(mysql_where_fk_problems_from_rows(
                 &label,
                 mapper.id_name(),
                 &all_cols,
+                &mapped_refs,
                 &server_version,
                 &fk_rows,
             ));
@@ -1695,9 +1699,10 @@ mod tests {
         // Live MySQL/MariaDB FK action validation rejects on MariaDB and MySQL < 9.6:
         // - ON DELETE CASCADE on ANY column of the filtered table (even a non-predicate column
         //   like `category_id`)
-        // - Value-rewriting actions (SET NULL / SET DEFAULT / ON UPDATE CASCADE) on `where` cols
-        //   OR on the document-ID column (`id`)
-        // while allowing RESTRICT / NO ACTION, unrelated non-cascading columns, and MySQL >= 9.6.
+        // - Value-rewriting actions (SET NULL / SET DEFAULT / ON UPDATE CASCADE) on `where` cols,
+        //   the document-ID column (`id`), `soft_delete` (`deleted_at`), OR any mapped content
+        //   column (`category_label`)
+        // while allowing RESTRICT / NO ACTION, unrelated unmapped columns, and MySQL >= 9.6.
         // Polled `every` sources do not invoke `unsupported_mysql_where_columns`.
         let fk_rows = [
             vec![
@@ -1717,6 +1722,18 @@ mod tests {
                 Some("fk_doc_id".into()),
                 Some("RESTRICT".into()),
                 Some("CASCADE".into()),
+            ],
+            vec![
+                Some("deleted_at".into()),
+                Some("fk_soft_delete".into()),
+                Some("SET NULL".into()),
+                Some("NO ACTION".into()),
+            ],
+            vec![
+                Some("category_label".into()),
+                Some("fk_mapped_content".into()),
+                Some("SET NULL".into()),
+                Some("NO ACTION".into()),
             ],
             vec![
                 Some("tenant_id".into()),
@@ -1741,25 +1758,31 @@ mod tests {
             "app.items",
             "id",
             &["parent_id", "tenant_id"],
+            &["id", "title", "category_label", "deleted_at"],
             "11.4.2-MariaDB",
             &fk_rows,
         );
-        assert_eq!(fk_problems.len(), 4, "{fk_problems:?}");
+        assert_eq!(fk_problems.len(), 6, "{fk_problems:?}");
         assert!(fk_problems[0].contains("ON DELETE SET NULL"), "{}", fk_problems[0]);
         assert!(fk_problems[0].contains("every"), "{}", fk_problems[0]);
         assert!(fk_problems[1].contains("ON UPDATE CASCADE"), "{}", fk_problems[1]);
         assert!(fk_problems[2].contains("document ID column `id`"), "{}", fk_problems[2]);
         assert!(fk_problems[2].contains("ON UPDATE CASCADE"), "{}", fk_problems[2]);
         assert!(fk_problems[2].contains("every"), "{}", fk_problems[2]);
-        assert!(fk_problems[3].contains("ON DELETE CASCADE"), "{}", fk_problems[3]);
-        assert!(fk_problems[3].contains("category_id"), "{}", fk_problems[3]);
-        assert!(fk_problems[3].contains("every"), "{}", fk_problems[3]);
+        assert!(fk_problems[3].contains("mapped column `deleted_at`"), "{}", fk_problems[3]);
+        assert!(fk_problems[3].contains("ON DELETE SET NULL"), "{}", fk_problems[3]);
+        assert!(fk_problems[4].contains("mapped column `category_label`"), "{}", fk_problems[4]);
+        assert!(fk_problems[4].contains("ON DELETE SET NULL"), "{}", fk_problems[4]);
+        assert!(fk_problems[5].contains("ON DELETE CASCADE"), "{}", fk_problems[5]);
+        assert!(fk_problems[5].contains("category_id"), "{}", fk_problems[5]);
+        assert!(fk_problems[5].contains("every"), "{}", fk_problems[5]);
 
         // On MySQL >= 9.6, InnoDB binlogs FK row mutations so live streaming is allowed.
         let fk_problems_96 = mysql_where_fk_problems_from_rows(
             "app.items",
             "id",
             &["parent_id", "tenant_id"],
+            &["id", "title", "category_label", "deleted_at"],
             "9.6.0",
             &fk_rows,
         );

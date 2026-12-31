@@ -89,6 +89,9 @@ pub struct Targets {
     followed: Vec<Followed>,
     /// When the first change came whose documents are not read yet.
     unread_since: Option<Instant>,
+    /// Whether `schema.table` lookups match ASCII-case-insensitively
+    /// (MySQL/MariaDB `lower_case_table_names != 0`).
+    case_insensitive_tables: bool,
 }
 
 impl Targets {
@@ -118,13 +121,27 @@ impl Targets {
             synced,
             followed: Vec::new(),
             unread_since: None,
+            case_insensitive_tables: false,
         }
+    }
+
+    /// Enables or disables ASCII-case-insensitive `schema.table` lookups across direct mappings
+    /// and followed-query dependencies.
+    pub const fn set_case_insensitive_tables(&mut self, insensitive: bool) {
+        self.case_insensitive_tables = insensitive;
     }
 
     /// Follows the tables of a query. They count as mapped ones, but their rows go to no index.
     pub fn follow_query(&mut self, query: FollowedQuery) {
         for FollowedTable { schema, table, .. } in &query.tables {
-            if !self.mappings.iter().any(|m| m.schema == *schema && m.table == *table) {
+            let exists = self.mappings.iter().any(|m| {
+                if self.case_insensitive_tables {
+                    m.schema.eq_ignore_ascii_case(schema) && m.table.eq_ignore_ascii_case(table)
+                } else {
+                    m.schema == *schema && m.table == *table
+                }
+            });
+            if !exists {
                 self.mappings.push(TableMapping {
                     schema: schema.clone(),
                     table: table.clone(),
@@ -147,7 +164,11 @@ impl Targets {
     ) -> Vec<FollowedColumn> {
         let mut out = Vec::new();
         for (query, f) in self.followed.iter().enumerate() {
-            let Some(FollowedTable { column, .. }) = f.table(key) else { continue };
+            let Some(FollowedTable { column, .. }) =
+                f.table_matching(key, self.case_insensitive_tables)
+            else {
+                continue;
+            };
             let is_it = |c: &String| c == column || (ignore_case && c.eq_ignore_ascii_case(column));
             out.push(FollowedColumn { query, at: columns.iter().position(is_it) });
         }
@@ -156,7 +177,11 @@ impl Targets {
 
     /// Whether changes of `schema.table` matter to an index.
     pub fn is_followed(&self, key: &str) -> bool {
-        self.tables.contains_key(key) || self.followed.iter().any(|f| f.table(key).is_some())
+        self.table(key).is_some()
+            || self
+                .followed
+                .iter()
+                .any(|f| f.table_matching(key, self.case_insensitive_tables).is_some())
     }
 
     /// Notes a changed row. `cell` has the value at a position, or `None` for NULL.
@@ -184,7 +209,9 @@ impl Targets {
 
     /// The same for each query that follows `schema.table`. Returns whether there is one.
     pub fn note_all_of(&mut self, key: &str) -> bool {
-        let of_key = self.followed.iter_mut().filter(|f| f.table(key).is_some());
+        let ignore_case = self.case_insensitive_tables;
+        let of_key =
+            self.followed.iter_mut().filter(|f| f.table_matching(key, ignore_case).is_some());
         let found = of_key.map(Followed::note_all).count() > 0;
         self.note_done();
         found
@@ -246,9 +273,30 @@ impl Targets {
         out
     }
 
+    /// Returns the registered direct-mapping key (`schema.table`) matching `key`, comparing
+    /// ASCII-case-insensitively when `case_insensitive_tables` is enabled.
+    pub fn table_key(&self, key: &str) -> Option<&str> {
+        if let Some((k, _)) = self.tables.get_key_value(key) {
+            return Some(k.as_str());
+        }
+        if !self.case_insensitive_tables {
+            return None;
+        }
+        self.tables.keys().find(|k| k.eq_ignore_ascii_case(key)).map(String::as_str)
+    }
+
     /// How to read the rows of a mapped `schema.table`, and the position of its engine.
     pub fn table(&self, key: &str) -> Option<(&Arc<RowReader>, usize)> {
-        self.tables.get(key).map(|(reader, at)| (reader, *at))
+        if let Some((reader, at)) = self.tables.get(key) {
+            return Some((reader, *at));
+        }
+        if !self.case_insensitive_tables {
+            return None;
+        }
+        self.tables
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, (reader, at))| (reader, *at))
     }
 
     pub fn mappings(&self) -> &[TableMapping] {

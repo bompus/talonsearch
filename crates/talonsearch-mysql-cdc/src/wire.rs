@@ -1104,10 +1104,12 @@ fn introspect_table_columns(
                         );
                         let (_, fk_rows) = conn.query_text(&fk_sql)?;
                         let where_cols: Vec<&str> = pred.columns().collect();
+                        let mapped_cols: Vec<&str> = reader.mapped_columns().collect();
                         let problems = mysql_where_fk_problems(
                             &label,
                             reader.id_name(),
                             &where_cols,
+                            &mapped_cols,
                             &conn.server_version,
                             fk_rows.iter().map(|r| {
                                 (

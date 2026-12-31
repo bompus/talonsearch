@@ -424,12 +424,32 @@ impl BinlogDecoder {
                 if let Some(lookup_key) = tracked_key {
                     // What the event says is right for its rows. The columns read from the server may
                     // have moved since.
-                    if let Some(ext_u) = self.table_unsigned.get(&lookup_key) {
+                    let ext_u = self.table_unsigned.get(&lookup_key).or_else(|| {
+                        self.case_insensitive_tables
+                            .then(|| {
+                                self.table_unsigned
+                                    .iter()
+                                    .find(|(k, _)| k.eq_ignore_ascii_case(&lookup_key))
+                                    .map(|(_, v)| v)
+                            })
+                            .flatten()
+                    });
+                    if let Some(ext_u) = ext_u {
                         if !tm.has_signedness && ext_u.len() == tm.column_types.len() {
                             tm.unsigned_flags.clone_from(ext_u);
                         }
                     }
-                    if let Some(known) = self.table_labels.get(&lookup_key) {
+                    let known = self.table_labels.get(&lookup_key).or_else(|| {
+                        self.case_insensitive_tables
+                            .then(|| {
+                                self.table_labels
+                                    .iter()
+                                    .find(|(k, _)| k.eq_ignore_ascii_case(&lookup_key))
+                                    .map(|(_, v)| v)
+                            })
+                            .flatten()
+                    });
+                    if let Some(known) = known {
                         if tm.labels.iter().all(Option::is_none)
                             && known.len() == tm.column_types.len()
                         {

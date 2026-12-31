@@ -862,10 +862,6 @@ fn has_where_filtered_marker(data_dir: &Path, name: &str) -> bool {
     matches!(look_at_where_filtered_file(data_dir, name), Ok(WhereFilteredFile::Ours(_)))
 }
 
-fn has_where_filtered_marker_for(data_dir: &Path, name: &str, rows_id: &str) -> bool {
-    matches!(look_at_where_filtered_file(data_dir, name), Ok(WhereFilteredFile::Ours(saved)) if saved == rows_id)
-}
-
 fn mark_where_filtered_file(data_dir: &Path, name: &str, rows_id: &str) -> io::Result<()> {
     let path = where_filtered_file(data_dir, name);
     match look_at_where_filtered_file(data_dir, name)? {
@@ -1081,14 +1077,14 @@ fn needs_fresh_where_boundary(
     }
 }
 
-/// `true` when a filtered index has already completed at least one sync/reconciliation under its
-/// current `rows_id`, independently of whether the group's MySQL checkpoint still exists.
+/// `true` when a filtered index has already completed at least one committed sync/reconciliation
+/// under its current `rows_id` (evidenced by a saved `.fill` marker or completed engine record,
+/// never by `.where-filtered` alone since `.where-filtered` is persisted before `sync_commit` for
+/// conservative boundary invalidation).
 fn was_previously_synced_filtered(data_dir: &Path, group: &str, l: &LiveIndex) -> bool {
     l.source.where_.is_some()
         && l.source.follow.is_none()
-        && (is_up_to_date(data_dir, group, l, None, None)
-            || has_copy(l)
-            || has_where_filtered_marker_for(data_dir, &l.name, &l.rows_id))
+        && (is_up_to_date(data_dir, group, l, None, None) || has_copy(l))
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -3073,6 +3069,62 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(dup_err.contains("both follow table Items"), "{dup_err}");
+
+        // Case 6: A rejected empty filtered sync (`allow_empty == false`, where `before_commit`
+        // wrote `.where-filtered` before `sync_commit` refused to empty the populated index) must
+        // NOT mark the filtered config as previously synced — so an absent-table restart preserves
+        // the old populated documents rather than wiping them.
+        let rej_eng = Arc::new(
+            TalonEngine::create_empty(&dir.join("rejected_empty"), IndexSchema::default()).unwrap(),
+        );
+        rej_eng
+            .upsert_batch_live(vec![DocInput {
+                id: 99,
+                title: "Keep Populated Doc".into(),
+                ..DocInput::default()
+            }])
+            .unwrap();
+        rej_eng.mark_complete("old_unfiltered_rows_id").unwrap();
+        let rej_src: Source = serde_json::from_value(json!({
+            "url": "mysql://u@127.0.0.1:3306/app",
+            "table": "rejected_empty",
+            "where": {"published": true},
+        }))
+        .unwrap();
+        let rej_rows_id = db.rows_id(&rej_src);
+        let rej_err = sync_rows_with_hook(
+            &rej_eng,
+            &rej_rows_id,
+            false,
+            &Gate::default(),
+            || mark_where_filtered_file(&dir, "rejected_empty", &rej_rows_id),
+            |_on_doc| Ok(()),
+        )
+        .unwrap_err();
+        assert_ne!(rej_err.to_string(), "");
+        assert!(
+            has_where_filtered_marker(&dir, "rejected_empty"),
+            "conservative `.where-filtered` marker is on disk after failed empty commit"
+        );
+        assert_eq!(rej_eng.get_doc(99).unwrap().unwrap().title, "Keep Populated Doc");
+        let rej_live = LiveIndex {
+            name: "rejected_empty".into(),
+            rows_id: rej_rows_id,
+            source: rej_src,
+            engine: Arc::new(OnceLock::from(Arc::clone(&rej_eng))),
+            publication: String::new(),
+            stale: Arc::new(AtomicBool::new(false)),
+            stream_stale: Arc::new(AtomicBool::new(false)),
+            comparison_stale: Arc::new(AtomicBool::new(false)),
+        };
+        assert!(
+            !was_previously_synced_filtered(&dir, group, &rej_live),
+            "`.where-filtered` alone must not treat a rejected empty sync as previously reconciled"
+        );
+        let absent_after_rejected =
+            plan_mysql_start(false, true, &dir, group, &[rej_live], |_| Ok(false)).unwrap();
+        assert_eq!(absent_after_rejected.absent_filtered, Vec::<usize>::new());
+        assert_eq!(rej_eng.get_doc(99).unwrap().unwrap().title, "Keep Populated Doc");
 
         let _ = fs::remove_dir_all(&dir);
     }

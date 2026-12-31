@@ -200,12 +200,22 @@ impl Followed {
         }
     }
 
-    /// The table with the name `key` (`schema.table`), if this follows it.
-    pub(crate) fn table(&self, key: &str) -> Option<&FollowedTable> {
-        let is_it = |t: &&FollowedTable| {
-            key.strip_prefix(t.schema.as_str()).and_then(|k| k.strip_prefix('.')) == Some(&t.table)
-        };
-        self.of.tables.iter().find(is_it)
+    /// The table matching `key` (`schema.table`), comparing ASCII-case-insensitively when
+    /// `ignore_case` is `true` (e.g., MySQL/MariaDB `lower_case_table_names != 0`).
+    pub(crate) fn table_matching(&self, key: &str, ignore_case: bool) -> Option<&FollowedTable> {
+        self.of.tables.iter().find(|t| {
+            let want_len = t.schema.len() + 1 + t.table.len();
+            if key.len() != want_len || key.as_bytes().get(t.schema.len()) != Some(&b'.') {
+                return false;
+            }
+            let (s, rest) = key.split_at(t.schema.len());
+            let tbl = &rest[1..];
+            if ignore_case {
+                s.eq_ignore_ascii_case(&t.schema) && tbl.eq_ignore_ascii_case(&t.table)
+            } else {
+                s == t.schema && tbl == t.table
+            }
+        })
     }
 
     /// Notes the value of a followed column in a changed row. One that no document can have as its ID
