@@ -640,14 +640,14 @@ fn is_explicit_dir_arg(name: &str) -> bool {
 }
 
 /// The folder of the index that `name` stands for: one in the config, or else a folder itself.
-/// When resolved from config, also returns the loaded `Config` so callers can check the built
-/// index against the current configured schema.
+/// When resolved from config, also returns the loaded `Config` and matched index name so callers
+/// can check the built index against the current configured schema.
 fn index_dir_with_config_in(
     args: &Args,
     config: &Path,
     name: &str,
     base: &Path,
-) -> io::Result<(PathBuf, Option<Config>)> {
+) -> io::Result<(PathBuf, Option<(Config, String)>)> {
     let folder = if Path::new(name).is_absolute() || base == Path::new(".") {
         PathBuf::from(name)
     } else {
@@ -664,20 +664,43 @@ fn index_dir_with_config_in(
         cfg => cfg?,
     };
     let idx = match cfg.index(name) {
-        Err(_) if is_folder => return Ok((folder, None)),
-        idx => idx?,
+        Ok(idx) => idx,
+        Err(_) if is_folder && explicit_dir => return Ok((folder, None)),
+        Err(_) if is_folder => {
+            let folder_canon = fs::canonicalize(&folder).ok();
+            let matched: Vec<&IndexConfig> = cfg
+                .indexes
+                .iter()
+                .filter(|i| {
+                    i.name.eq_ignore_ascii_case(name)
+                        || (folder_canon.is_some()
+                            && fs::canonicalize(cfg.dir_of(i)).ok() == folder_canon)
+                })
+                .collect();
+            match matched.as_slice() {
+                [] => return Ok((folder, None)),
+                [only] => *only,
+                _ => {
+                    return Err(fail(format!(
+                        "index `{name}` matches more than one index in the config"
+                    )));
+                }
+            }
+        }
+        Err(e) => return Err(e),
     };
+    let matched_name = idx.name.clone();
     let dir = cfg.built(idx).map_err(|e| at(idx, &e))?.ok_or_else(|| {
-        fail(format!("index `{name}` has not been built, so it has no documents"))
+        fail(format!("index `{matched_name}` has not been built, so it has no documents"))
     })?;
-    Ok((dir, Some(cfg)))
+    Ok((dir, Some((cfg, matched_name))))
 }
 
 fn index_dir_with_config(
     args: &Args,
     config: &Path,
     name: &str,
-) -> io::Result<(PathBuf, Option<Config>)> {
+) -> io::Result<(PathBuf, Option<(Config, String)>)> {
     index_dir_with_config_in(args, config, name, Path::new("."))
 }
 
@@ -783,14 +806,14 @@ fn cmd_bundle_in(args: &Args, config: &Path, words: &[String], base: &Path) -> i
             "`talonsearch bundle` writes a binary file and needs an output file path",
         ));
     }
-    let (dir, cfg) = index_dir_with_config_in(args, config, name, base)?;
-    if let Some(cfg) = cfg {
-        let idx = cfg.index(name)?;
+    let (dir, configured) = index_dir_with_config_in(args, config, name, base)?;
+    if let Some((cfg, matched_name)) = configured {
+        let idx = cfg.index(&matched_name)?;
         if idx.schema.fields.has_private() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
-                    "cannot create a browser bundle from index `{name}` because its config declares `private` fields"
+                    "cannot create a browser bundle from index `{matched_name}` because its config declares `private` fields"
                 ),
             ));
         }
@@ -2159,6 +2182,125 @@ mod tests {
         cmd_bundle_in(&args, &cfg_path, &["./notes".to_owned(), "explicit.tsb".to_owned()], &root)
             .unwrap();
         assert!(root.join("explicit.tsb").is_file());
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn cmd_bundle_enforces_config_for_case_variant_and_same_dir_bare_names() {
+        let root = std::env::temp_dir()
+            .join(format!("talon_cli_bundle_case_alias_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let cfg_path = root.join("talonsearch.json");
+        fs::write(
+            &cfg_path,
+            br#"{
+                "data_dir": ".",
+                "indexes": {
+                    "notes": {
+                        "fields": { "title": "title", "secret": "text" }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let cfg = Config::load(&cfg_path).unwrap();
+        let idx = cfg.index("notes").unwrap();
+        let eng = cfg.open(idx).unwrap();
+        let docs = eng
+            .mapper()
+            .parse_docs(br#"[{"id":1,"title":"Public note","secret":"classified_token"}]"#)
+            .unwrap();
+        eng.upsert_batch_live(docs).unwrap();
+        eng.compact(1).unwrap();
+        drop(eng);
+
+        // Simulate both a case-variant bare directory (`Notes`) and a same-directory symlink
+        // (`notes_alias -> notes`) alongside `notes` in CWD.
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("notes"), root.join("Notes")).unwrap();
+            std::os::unix::fs::symlink(root.join("notes"), root.join("notes_alias")).unwrap();
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = root.join("Notes");
+        }
+
+        // Update config to mark `secret` as `private` without rebuilding.
+        fs::write(
+            &cfg_path,
+            br#"{
+                "data_dir": ".",
+                "indexes": {
+                    "notes": {
+                        "fields": { "title": "title", "secret": "private" }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let args = Args::default();
+        let err = cmd_bundle_in(
+            &args,
+            &cfg_path,
+            &["Notes".to_owned(), "case_private.tsb".to_owned()],
+            &root,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
+        assert!(err.to_string().contains("private"), "{err}");
+        assert!(!root.join("case_private.tsb").exists());
+
+        #[cfg(unix)]
+        {
+            let err = cmd_bundle_in(
+                &args,
+                &cfg_path,
+                &["notes_alias".to_owned(), "alias_private.tsb".to_owned()],
+                &root,
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
+            assert!(err.to_string().contains("private"), "{err}");
+            assert!(!root.join("alias_private.tsb").exists());
+        }
+
+        // Also enforce schema-drift rejection (removing `secret` without rebuilding).
+        fs::write(
+            &cfg_path,
+            br#"{
+                "data_dir": ".",
+                "indexes": {
+                    "notes": {
+                        "fields": { "title": "title" }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let err = cmd_bundle_in(
+            &args,
+            &cfg_path,
+            &["Notes".to_owned(), "case_drift.tsb".to_owned()],
+            &root,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("fields"), "{err}");
+        assert!(!root.join("case_drift.tsb").exists());
+
+        // Explicit directory path (`./Notes`) still exports directly.
+        cmd_bundle_in(
+            &args,
+            &cfg_path,
+            &["./Notes".to_owned(), "explicit_case.tsb".to_owned()],
+            &root,
+        )
+        .unwrap();
+        assert!(root.join("explicit_case.tsb").is_file());
 
         fs::remove_dir_all(&root).unwrap();
     }

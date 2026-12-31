@@ -1127,3 +1127,71 @@ fn empty_source_path_is_rejected_by_directory_bundle_exports() {
     assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err}");
     assert!(!out.exists());
 }
+
+#[test]
+fn bundle_refuses_truncated_published_wal_but_allows_incomplete_unpublished_tail() {
+    let dir = TempDir::of("bundle", "published_wal_truncation", true);
+    let idx_dir = dir.0.join("live_idx");
+    let eng = TalonEngine::create_empty(&idx_dir, IndexSchema::default()).unwrap();
+    eng.upsert_batch_live(vec![
+        DocInput { id: 1, title: "Kept document".into(), ..DocInput::default() },
+        DocInput { id: 2, title: "Deleted document".into(), ..DocInput::default() },
+    ])
+    .unwrap();
+    eng.flush_l0(1).unwrap();
+    // Publish a deletion and replacement into `l0.wal` + `state.shm`.
+    eng.delete_live(2).unwrap();
+    eng.upsert_live(DocInput { id: 3, title: "Added in WAL".into(), ..DocInput::default() })
+        .unwrap();
+    eng.sync_wal().unwrap();
+    drop(eng);
+
+    assert!(idx_dir.join("state.shm").is_file());
+    let wal_path = idx_dir.join("l0.wal");
+    let good_wal = std::fs::read(&wal_path).unwrap();
+    assert!(good_wal.len() > 20, "expected published WAL frames");
+
+    // 1. An incomplete UNPUBLISHED tail past the published offset must still export cleanly
+    // (mirroring `export.rs`'s incomplete-tail check) and include the published deletion/upsert.
+    let mut with_tail = good_wal.clone();
+    with_tail.extend_from_slice(&[200, 0, 0, 0, 1, 2, 3, 4, 1, b'{']);
+    std::fs::write(&wal_path, &with_tail).unwrap();
+
+    let ok_dir_out = dir.0.join("ok_dir.tsb");
+    let stats =
+        talonsearch_core::bundle::write_bundle_file_from_dir(&idx_dir, &ok_dir_out).unwrap();
+    assert_eq!(stats.documents, 2);
+    let loaded = TalonEngine::from_bundle(std::fs::read(&ok_dir_out).unwrap()).unwrap();
+    assert!(loaded.get_doc(1).unwrap().is_some());
+    assert!(loaded.get_doc(2).unwrap().is_none(), "deleted doc must not reappear");
+    assert!(loaded.get_doc(3).unwrap().is_some());
+
+    let live_ro = TalonEngine::open_read_only_live(&idx_dir).unwrap();
+    let ok_handle_out = dir.0.join("ok_handle.tsb");
+    assert_eq!(live_ro.write_bundle_file(&ok_handle_out).unwrap().documents, 2);
+    drop(live_ro);
+
+    // 2. Truncating the PUBLISHED WAL prefix below `state.shm`'s published offset must cause
+    // BOTH directory and live-reader bundle exports to fail cleanly with `InvalidData` and
+    // create no output file.
+    let truncated = &good_wal[..good_wal.len() / 2];
+    std::fs::write(&wal_path, truncated).unwrap();
+
+    let bad_dir_out = dir.0.join("must_not_exist_dir.tsb");
+    let err =
+        talonsearch_core::bundle::write_bundle_file_from_dir(&idx_dir, &bad_dir_out).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidData, "{err}");
+    assert!(!bad_dir_out.exists());
+
+    let err = write_bundle_from_dir(&idx_dir, &mut Vec::new()).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidData, "{err}");
+
+    let damaged_ro = TalonEngine::open_read_only_live(&idx_dir).unwrap();
+    let err = damaged_ro.write_bundle(&mut Vec::new()).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidData, "{err}");
+
+    let bad_handle_out = dir.0.join("must_not_exist_handle.tsb");
+    let err = damaged_ro.write_bundle_file(&bad_handle_out).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidData, "{err}");
+    assert!(!bad_handle_out.exists());
+}

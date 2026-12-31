@@ -483,6 +483,11 @@ impl EngineCore {
         crate::checked::whole(|| {
             self.maybe_refresh_reader()?;
             let snap = self.snap.load();
+            if snap.wal_damaged {
+                return Err(invalid_data(
+                    "cannot build a bundle from a damaged index: published WAL could not be replayed in full",
+                ));
+            }
             if !self.schema.fields.has_text_ids()
                 && snap.l0.is_empty()
                 && snap.segments.len() == 1
@@ -630,6 +635,7 @@ impl TalonEngine {
         let snapshot = EngineSnapshot {
             generation: 1,
             wal_offset,
+            wal_damaged: false,
             manifest_segments: Vec::new(),
             segments,
             tombstones,

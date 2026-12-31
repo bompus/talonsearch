@@ -362,6 +362,9 @@ impl Access {
 struct EngineSnapshot {
     generation: u64,
     wal_offset: u64,
+    /// `true` when a live reader could not replay the full published WAL prefix `0..wal_offset`
+    /// (for example because the published WAL tail was truncated or corrupted on disk).
+    wal_damaged: bool,
     manifest_segments: Vec<ManifestSegment>,
     /// Ordered oldest -> newest immutable L1 segments.
     segments: Vec<Arc<MmapSegment>>,
@@ -950,6 +953,7 @@ impl TalonEngine {
         let snapshot = EngineSnapshot {
             generation: 1,
             wal_offset,
+            wal_damaged: false,
             manifest_segments: Vec::new(),
             segments: Vec::new(),
             tombstones: Vec::new(),
@@ -1423,6 +1427,7 @@ impl EngineCore {
         Ok(EngineSnapshot {
             generation,
             wal_offset,
+            wal_damaged: false,
             manifest_segments,
             segments,
             tombstones,
@@ -1461,10 +1466,9 @@ impl EngineCore {
             let s = Self::load_snapshot_from_manifest(root_dir, schema, access, prev)?;
             Ok((s.generation, s))
         })?;
-        Ok(loaded.map(|((generation, wal_offset), s)| EngineSnapshot {
-            generation,
-            wal_offset,
-            ..s
+        Ok(loaded.map(|((generation, wal_offset), s)| {
+            let wal_damaged = s.generation == generation && s.wal_offset < wal_offset;
+            EngineSnapshot { generation, wal_offset, wal_damaged, ..s }
         }))
     }
 
@@ -1925,7 +1929,7 @@ impl EngineCore {
             return Ok(());
         }
 
-        if shm_gen == cur.generation && shm_wal > cur.wal_offset {
+        if !cur.wal_damaged && shm_gen == cur.generation && shm_wal > cur.wal_offset {
             let raw = self.read_published_wal(cur.wal_offset, shm_wal, shm_gen);
             // The documents that go are found by their IDs. When some of those are damaged, a snapshot of
             // its own tells whether they are needed, and nothing has changed if they are.
@@ -1969,6 +1973,7 @@ impl EngineCore {
             self.snap.store(Arc::new(EngineSnapshot {
                 generation: cur.generation,
                 wal_offset: new_off,
+                wal_damaged: false,
                 manifest_segments: Vec::new(),
                 segments: Vec::new(),
                 tombstones: Vec::new(),
@@ -2000,6 +2005,7 @@ impl EngineCore {
         self.snap.store(Arc::new(EngineSnapshot {
             generation: cur.generation,
             wal_offset: new_off,
+            wal_damaged: false,
             manifest_segments: cur.manifest_segments.clone(),
             segments: cur.segments.clone(),
             tombstones: next_ts,
@@ -2205,6 +2211,7 @@ impl EngineCore {
         self.snap.store(Arc::new(EngineSnapshot {
             generation,
             wal_offset,
+            wal_damaged: false,
             manifest_segments: next.entries,
             segments: next.segments,
             tombstones: next.tombstones,

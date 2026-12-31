@@ -479,6 +479,7 @@ impl EngineCore {
         self.snap.store(Arc::new(EngineSnapshot {
             generation: s.generation,
             wal_offset: s.wal_offset,
+            wal_damaged: s.wal_damaged,
             manifest_segments: s.manifest_segments.clone(),
             segments: s.segments.clone(),
             tombstones: s.tombstones.clone(),
