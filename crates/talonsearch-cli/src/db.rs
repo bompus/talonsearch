@@ -313,6 +313,13 @@ impl Database {
             }
             _ => false,
         };
+        if has_unique_ids && src.where_.is_some() {
+            // Enforce single-column document-ID uniqueness consistently across `check`, polled
+            // `every` syncs, manual `sync`, and live `serve` fills.
+            if let Some(problem) = self.non_unique_where_id(src, mapper.id_name(), false)? {
+                return Err(fail(problem));
+            }
+        }
         if !has_unique_ids {
             limit = None;
         }
@@ -847,12 +854,16 @@ fn position(group: &str, l: &LiveIndex) -> String {
     format!("{} {:016x}", l.rows_id, xxh64(way.as_bytes()))
 }
 
-/// Hashes PostgreSQL `pg_attribute` + `pg_enum` identities
-/// `(attname, attnum, atttypid, atttypmod, enum_labels)` for a table's `source.where` columns so
-/// dropping/re-adding a predicate column, rewriting its type or typmod (such as `numeric(6,2)` ->
-/// `numeric(6,1)`), or renaming an enum value (`ALTER TYPE ... RENAME VALUE`) under the same table
-/// OID is detected on both live catalog polls and follower restarts.
-pub(crate) fn pg_where_col_sig(cols: &[(String, i16, u32, i32, String)]) -> String {
+/// Hashes PostgreSQL `pg_attribute` + `pg_enum` + `pg_class.relfilenode` identities
+/// `(attname, attnum, atttypid, atttypmod, enum_labels)` and `relfilenodes` (target table and all
+/// physical partitions) for a table's `source.where` columns so dropping/re-adding a predicate
+/// column, rewriting its type/typmod/heap (`ALTER COLUMN ... TYPE ... USING ...`), or renaming an
+/// enum value under the same table OID is detected on both live catalog polls and follower
+/// restarts.
+pub(crate) fn pg_where_col_sig(
+    cols: &[(String, i16, u32, i32, String)],
+    relfilenodes: &str,
+) -> String {
     let mut sorted = cols.to_vec();
     sorted.sort_by(|a, b| {
         a.0.cmp(&b.0)
@@ -868,6 +879,7 @@ pub(crate) fn pg_where_col_sig(cols: &[(String, i16, u32, i32, String)]) -> Stri
             format_args!("{name}:{attnum}:{atttypid}:{atttypmod}:{enum_labels}\n"),
         );
     }
+    let _ = std::fmt::Write::write_fmt(&mut buf, format_args!("files:{relfilenodes}\n"));
     format!("{:016x}", xxh64(buf.as_bytes()))
 }
 
@@ -876,13 +888,14 @@ pub(crate) fn pg_where_col_sig_checked(
     table_label: &str,
     requested: &[String],
     found: &[(String, i16, u32, i32, String)],
+    relfilenodes: &str,
 ) -> io::Result<String> {
     for col in requested {
         if !found.iter().any(|(name, ..)| name == col) {
             return Err(fail(format!("{table_label} has no `where` column `{col}`")));
         }
     }
-    Ok(pg_where_col_sig(found))
+    Ok(pg_where_col_sig(found, relfilenodes))
 }
 
 /// Without the OID (and optional 16-hex `where` column signature), which follow after spaces.
@@ -949,6 +962,17 @@ fn needs_fresh_where_boundary(
     where_sig: Option<&str>,
 ) -> bool {
     l.source.where_.is_some() && needs_fill(data_dir, group, l, oid, where_sig)
+}
+
+/// Evaluates a live PostgreSQL document-ID uniqueness recheck during `set_look`: lost uniqueness
+/// triggers `START_OVER` (so the next startup fails cleanly until restored), while transient DB
+/// errors propagate untouched so the healthy checkpoint is preserved.
+fn check_pg_where_uniqueness_result(result: io::Result<Option<String>>) -> io::Result<()> {
+    match result {
+        Ok(None) => Ok(()),
+        Ok(Some(why)) => Err(fail(format!("{START_OVER} {why}"))),
+        Err(e) => Err(e),
+    }
 }
 
 /// Evaluates a live PostgreSQL catalog signature read during `set_look`: an observed signature
@@ -1274,9 +1298,14 @@ fn follow(
         db.require_for(&l.source)
             .map_err(|e| io::Error::new(e.kind(), format!("index `{}`: {e}", l.name)))?;
     }
+    let key = key_of(group);
+    let allow_absent_mysql = matches!(db, Database::Mysql(_))
+        && data_dir.join(format!(".mysql-{key}.checkpoint")).exists();
     for l in &mapped {
         let mut problems = db.unsupported_mysql_where_columns(&l.source)?;
-        if let Some(problem) = db.non_unique_where_id(&l.source, l.engine()?.mapper().id_name())? {
+        if let Some(problem) =
+            db.non_unique_where_id(&l.source, l.engine()?.mapper().id_name(), allow_absent_mysql)?
+        {
             problems.push(problem);
         }
         if !problems.is_empty() {
@@ -1291,7 +1320,6 @@ fn follow(
         pg::validate_pg_ident(&cfg.slot, "slot")?;
         pg::validate_pg_ident(&cfg.publication, "publication")?;
     }
-    let key = key_of(group);
     match &mut db {
         Database::Pg(cfg) => {
             let ckpt = position_file(data_dir, group);
@@ -1351,20 +1379,29 @@ fn follow(
             published.require_right()?;
             let oids = published.oids(&tables);
             let oid_of = |l: &LiveIndex| oid_of(l, &oids);
-            // Capture each filtered table's `pg_attribute` column identity `(attname, attnum,
-            // atttypid, atttypmod)` before filling so DROP+ADD or type/typmod rewrites of a
-            // `where` column under the same table OID establish a fresh replication boundary on
+            // Capture each filtered table's `pg_attribute` + `pg_enum` + `relfilenode` identity
+            // before filling so DROP+ADD, type/typmod/heap rewrites, enum renames, or dropped
+            // unique ID indexes under the same table OID establish a fresh replication boundary on
             // both live catalog polls and restarts.
-            let mut where_specs: Vec<(usize, String, Vec<String>, String)> = Vec::new();
+            let mut where_specs: Vec<(usize, String, Source, String, Vec<String>, String)> =
+                Vec::new();
             let mut where_sigs: Vec<Option<String>> = Vec::with_capacity(live.len());
             for l in live {
                 let sig = match (oid_of(l), l.source.where_.as_ref()) {
                     (Some(oid), Some(pred)) => {
                         let cols: Vec<String> = pred.columns().map(str::to_owned).collect();
                         let label = l.source.describe();
+                        let id_col = l.engine()?.mapper().id_name().to_owned();
                         let sig = asked.pg_where_signature(&label, oid, &cols)?;
                         if let Some(ti) = oids.iter().position(|o| *o == Some(oid)) {
-                            where_specs.push((ti, label, cols, sig.clone()));
+                            where_specs.push((
+                                ti,
+                                label,
+                                l.source.clone(),
+                                id_col,
+                                cols,
+                                sig.clone(),
+                            ));
                         }
                         Some(sig)
                     }
@@ -1472,6 +1509,15 @@ fn follow(
                 if let Some(oid) = *oid {
                     p.set_oid(schema, table, oid);
                 }
+                if let Ok(cols) = db.table_columns(schema, table) {
+                    if !cols.is_empty() {
+                        p.set_table_columns(
+                            schema,
+                            table,
+                            cols.into_iter().map(|c| c.name).collect(),
+                        );
+                    }
+                }
             }
             if let Some(lsn) = start {
                 p.record_checkpoint(lsn)?;
@@ -1502,7 +1548,7 @@ fn follow(
                 if oids != filled {
                     return Err(fail(format!("{PG_READ_AGAIN} it was dropped or replaced")));
                 }
-                for (ti, label, cols, expected_sig) in &where_specs {
+                for (ti, label, src, id_col, cols, expected_sig) in &where_specs {
                     let Some(oid) = oids[*ti] else {
                         return Err(fail(format!(
                             "{START_OVER} {label}: a `where` column was altered or replaced"
@@ -1513,6 +1559,7 @@ fn follow(
                         expected_sig,
                         now.pg_where_signature(label, oid, cols),
                     )?;
+                    check_pg_where_uniqueness_result(now.non_unique_where_id(src, id_col, false))?;
                 }
                 Ok(())
             }));
@@ -2073,6 +2120,7 @@ mod tests {
                 ("published".into(), 3, 16, -1, String::new()),
                 ("price".into(), 4, 1700, typmod_6_2, String::new()),
             ],
+            "16384=50001",
         )
         .unwrap();
         let sig_after_drop_add = pg_where_col_sig_checked(
@@ -2082,6 +2130,7 @@ mod tests {
                 ("published".into(), 5, 16, -1, String::new()),
                 ("price".into(), 4, 1700, typmod_6_2, String::new()),
             ],
+            "16384=50001",
         )
         .unwrap();
         let sig_after_type_change = pg_where_col_sig_checked(
@@ -2091,6 +2140,7 @@ mod tests {
                 ("published".into(), 3, 25, -1, String::new()),
                 ("price".into(), 4, 1700, typmod_6_2, String::new()),
             ],
+            "16384=50001",
         )
         .unwrap();
         let sig_after_typmod_change = pg_where_col_sig_checked(
@@ -2100,6 +2150,17 @@ mod tests {
                 ("published".into(), 3, 16, -1, String::new()),
                 ("price".into(), 4, 1700, typmod_6_1, String::new()),
             ],
+            "16384=50001",
+        )
+        .unwrap();
+        let sig_after_rewrite = pg_where_col_sig_checked(
+            "table items",
+            &req,
+            &[
+                ("published".into(), 3, 16, -1, String::new()),
+                ("price".into(), 4, 1700, typmod_6_2, String::new()),
+            ],
+            "16384=50002",
         )
         .unwrap();
         let enum_req = vec!["status".to_owned()];
@@ -2107,17 +2168,20 @@ mod tests {
             "table items",
             &enum_req,
             &[("status".into(), 5, 20_001, -1, "100=active,101=pending".into())],
+            "16384=50001",
         )
         .unwrap();
         let sig_enum_renamed = pg_where_col_sig_checked(
             "table items",
             &enum_req,
             &[("status".into(), 5, 20_001, -1, "100=live,101=pending".into())],
+            "16384=50001",
         )
         .unwrap();
         assert_ne!(sig_before, sig_after_drop_add);
         assert_ne!(sig_before, sig_after_type_change);
         assert_ne!(sig_before, sig_after_typmod_change);
+        assert_ne!(sig_before, sig_after_rewrite);
         assert_ne!(sig_enum_before, sig_enum_renamed);
 
         // Missing requested column fails `pg_where_col_sig_checked` rather than hashing a subset.
@@ -2125,6 +2189,7 @@ mod tests {
             "table items",
             &req,
             &[("published".into(), 3, 16, -1, String::new())],
+            "16384=50001",
         )
         .unwrap_err()
         .to_string();
@@ -2150,10 +2215,15 @@ mod tests {
         ));
         assert!(has_saved_oid(&dir, group, &live, Some(table_oid)));
 
-        // New `attnum`, new `atttypid`, or new `atttypmod` all require a fresh replication
-        // boundary so `follow()` drops `resume`, creates a fresh slot (draining pre-DDL WAL so
-        // row 99 inserted before DROP+ADD is never replayed), and refills cleanly.
-        for changed in [&sig_after_drop_add, &sig_after_type_change, &sig_after_typmod_change] {
+        // New `attnum`, new `atttypid`, new `atttypmod`, or new `relfilenode` (heap rewrite) all
+        // require a fresh replication boundary so `follow()` drops `resume`, creates a fresh slot
+        // (draining pre-DDL WAL so row 99 inserted before DDL is never replayed), and refills.
+        for changed in [
+            &sig_after_drop_add,
+            &sig_after_type_change,
+            &sig_after_typmod_change,
+            &sig_after_rewrite,
+        ] {
             assert!(needs_fill(&dir, group, &live, Some(table_oid), Some(changed)));
             assert!(needs_fresh_where_boundary(&dir, group, &live, Some(table_oid), Some(changed)));
             assert!(has_saved_oid(&dir, group, &live, Some(table_oid)));
@@ -2211,6 +2281,24 @@ mod tests {
         .unwrap_err();
         assert_eq!(transient_err.kind(), io::ErrorKind::ConnectionReset);
         assert!(!transient_err.to_string().contains(START_OVER), "{transient_err}");
+
+        // Live document-ID uniqueness recheck during `set_look`: lost uniqueness triggers
+        // `START_OVER`, while transient DB errors propagate without discarding the checkpoint.
+        check_pg_where_uniqueness_result(Ok(None)).unwrap();
+        let lost_uniq = check_pg_where_uniqueness_result(Ok(Some(
+            "public.items: `where` requires a single-column PRIMARY KEY or UNIQUE index on `id`"
+                .into(),
+        )))
+        .unwrap_err()
+        .to_string();
+        assert!(lost_uniq.contains(START_OVER), "{lost_uniq}");
+        let uniq_transient = check_pg_where_uniqueness_result(Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "query timed out",
+        )))
+        .unwrap_err();
+        assert_eq!(uniq_transient.kind(), io::ErrorKind::TimedOut);
+        assert!(!uniq_transient.to_string().contains(START_OVER), "{uniq_transient}");
 
         let _ = fs::remove_dir_all(&dir);
     }

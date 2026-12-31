@@ -208,19 +208,44 @@ pub(crate) fn read(sql: &str, escapes: Escapes) -> Ddl {
     out
 }
 
-/// Returns the target table of an `ALTER [ONLINE|IGNORE] TABLE [IF EXISTS] <name>` statement,
+/// Returns the target table of an `ALTER [ONLINE|IGNORE] TABLE [IF EXISTS] <name>`,
+/// `DROP [ONLINE|OFFLINE] INDEX ... ON <name>`, or `CREATE ... INDEX ... ON <name>` statement,
 /// or `None` for any other statement.
 pub(crate) fn altered_table(sql: &str, escapes: Escapes) -> Option<Name> {
     let mut r = Reader(sql, escapes);
-    if !r.skip(&["ALTER"]) {
-        return None;
+    if r.skip(&["ALTER"]) {
+        while r.skip(&["ONLINE", "IGNORE"]) {}
+        if !r.skip(&["TABLE"]) {
+            return None;
+        }
+        r.skip_if_exists();
+        return r.table();
     }
-    while r.skip(&["ONLINE", "IGNORE"]) {}
-    if !r.skip(&["TABLE"]) {
-        return None;
+    if r.skip(&["DROP"]) {
+        while r.skip(&["ONLINE", "OFFLINE"]) {}
+        if !r.skip(&["INDEX"]) {
+            return None;
+        }
+        while !r.skip(&["ON"]) {
+            if !r.skip_any() {
+                return None;
+            }
+        }
+        return r.table();
     }
-    r.skip_if_exists();
-    r.table()
+    if r.skip(&["CREATE"]) {
+        while r.skip(&["UNIQUE", "FULLTEXT", "SPATIAL", "ONLINE", "OFFLINE"]) {}
+        if !r.skip(&["INDEX"]) {
+            return None;
+        }
+        while !r.skip(&["ON"]) {
+            if !r.skip_any() {
+                return None;
+            }
+        }
+        return r.table();
+    }
+    None
 }
 
 fn read_alter(mut r: Reader<'_>, table: Name, out: &mut Ddl) {
@@ -430,5 +455,16 @@ mod tests {
         assert_eq!(t("TRUNCATE TABLE `open"), None);
         assert_eq!(t("TRUNCATE"), None);
         assert!(truncate_target("DROP TABLE a").is_none());
+
+        // `altered_table` recognizes ALTER TABLE, DROP INDEX ... ON <table>, and CREATE ... INDEX ... ON <table>.
+        for (sql, want) in [
+            ("ALTER TABLE items ADD COLUMN x INT", Some("app.items")),
+            ("DROP INDEX idx_items_id ON items", Some("app.items")),
+            ("DROP INDEX IF EXISTS `idx_id` ON `shop`.`items`", Some("shop.items")),
+            ("CREATE UNIQUE INDEX idx_id ON items (id)", Some("app.items")),
+            ("DROP TABLE items", None),
+        ] {
+            assert_eq!(altered_table(sql, ALL).map(|n| n.key("app")).as_deref(), want, "{sql}");
+        }
     }
 }

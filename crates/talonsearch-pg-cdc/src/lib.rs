@@ -136,6 +136,10 @@ pub struct CdcProcessor {
     xid: u32,
     /// The OIDs of the tables whose rows the indexes have, by `schema.table`.
     oids: FxHashMap<String, u32>,
+    /// Known SQL catalog column names per `schema.table` so optional default mapped fields that
+    /// exist on the SQL table (such as stored generated `title`) but are omitted from pgoutput WAL
+    /// trigger `fetch_row` fallback rather than being silently dropped.
+    table_columns: FxHashMap<String, Vec<String>>,
     pub(crate) heartbeat_every: Duration,
     pub(crate) peer_probe_after: Duration,
     pub(crate) peer_liveness_timeout: Duration,
@@ -226,6 +230,7 @@ impl CdcProcessor {
             looked_at: Instant::now(),
             xid: 0,
             oids: FxHashMap::default(),
+            table_columns: FxHashMap::default(),
             heartbeat_every: HEARTBEAT_EVERY,
             peer_probe_after: PEER_PROBE_AFTER,
             peer_liveness_timeout: PEER_LIVENESS_TIMEOUT,
@@ -306,6 +311,13 @@ impl CdcProcessor {
     /// Says which table the rows of an index are from. Without it, that is the first one to change.
     pub fn set_oid(&mut self, schema: &str, table: &str, oid: u32) {
         self.oids.insert(format!("{schema}.{table}"), oid);
+    }
+
+    /// Records the SQL catalog column names of `schema.table` so optional default mapped columns
+    /// present on the table (such as a stored generated `title`) but omitted from WAL `Relation`
+    /// messages defer to `fetch_row` instead of being silently skipped.
+    pub fn set_table_columns(&mut self, schema: &str, table: &str, cols: Vec<String>) {
+        self.table_columns.insert(format!("{schema}.{table}"), cols);
     }
 
     /// Whether changes of the relation belong in the index of its name. Another table may have had the
@@ -570,6 +582,7 @@ impl CdcProcessor {
                         &format!("relation {key}"),
                         &have,
                         false,
+                        self.table_columns.get(&key).map(Vec::as_slice),
                     )?;
                     self.relations.insert(
                         rel_id,
@@ -2249,6 +2262,125 @@ mod tests {
         assert!(engine.get_doc(1).unwrap().is_none());
 
         drop((proc, engine));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_optional_mapped_field_fetches_only_when_present_in_sql_table() {
+        let dir = std::env::temp_dir().join(format!("talon_pg_opt_gen_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let col = |name: &str, oid| pgoutput::ColumnDef {
+            flags: 0,
+            name: name.into(),
+            type_oid: oid,
+            type_mod: -1,
+        };
+
+        // Case 1: Default schema (optional `title`/`body`), table HAS stored generated `title`
+        // omitted from WAL Relation -> must trigger `fetch_row` and index the fetched `title`.
+        let eng_has =
+            Arc::new(TalonEngine::create_empty(&dir.join("has"), IndexSchema::default()).unwrap());
+        let map_has = TableMapping {
+            schema: "public".into(),
+            table: "docs".into(),
+            soft_delete_col: None,
+            row_predicate: Some(
+                RowPredicate::from_json(&serde_json::json!({"published": true})).unwrap(),
+            ),
+        };
+        let mut proc_has =
+            CdcProcessor::new_multi(vec![(map_has, Arc::clone(&eng_has))], None).unwrap();
+        proc_has.set_table_columns(
+            "public",
+            "docs",
+            vec!["id".into(), "title".into(), "body".into(), "published".into()],
+        );
+        let fetches_has = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fh = Arc::clone(&fetches_has);
+        proc_has.set_fetch_row(Arc::new(move |_, reader, key, _| {
+            fh.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let cols = [
+                Column { name: "id".into(), kind: ColumnKind::Number },
+                Column { name: "title".into(), kind: ColumnKind::Text },
+                Column { name: "body".into(), kind: ColumnKind::Text },
+                Column { name: "published".into(), kind: ColumnKind::Bool },
+            ];
+            let layout = reader.layout("docs", &cols, false)?;
+            let values = [key, "Generated Title", "Body text", "t"];
+            let doc = reader.read_doc(&layout, |i| Some(Cow::Borrowed(values[i])))?;
+            Ok((Some(doc), 0))
+        }));
+        proc_has
+            .apply_message(PgOutputMsg::Relation {
+                rel_id: 50,
+                namespace: "public".into(),
+                name: "docs".into(),
+                replica_identity: b'd',
+                columns: vec![col("id", 20), col("body", 25), col("published", 16)],
+            })
+            .unwrap();
+        proc_has
+            .apply_message(PgOutputMsg::Insert {
+                rel_id: 50,
+                tuple: vec![
+                    TupleValue::Text("1".into()),
+                    TupleValue::Text("Body text".into()),
+                    TupleValue::Text("t".into()),
+                ],
+            })
+            .unwrap();
+        assert_eq!(fetches_has.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(eng_has.get_doc(1).unwrap().unwrap().title, "Generated Title");
+
+        // Case 2: Default schema, table genuinely LACKS `title` -> streams directly without fetching.
+        let eng_no =
+            Arc::new(TalonEngine::create_empty(&dir.join("no"), IndexSchema::default()).unwrap());
+        let map_no = TableMapping {
+            schema: "public".into(),
+            table: "notes".into(),
+            soft_delete_col: None,
+            row_predicate: Some(
+                RowPredicate::from_json(&serde_json::json!({"published": true})).unwrap(),
+            ),
+        };
+        let mut proc_no =
+            CdcProcessor::new_multi(vec![(map_no, Arc::clone(&eng_no))], None).unwrap();
+        proc_no.set_table_columns(
+            "public",
+            "notes",
+            vec!["id".into(), "body".into(), "published".into()],
+        );
+        let fetches_no = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fn_cnt = Arc::clone(&fetches_no);
+        proc_no.set_fetch_row(Arc::new(move |_, _, _, _| {
+            fn_cnt.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok((None, 0))
+        }));
+        proc_no
+            .apply_message(PgOutputMsg::Relation {
+                rel_id: 51,
+                namespace: "public".into(),
+                name: "notes".into(),
+                replica_identity: b'd',
+                columns: vec![col("id", 20), col("body", 25), col("published", 16)],
+            })
+            .unwrap();
+        proc_no
+            .apply_message(PgOutputMsg::Insert {
+                rel_id: 51,
+                tuple: vec![
+                    TupleValue::Text("2".into()),
+                    TupleValue::Text("Only body".into()),
+                    TupleValue::Text("t".into()),
+                ],
+            })
+            .unwrap();
+        assert_eq!(fetches_no.load(std::sync::atomic::Ordering::Relaxed), 0);
+        let doc2 = eng_no.get_doc(2).unwrap().unwrap();
+        assert_eq!(doc2.title, "");
+        assert_eq!(doc2.body, "Only body");
+
+        drop((proc_has, proc_no, eng_has, eng_no));
         let _ = fs::remove_dir_all(&dir);
     }
 
