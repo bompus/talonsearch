@@ -5768,3 +5768,71 @@ fn cjk_fuzzy_grouped_slots_handle_17x17_shared_middle_variants_without_stopped_w
         assert_eq!(from_ids, [exact_id, near1_id, near2_id]);
     });
 }
+
+#[test]
+fn cjk_pure_compound_prefer_exact_prefix_stays_live_under_suggest_spelling() {
+    let docs = [
+        doc(1, "東京都", "", "東京都のご案内"),
+        doc(2, "東京 京都", "", "東京と京都の旅行"),
+        doc(3, "大阪", "", "大阪ガイド"),
+    ];
+    in_memory_and_saved("cjk_pure_compound_prefer_exact_prefix", &docs, |engine| {
+        for (suggest_spelling, allow_typos) in [(false, false), (true, false), (false, true)] {
+            let req = SearchRequest {
+                query: QueryKind::Prefix {
+                    prefix: "東京都".into(),
+                    field_mask: FieldMask::All,
+                    highlight: true,
+                    prefer_exact: true,
+                },
+                suggest_spelling,
+                allow_typos,
+                limit: 10,
+                ..SearchRequest::default()
+            };
+            let mut from_search: Vec<u64> =
+                engine.search(&req).unwrap().hits.into_iter().map(|h| h.id).collect();
+            from_search.sort_unstable();
+            assert_eq!(
+                from_search,
+                [1],
+                "search suggest_spelling={suggest_spelling} allow_typos={allow_typos}"
+            );
+
+            let mut from_ids = Vec::new();
+            let mut reader = engine.search_ids(&req, None).unwrap();
+            while reader.left() > 0 {
+                reader.read_numbers(&mut from_ids);
+            }
+            from_ids.sort_unstable();
+            assert_eq!(
+                from_ids,
+                [1],
+                "ids suggest_spelling={suggest_spelling} allow_typos={allow_typos}"
+            );
+        }
+    });
+
+    // When only separated `東京 京都` exists (no contiguous `東京都`), `suggest_spelling: true`
+    // must not broaden a zero-hit compound prefix into a hit on `東京 京都`.
+    let sep_only = [doc(1, "東京 京都", "", "東京と京都の旅行")];
+    in_memory_and_saved("cjk_pure_compound_prefer_exact_prefix_sep_only", &sep_only, |engine| {
+        for suggest_spelling in [false, true] {
+            let req = SearchRequest {
+                query: QueryKind::Prefix {
+                    prefix: "東京都".into(),
+                    field_mask: FieldMask::All,
+                    highlight: false,
+                    prefer_exact: true,
+                },
+                suggest_spelling,
+                limit: 10,
+                ..SearchRequest::default()
+            };
+            assert!(
+                engine.search(&req).unwrap().hits.is_empty(),
+                "suggest_spelling={suggest_spelling} must not broaden to separated 東京 京都"
+            );
+        }
+    });
+}
