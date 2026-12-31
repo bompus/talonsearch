@@ -1,3 +1,4 @@
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import itertools
 import json
 import os
@@ -10,6 +11,8 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
+import urllib.request
 from array import array
 from pathlib import Path
 from types import MappingProxyType
@@ -979,15 +982,71 @@ class TalonPythonClientTest(unittest.TestCase):
                     )
                     self.assertEqual(http.search("live", "lantern")["hits"][0]["id"], 99)
 
-                    def swap_mid_sync():
-                        yield {"id": 99, "title": "Solar Lantern"}
-                        http.set_alias("live", "articles")
-                        yield {"id": 100, "title": "Camp Stove"}
+                    proxy_paths: list[str] = []
 
-                    self.assertEqual(
-                        http.sync("live", swap_mid_sync()),
-                        {"written": 1, "unchanged": 1, "deleted": 0},
-                    )
+                    class AliasOnlyProxy(BaseHTTPRequestHandler):
+                        def _forward(self) -> None:
+                            proxy_paths.append(f"{self.command} {self.path}")
+                            if not self.path.startswith("/indexes/live/sync"):
+                                payload = b'{"ok":false,"code":"forbidden","error":"alias-only proxy"}'
+                                self.send_response(403)
+                                self.send_header("Content-Type", "application/json")
+                                self.send_header("Content-Length", str(len(payload)))
+                                self.end_headers()
+                                self.wfile.write(payload)
+                                return
+                            length = int(self.headers.get("Content-Length", "0"))
+                            body = self.rfile.read(length) if length else None
+                            req = urllib.request.Request(
+                                f"{url}{self.path}",
+                                data=body,
+                                method=self.command,
+                                headers={"Content-Type": self.headers.get("Content-Type", "application/json")},
+                            )
+                            try:
+                                with urllib.request.urlopen(req, timeout=5) as resp:
+                                    raw = resp.read()
+                                    self.send_response(resp.status)
+                                    self.send_header("Content-Type", "application/json")
+                                    self.send_header("Content-Length", str(len(raw)))
+                                    self.end_headers()
+                                    self.wfile.write(raw)
+                            except urllib.error.HTTPError as exc:
+                                raw = exc.read()
+                                self.send_response(exc.code)
+                                self.send_header("Content-Type", "application/json")
+                                self.send_header("Content-Length", str(len(raw)))
+                                self.end_headers()
+                                self.wfile.write(raw)
+
+                        do_POST = _forward
+                        do_DELETE = _forward
+
+                        def log_message(self, format: str, *args: Any) -> None:
+                            return
+
+                    proxy_srv = ThreadingHTTPServer(("127.0.0.1", 0), AliasOnlyProxy)
+                    proxy_thread = threading.Thread(target=proxy_srv.serve_forever, daemon=True)
+                    proxy_thread.start()
+                    try:
+                        with TalonHttpClient(f"http://127.0.0.1:{proxy_srv.server_port}") as proxied:
+
+                            def swap_mid_sync():
+                                yield {"id": 99, "title": "Solar Lantern"}
+                                http.set_alias("live", "articles")
+                                yield {"id": 100, "title": "Camp Stove"}
+
+                            self.assertEqual(
+                                proxied.sync("live", swap_mid_sync()),
+                                {"written": 1, "unchanged": 1, "deleted": 0},
+                            )
+                            self.assertGreaterEqual(len(proxy_paths), 3)
+                            for entry in proxy_paths:
+                                self.assertRegex(entry, r"^(POST|DELETE) /indexes/live/sync(/|$)")
+                    finally:
+                        proxy_srv.shutdown()
+                        proxy_srv.server_close()
+                        proxy_thread.join(timeout=2)
                     self.assertEqual(http.stats("articles_v2")["documents"], 2)
                     self.assertIsNone(http.get_doc("articles", 100))
                     self.assertEqual(http.delete_alias("live"), {"ok": True})

@@ -949,11 +949,7 @@ func (c *TalonHttpClient) BeginSync(ctx context.Context, index string, filter Fi
 	if err := c.doJSON(ctx, http.MethodPost, indexRoute(index, "sync"), body, &out); err != nil {
 		return nil, err
 	}
-	target := out.Index
-	if target == "" {
-		target = index
-	}
-	return &SyncSession{client: c, route: indexRoute(target, "sync/"+out.SyncID)}, nil
+	return &SyncSession{client: c, route: indexRoute(index, "sync/"+out.SyncID)}, nil
 }
 
 // Put adds documents to the sync. After an error, send the same documents again or call Abort:

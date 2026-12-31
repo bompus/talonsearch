@@ -405,8 +405,7 @@ class TalonHttpClient:
         """
         body = {} if filter is None else {"filter": filter}
         started = self._request_json("POST", self._index_route(index, "sync"), body)
-        target = started.get("index") or index
-        route = self._index_route(target, f"sync/{started['sync_id']}")
+        route = self._index_route(index, f"sync/{started['sync_id']}")
         try:
             for batch in json_batches(docs):
                 self._request_raw("POST", route, batch)
