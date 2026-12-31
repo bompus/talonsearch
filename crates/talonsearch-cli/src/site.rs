@@ -2686,6 +2686,10 @@ impl MdHtmlFilter {
         self.is_skipping() || self.pre_depth > 0
     }
 
+    const fn is_active_for(&self, block_html: bool) -> bool {
+        self.is_active() || (block_html && self.code_depth > 0)
+    }
+
     /// Takes any unfinished pending tag's bounded literal prefix when a block ends, respecting
     /// `self.skip` so an unclosed `<script` in one paragraph never leaks into the next block.
     fn take_aborted_pending_literal(&mut self) -> Option<String> {
@@ -2836,7 +2840,7 @@ impl MdHtmlFilter {
         block_html: bool,
         link_defs: &HashSet<String>,
     ) -> MdHtmlOutput {
-        if !self.is_active() && !line.contains('<') {
+        if !self.is_active_for(block_html) && !line.contains('<') {
             let prose =
                 if block_html { decode_html_entities(line).into_owned() } else { line.to_owned() };
             return MdHtmlOutput { prose, code: String::new() };
@@ -2855,6 +2859,7 @@ impl MdHtmlFilter {
             HashMap::new()
         };
         let mut trust_quotes = true;
+        let mut no_inline_comment_close = false;
         let mut out = MdHtmlOutput::default();
         let mut i = 0usize;
 
@@ -2941,19 +2946,25 @@ impl MdHtmlFilter {
             let in_code = self.pre_depth > 0 || (block_html && self.code_depth > 0);
             let md_inline = !block_html && !in_code;
             // Markdown backslash escapes (`\<`, `` \` ``, `\\`, etc.), inline backtick spans, and
-            // link tails apply only in Markdown inline prose (`md_inline`), never inside HTML
-            // blocks (`block_html`) or HTML `<pre>`/`<code>`.
-            if !self.skip.is_active() && md_inline && bytes[i] == b'\\' {
+            // link tails apply throughout Markdown inline prose (`md_inline`) — including while
+            // `self.skip` is active so `` `</span>` ``, `\</span>`, or `[x](/u "</span>")` inside
+            // an ignored inline span cannot close it prematurely — while HTML blocks (`block_html`)
+            // and `<pre>`/`<code>` never interpret Markdown inline syntax.
+            if md_inline && bytes[i] == b'\\' {
                 if i + 1 < bytes.len() && bytes[i + 1].is_ascii_punctuation() {
-                    out.prose.push_str(&line[i..i + 2]);
+                    if !self.skip.skips_text(&line[i..i + 2]) {
+                        out.prose.push_str(&line[i..i + 2]);
+                    }
                     i += 2;
                 } else {
-                    out.prose.push('\\');
+                    if !self.skip.skips_text("\\") {
+                        out.prose.push('\\');
+                    }
                     i += 1;
                 }
                 continue;
             }
-            if !self.skip.is_active() && md_inline && bytes[i] == b'`' {
+            if md_inline && bytes[i] == b'`' {
                 let start = i;
                 let end = if let Some(&(_, after)) = spans.get(&start) {
                     after
@@ -2963,23 +2974,29 @@ impl MdHtmlFilter {
                     }
                     i
                 };
-                out.prose.push_str(&line[start..end]);
+                if !self.skip.skips_text(&line[start..end]) {
+                    out.prose.push_str(&line[start..end]);
+                }
                 i = end;
                 continue;
             }
-            if !self.skip.is_active() && md_inline && matches!(bytes[i], b'(' | b'[') {
+            if md_inline && matches!(bytes[i], b'(' | b'[') {
                 if let Some(&tail_end) = link_tails.get(&i) {
-                    out.prose.push_str(&line[i..tail_end]);
+                    if !self.skip.skips_text(&line[i..tail_end]) {
+                        out.prose.push_str(&line[i..tail_end]);
+                    }
                     i = tail_end;
                     continue;
                 }
-                out.prose.push(bytes[i] as char);
+                if !self.skip.skips_text(&line[i..=i]) {
+                    out.prose.push(bytes[i] as char);
+                }
                 i += 1;
                 continue;
             }
             if bytes[i] != b'<' {
                 let start = i;
-                let next = if self.skip.is_active() || !md_inline {
+                let next = if !md_inline {
                     bytes[start..].iter().position(|&b| b == b'<')
                 } else if link_tails.is_empty() {
                     bytes[start..].iter().position(|&b| b == b'<' || b == b'`' || b == b'\\')
@@ -3000,8 +3017,22 @@ impl MdHtmlFilter {
                     i = inside + 1;
                 } else if bytes[inside..].starts_with(b"->") {
                     i = inside + 2;
-                } else {
+                } else if block_html {
                     self.in_comment = true;
+                    i = inside;
+                } else if !no_inline_comment_close {
+                    // CommonMark § 6.6: an inline HTML comment inside a paragraph or heading must
+                    // close with `-->` in the same inline block; an unclosed `<!--` stays literal
+                    // text instead of swallowing the rest of the page.
+                    if let Some(end) = find_bytes(&bytes[inside..], b"-->") {
+                        i = inside + end + 3;
+                    } else {
+                        no_inline_comment_close = true;
+                        self.push_visible("<!--", block_html, &mut out);
+                        i = inside;
+                    }
+                } else {
+                    self.push_visible("<!--", block_html, &mut out);
                     i = inside;
                 }
                 continue;
@@ -5226,12 +5257,6 @@ fn paths_overlap(a: &Path, b: &Path) -> bool {
     a == b || a.starts_with(b) || b.starts_with(a)
 }
 
-fn is_reserved_recovery_dir_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower.starts_with('.')
-        && lower.rsplit_once('.').is_some_and(|(_, ext)| matches!(ext, "next" | "previous"))
-}
-
 fn is_existing_index_dir(dir: &Path) -> bool {
     dir.join("manifest.json").exists()
         || dir.join("writer.lock").exists()
@@ -5239,35 +5264,71 @@ fn is_existing_index_dir(dir: &Path) -> bool {
         || dir.join("schema.json").exists()
 }
 
+/// Returns `true` for any filename owned by TalonSearch's daemon, CLI operations, or core index
+/// storage (metadata, locks, staging/recovery directories, backup/restore/rebuild work dirs, and
+/// CDC checkpoints/markers).
 fn is_reserved_destination_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     if matches!(
         lower.as_str(),
-        "aliases.json"
+        ".lock"
+            | "aliases.json"
+            | "aliases.json.tmp"
             | "aliases.lock"
             | "aliases.coord.lock"
             | "manifest.json"
+            | "manifest.json.tmp"
             | "schema.json"
+            | "schema.json.tmp"
             | "state.shm"
             | "writer.lock"
             | "l0.wal"
+            | "l0.wal.tmp"
+            | "l0.wal.locked.tmp"
+            | "l0.wal.again.tmp"
+            | "primary.sync"
+            | "primary.sync.tmp"
     ) {
         return true;
     }
-    if lower.starts_with(".aliases") || lower.starts_with(".talonsearch") {
+    if lower.starts_with(".aliases")
+        || lower.starts_with(".talonsearch")
+        || lower.starts_with(".pg-")
+        || lower.starts_with(".mysql-")
+    {
         return true;
     }
-    lower.starts_with('.')
-        && lower.rsplit_once('.').is_some_and(|(_, ext)| {
-            matches!(ext, "next" | "previous" | "lock" | "fill" | "tmp" | "part")
-        })
+    if lower.starts_with('.') {
+        if lower.strip_suffix(".backup.json").is_some() {
+            return true;
+        }
+        if lower.rsplit_once('.').is_some_and(|(_, ext)| {
+            matches!(
+                ext,
+                "next"
+                    | "previous"
+                    | "backup"
+                    | "restore"
+                    | "rebuild"
+                    | "lock"
+                    | "fill"
+                    | "tmp"
+                    | "part"
+                    | "compare-stale"
+                    | "where-filtered"
+                    | "checkpoint"
+                    | "server"
+                    | "slot"
+                    | "pos"
+            )
+        }) {
+            return true;
+        }
+    }
+    false
 }
 
-/// Refuses creating or publishing into reserved TalonSearch daemon/CLI/index paths (such as
-/// `aliases.json`, `.aliases*`, `.talonsearch*`, `.<name>.next`, `.<name>.previous`,
-/// `.<name>.lock`, `.<name>.fill`, `manifest.json`, `state.shm`, `writer.lock`, or any
-/// core-managed index file classified by `talonsearch_core::is_index_file` when targeting an
-/// existing index directory).
+/// Refuses creating or publishing into reserved TalonSearch daemon/CLI/index filenames.
 fn refuse_reserved_destination(path: &Path) -> io::Result<()> {
     let abs = std::path::absolute(path)?;
     let Some(name) = abs.file_name().and_then(|s| s.to_str()) else {
@@ -5310,8 +5371,10 @@ fn refuse_set_aside_index(out: &Path) -> io::Result<()> {
 /// Walks up every ancestor of `path` (including `path` itself):
 /// - For missing paths (`NotFound`), refuses reserved daemon/CLI/index names, interrupted-rebuild
 ///   set-aside directories, and persisted daemon alias collisions before `create_dir_all` runs.
-/// - For existing ancestor directories, refuses publishing anywhere inside a reserved recovery or
-///   staging directory (`<name>.next` / `<name>.previous`).
+/// - For existing ancestor directories, refuses publishing anywhere inside a reserved TalonSearch
+///   operation/staging directory (`.<name>.next`, `.<name>.previous`, `.<name>.backup`,
+///   `.<name>.restore`, `.<name>.rebuild`, etc.) OR anywhere inside an existing TalonSearch index
+///   directory (which protects segment directories, `private/`, and foreign-file invariants).
 fn refuse_missing_ancestor_collisions(path: &Path) -> io::Result<()> {
     let abs = std::path::absolute(path)?;
     let mut cur = abs.as_path();
@@ -5321,20 +5384,6 @@ fn refuse_missing_ancestor_collisions(path: &Path) -> io::Result<()> {
             match fs::symlink_metadata(cur) {
                 Ok(_) => {
                     seen_existing = true;
-                    if cur
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .is_some_and(is_reserved_recovery_dir_name)
-                    {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            format!(
-                                "refusing destination '{}' inside reserved TalonSearch recovery/staging directory '{}'",
-                                path.display(),
-                                cur.display()
-                            ),
-                        ));
-                    }
                 }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {
                     refuse_reserved_destination(cur)?;
@@ -5343,19 +5392,28 @@ fn refuse_missing_ancestor_collisions(path: &Path) -> io::Result<()> {
                 }
                 Err(e) => return Err(e),
             }
-        } else if cur
-            .file_name()
-            .and_then(|s| s.to_str())
-            .is_some_and(is_reserved_recovery_dir_name)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!(
-                    "refusing destination '{}' inside reserved TalonSearch recovery/staging directory '{}'",
-                    path.display(),
-                    cur.display()
-                ),
-            ));
+        }
+        if seen_existing {
+            if cur.file_name().and_then(|s| s.to_str()).is_some_and(is_reserved_destination_name) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing destination '{}' inside reserved TalonSearch directory '{}'",
+                        path.display(),
+                        cur.display()
+                    ),
+                ));
+            }
+            if is_existing_index_dir(cur) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "refusing destination '{}' inside existing TalonSearch index directory '{}'",
+                        path.display(),
+                        cur.display()
+                    ),
+                ));
+            }
         }
         let Some(parent) = cur.parent() else {
             break;
@@ -5554,9 +5612,7 @@ impl FreshIndex {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
-        refuse_reserved_destination(&self.out)?;
-        talonsearch_core::refuse_alias_collision(&self.out)?;
-        refuse_set_aside_index(&self.out)?;
+        refuse_missing_ancestor_collisions(&self.out)?;
 
         fs::rename(&self.staging, &self.out).map_err(|e| match e.kind() {
             io::ErrorKind::AlreadyExists | io::ErrorKind::DirectoryNotEmpty => fail(format!(
@@ -5681,10 +5737,7 @@ impl StagedNdjson {
                         return Err(e);
                     }
                 };
-                if let Err(e) = refuse_reserved_destination(&target)
-                    .and_then(|()| talonsearch_core::refuse_alias_collision(&target))
-                    .and_then(|()| refuse_set_aside_index(&target))
-                {
+                if let Err(e) = refuse_missing_ancestor_collisions(&target) {
                     let _ = fs::remove_file(&part);
                     return Err(e);
                 }
@@ -8272,11 +8325,29 @@ Visible
         fs::write(site.join("index.html"), "<title>Docs</title><p>Hello</p>").unwrap();
 
         let eng = TalonEngine::create_empty(&idx, site_schema(StemmerMode::English)).unwrap();
+        let mut doc = Map::new();
+        doc.insert("id".to_owned(), Value::String("/seed".to_owned()));
+        doc.insert("title".to_owned(), Value::String("Seed".to_owned()));
+        doc.insert("section".to_owned(), Value::String(String::new()));
+        doc.insert("code".to_owned(), Value::String(String::new()));
+        doc.insert("body".to_owned(), Value::String("seed body".to_owned()));
+        doc.insert("url".to_owned(), Value::String("/seed".to_owned()));
+        doc.insert("page_url".to_owned(), Value::String("/seed".to_owned()));
+        let mapped = eng.mapper().read_doc(&doc).unwrap();
+        eng.upsert_batch_live(vec![mapped]).unwrap();
+        eng.compact(1).unwrap();
         drop(eng);
+        fs::create_dir_all(idx.join("private")).unwrap();
 
-        // `l0.wal.tmp` and `manifest.json.tmp` inside `idx` are core-managed index files and must
-        // be refused before writing (since `TalonEngine::open` cleans leftovers on writable open).
-        for bad in [idx.join("l0.wal.tmp"), idx.join("manifest.json.tmp")] {
+        // Any destination inside an existing index directory (top-level `l0.wal.tmp`,
+        // `manifest.json.tmp`, segment interior `seg_1/docstore.123`, `private/primary.sync.tmp`)
+        // must be refused before writing.
+        for bad in [
+            idx.join("l0.wal.tmp"),
+            idx.join("manifest.json.tmp"),
+            idx.join("seg_1").join("docstore.123"),
+            idx.join("private").join("primary.sync.tmp"),
+        ] {
             let err = run(&SiteOptions {
                 site_dir: site.clone(),
                 out_dir: None,
@@ -8292,8 +8363,31 @@ Visible
             assert!(!bad.exists());
         }
 
-        // Ordinary NDJSON output inside `idx` (and in non-index dirs) succeeds and survives reopen.
-        let ok_ndjson = idx.join("docs.ndjson");
+        // CLI/daemon staging and backup/restore/rebuild/alias-temp destinations must also be refused.
+        for bad_op in [
+            root.join(".products.backup"),
+            root.join(".products.backup.json"),
+            root.join(".products.restore"),
+            root.join(".products.rebuild"),
+            root.join("aliases.json.tmp"),
+        ] {
+            let err = run(&SiteOptions {
+                site_dir: site.clone(),
+                out_dir: None,
+                base_url: None,
+                exclude: vec![],
+                language: StemmerMode::English,
+                sections: true,
+                ndjson: Some(bad_op.display().to_string()),
+                json: false,
+            })
+            .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{bad_op:?}: {err}");
+            assert!(!bad_op.exists());
+        }
+
+        // A neighboring ordinary export beside `idx` succeeds and survives compaction/reopen.
+        let ok_ndjson = root.join("docs.ndjson");
         run(&SiteOptions {
             site_dir: site,
             out_dir: None,
@@ -8307,6 +8401,7 @@ Visible
         .unwrap();
         assert!(ok_ndjson.exists());
         let reopened = TalonEngine::open(&idx).unwrap();
+        reopened.compact(1).unwrap();
         drop(reopened);
         assert!(ok_ndjson.exists());
 
@@ -8395,6 +8490,74 @@ Visible
         assert!(cfg.dir_of(prod).join("manifest.json").exists());
         assert!(!prev.exists());
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ignored_inline_markdown_span_respects_code_spans_escapes_and_link_titles() {
+        let cases = [
+            "Intro <span hidden>example `</span>` draft</span> end",
+            "Intro <span hidden>example \\</span> draft</span> end",
+            "Intro <span hidden>example \\<\\/span> draft</span> end",
+            "Intro <span hidden>see [x](/u \"</span>\") draft</span> end",
+        ];
+        for md in cases {
+            let docs = extract_markdown(md, "/inline-skip", "skip", true);
+            assert_eq!(docs.len(), 1, "md={md}");
+            assert_eq!(docs[0].body, "Intro end", "md={md}");
+            assert!(!docs[0].body.contains("draft"), "md={md}");
+        }
+    }
+
+    #[test]
+    fn unfinished_inline_html_comment_stays_literal_while_complete_and_block_comments_are_skipped()
+    {
+        let md = "Type <!-- to start a comment.\n\n## Install\n\nVisible.\n";
+        let docs = extract_markdown(md, "/unclosed-comment", "comment", true);
+        assert_eq!(docs.len(), 2);
+        assert_eq!(docs[0].body, "Type <!-- to start a comment.");
+        assert_eq!(docs[1].section, "Install");
+        assert_eq!(docs[1].url, "/unclosed-comment#install");
+        assert_eq!(docs[1].body, "Visible.");
+
+        // Complete inline comments and multiline block HTML comments are still excluded.
+        let complete =
+            "Before <!-- secret inline --> after.\n\n<!--\nsecret block\n\nstill secret\n-->\n\nKept.\n";
+        let docs2 = extract_markdown(complete, "/closed-comment", "comment", true);
+        assert_eq!(docs2.len(), 1);
+        assert_eq!(docs2[0].body, "Before after. Kept.");
+        assert!(!docs2[0].body.contains("secret"));
+    }
+
+    #[test]
+    fn multiline_html_code_block_inside_div_routes_plain_lines_to_code_and_searches_code_field() {
+        let md = "<div>\n<code>\nfirst_alpha_fn()\nsecond_beta_fn()\n</code>\n</div>\n";
+        let docs = extract_markdown(md, "/div-code", "div-code", true);
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0].code, "first_alpha_fn()\nsecond_beta_fn()");
+        assert_eq!(docs[0].body, "");
+
+        // End-to-end code-field search hit via `TalonEngine`.
+        let root = temp_dir("div_code_search");
+        let site = root.join("site");
+        let out = root.join("idx");
+        fs::create_dir_all(&site).unwrap();
+        fs::write(site.join("page.md"), md).unwrap();
+        run(&SiteOptions {
+            site_dir: site,
+            out_dir: Some(out.clone()),
+            base_url: None,
+            exclude: vec![],
+            language: StemmerMode::English,
+            sections: true,
+            ndjson: None,
+            json: false,
+        })
+        .unwrap();
+        let eng = TalonEngine::open(&out).unwrap();
+        let res = eng.search_parsed("@code first_alpha_fn", 10).unwrap();
+        assert_eq!(res.total_hits, 1);
+        drop(eng);
         let _ = fs::remove_dir_all(&root);
     }
 }
