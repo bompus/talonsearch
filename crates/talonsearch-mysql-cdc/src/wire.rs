@@ -1052,6 +1052,11 @@ fn run_replication_session(
     if conn.server_version.to_ascii_lowercase().contains("mariadb") {
         let _ = conn.exec_cmd("SET @mariadb_slave_capability = 4");
     }
+    // Request periodic server binlog heartbeats so idle sessions prove peer liveness.
+    // MySQL 8.0.26+/8.4 reads `@source_heartbeat_period`; MySQL <=8.0 and MariaDB read `@master_heartbeat_period`.
+    let hb_ns = processor.server_heartbeat_every.as_nanos();
+    let _ = conn.exec_cmd(&format!("SET @source_heartbeat_period = {hb_ns}"));
+    let _ = conn.exec_cmd(&format!("SET @master_heartbeat_period = {hb_ns}"));
 
     conn.register_slave(cfg.server_id)?;
     conn.send_binlog_dump(cfg.server_id, &start_file, start_pos)?;
@@ -1059,32 +1064,69 @@ fn run_replication_session(
     // then its beginning, which tells whether the position is still one of it.
     let mut accepted = false;
     let mut last_heartbeat = Instant::now();
+    let mut last_server_packet = Instant::now();
     let mut rows = Rows { cfg, seen: None, conn: None };
+    let peer_timed_out = || {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            "MySQL binlog stream timed out waiting for server packet or heartbeat",
+        )
+    };
     loop {
-        if !processor.is_saved() && !conn.stream.is_ready_within(SAVE_EVERY, READ_TIMEOUT)? {
-            processor.save_checkpoint()?;
+        if !processor.is_saved() {
+            let peer_wait =
+                processor.peer_liveness_timeout.saturating_sub(last_server_packet.elapsed());
+            let save_wait = SAVE_EVERY.min(peer_wait).max(Duration::from_millis(1));
+            if !conn.stream.is_ready_within(save_wait, READ_TIMEOUT)? {
+                processor.save_checkpoint()?;
+            }
         }
         // Not before the stream is there, which counts as having caught up: a comparison that fails would
         // be forgotten.
-        if let Some(wait) = processor.targets.read_in().filter(|_| accepted) {
-            if wait.is_zero() {
-                rows.seen = processor.after_reading().cloned();
-                processor.read_followed(&mut rows)?;
-                if last_heartbeat.elapsed() >= processor.heartbeat_every {
-                    processor.publish_health(false);
-                    last_heartbeat = Instant::now();
-                }
-                continue;
+        let followed_wait = processor.targets.read_in().filter(|_| accepted);
+        if followed_wait.is_some_and(|w| w.is_zero()) {
+            rows.seen = processor.after_reading().cloned();
+            processor.read_followed(&mut rows)?;
+            let peer_expired = last_server_packet.elapsed() >= processor.peer_liveness_timeout;
+            if peer_expired
+                && !conn.stream.is_ready_within(Duration::from_millis(1), READ_TIMEOUT)?
+            {
+                return Err(peer_timed_out());
             }
-            let hb_wait = processor.heartbeat_every.saturating_sub(last_heartbeat.elapsed());
-            let step = wait.min(hb_wait).min(READ_TIMEOUT);
-            if step.is_zero() {
+            if !peer_expired && last_heartbeat.elapsed() >= processor.heartbeat_every {
                 processor.publish_health(false);
                 last_heartbeat = Instant::now();
-                continue;
             }
+            continue;
+        }
+        // Bound every idle wait by the followed-query deadline, local heartbeat interval, and peer-liveness timeout
+        // so a silently dropped TCP connection exits through the stale/reconnect path instead of publishing Ready forever.
+        let peer_wait =
+            processor.peer_liveness_timeout.saturating_sub(last_server_packet.elapsed());
+        if peer_wait.is_zero() {
+            if !conn.stream.is_ready_within(Duration::from_millis(1), READ_TIMEOUT)? {
+                return Err(peer_timed_out());
+            }
+        } else {
+            let mut step = peer_wait.min(READ_TIMEOUT);
+            if let Some(wait) = followed_wait {
+                step = step.min(wait);
+            }
+            if accepted {
+                let hb_wait = processor.heartbeat_every.saturating_sub(last_heartbeat.elapsed());
+                if hb_wait.is_zero() {
+                    processor.publish_health(false);
+                    last_heartbeat = Instant::now();
+                    continue;
+                }
+                step = step.min(hb_wait);
+            }
+            let step = step.max(Duration::from_millis(1));
             if !conn.stream.is_ready_within(step, READ_TIMEOUT)? {
-                if last_heartbeat.elapsed() >= processor.heartbeat_every {
+                if last_server_packet.elapsed() >= processor.peer_liveness_timeout {
+                    return Err(peer_timed_out());
+                }
+                if accepted && last_heartbeat.elapsed() >= processor.heartbeat_every {
                     processor.publish_health(false);
                     last_heartbeat = Instant::now();
                 }
@@ -1092,12 +1134,16 @@ fn run_replication_session(
             }
         }
         let Some((pkt, _)) = conn.read_packet_opt(true)? else {
-            if accepted {
+            if last_server_packet.elapsed() >= processor.peer_liveness_timeout {
+                return Err(peer_timed_out());
+            }
+            if accepted && last_heartbeat.elapsed() >= processor.heartbeat_every {
                 processor.publish_health(false);
                 last_heartbeat = Instant::now();
             }
             continue;
         };
+        last_server_packet = Instant::now();
         if pkt.is_empty() {
             return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "empty binlog packet"));
         }
@@ -1151,8 +1197,8 @@ pub fn run_replication_stream(
 mod tests {
     use super::*;
     use crate::binlog::{
-        EVENT_FORMAT_DESC, EVENT_QUERY, EVENT_ROTATE, EVENT_TABLE_MAP, EVENT_WRITE_ROWS_V2,
-        EVENT_XID, MYSQL_TYPE_LONG, MYSQL_TYPE_VARCHAR,
+        EVENT_FORMAT_DESC, EVENT_HEARTBEAT, EVENT_QUERY, EVENT_ROTATE, EVENT_TABLE_MAP,
+        EVENT_WRITE_ROWS_V2, EVENT_XID, MYSQL_TYPE_LONG, MYSQL_TYPE_VARCHAR,
     };
     use crate::TableMapping;
     use std::fs;
@@ -2089,6 +2135,179 @@ mod tests {
         obs.join().unwrap();
         srv.join().unwrap();
 
+        drop((proc, reader, eng));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn peer_liveness_accepts_server_heartbeats_and_times_out_silent_peer() {
+        use std::sync::mpsc;
+        use talonsearch_core::WriterHealthState;
+
+        let handshake_and_accept = |sock: &mut TcpStream| -> Vec<String> {
+            let mut hs = Vec::new();
+            hs.push(10);
+            hs.extend_from_slice(b"8.4.0\0");
+            hs.extend_from_slice(&1u32.to_le_bytes());
+            hs.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+            hs.push(0);
+            hs.extend_from_slice(&0xF7FFu16.to_le_bytes());
+            hs.push(45);
+            hs.extend_from_slice(&2u16.to_le_bytes());
+            hs.extend_from_slice(&0x8100u16.to_le_bytes());
+            hs.push(21);
+            hs.extend_from_slice(&[0u8; 10]);
+            hs.extend_from_slice(&[9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 0]);
+            hs.extend_from_slice(b"mysql_native_password\0");
+            write_pkt(sock, 0, &hs);
+            let _ = read_pkt(sock);
+            write_pkt(sock, 2, &[0x00, 0, 0, 2, 0, 0, 0]);
+
+            let mut queries = Vec::new();
+            loop {
+                let (pkt, _) = read_pkt(sock);
+                match pkt[0] {
+                    COM_QUERY => {
+                        let sql = std::str::from_utf8(&pkt[1..]).unwrap_or("").to_owned();
+                        if sql.contains("binlog_format") {
+                            write_pkt(sock, 1, &[2]);
+                            write_pkt(
+                                sock,
+                                2,
+                                b"\x03def\0\0\0\x01a\0\x0c\x21\0\x10\0\0\0\xfd\0\0\0\0\0",
+                            );
+                            write_pkt(
+                                sock,
+                                3,
+                                b"\x03def\0\0\0\x01b\0\x0c\x21\0\x10\0\0\0\xfd\0\0\0\0\0",
+                            );
+                            write_pkt(sock, 4, b"\x03ROW\x04FULL");
+                            write_pkt(sock, 5, &[0xFE, 0, 0, 2, 0, 0, 0]);
+                        } else {
+                            write_pkt(sock, 1, &[0x00, 0, 0, 2, 0, 0, 0]);
+                        }
+                        queries.push(sql);
+                    }
+                    COM_REGISTER_SLAVE => {
+                        write_pkt(sock, 1, &[0x00, 0, 0, 2, 0, 0, 0]);
+                    }
+                    COM_BINLOG_DUMP => {
+                        let mut rot = Vec::new();
+                        rot.extend_from_slice(&4u64.to_le_bytes());
+                        rot.extend_from_slice(b"mysql-bin.000009");
+                        write_pkt(sock, 1, &binlog_frame(EVENT_ROTATE, 0, 0, &rot));
+
+                        let mut fde = Vec::new();
+                        fde.extend_from_slice(&4u16.to_le_bytes());
+                        fde.extend_from_slice(&[0u8; 50]);
+                        fde.extend_from_slice(&1u32.to_le_bytes());
+                        fde.push(19);
+                        write_pkt(sock, 2, &binlog_frame(EVENT_FORMAT_DESC, 1, 100, &fde));
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+            queries
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (done_silent_tx, done_silent_rx) = mpsc::channel();
+
+        let srv = std::thread::spawn(move || {
+            // Session 1: idle server sends periodic EVENT_HEARTBEAT frames beyond peer_liveness_timeout (80ms)
+            // and closes cleanly on EOF.
+            let (mut sock1, _) = listener.accept().unwrap();
+            let queries = handshake_and_accept(&mut sock1);
+            assert!(
+                queries.iter().any(|q| q.contains("@source_heartbeat_period = 30000000")),
+                "expected @source_heartbeat_period request, got {queries:?}"
+            );
+            assert!(
+                queries.iter().any(|q| q.contains("@master_heartbeat_period = 30000000")),
+                "expected @master_heartbeat_period request, got {queries:?}"
+            );
+            let mut seq = 3u8;
+            for i in 1..=6u32 {
+                std::thread::sleep(Duration::from_millis(30));
+                write_pkt(
+                    &mut sock1,
+                    seq,
+                    &binlog_frame(EVENT_HEARTBEAT, 0, 100 + i * 10, b"mysql-bin.000009"),
+                );
+                seq = seq.wrapping_add(1);
+            }
+            write_pkt(&mut sock1, seq, &[0xFE, 0, 0, 2, 0]);
+
+            // Session 2: server accepts the dump then goes silently dark (socket stays open, zero packets).
+            let (mut sock2, _) = listener.accept().unwrap();
+            let _ = handshake_and_accept(&mut sock2);
+            let _ = done_silent_rx.recv_timeout(Duration::from_secs(5));
+            drop(sock2);
+        });
+
+        let root =
+            std::env::temp_dir().join(format!("talon_mysql_peer_live_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let eng = Arc::new(TalonEngine::create_empty(&root, IndexSchema::default()).unwrap());
+        let reader = TalonEngine::open_read_only_live(&root).unwrap();
+        eng.record_stream_health(false, WriterHealthState::Stale, 100, false, None);
+
+        let map =
+            TableMapping { schema: "app".into(), table: "t".into(), ..TableMapping::default() };
+        let mut proc = MysqlCdcProcessor::new_multi(vec![(map, Arc::clone(&eng))], None).unwrap();
+        proc.set_server_heartbeat_every(Duration::from_millis(30));
+        proc.set_heartbeat_every(Duration::from_millis(30));
+        proc.set_peer_liveness_timeout(Duration::from_millis(120));
+        proc.record_checkpoint(BinlogCheckpoint {
+            file: "mysql-bin.000009".into(),
+            pos: 4,
+            ..BinlogCheckpoint::default()
+        })
+        .unwrap();
+
+        let cfg = MysqlReplConfig {
+            host: "127.0.0.1".into(),
+            port,
+            user: "repl".into(),
+            password: Some("pw123".into()),
+            database: Some("app".into()),
+            server_id: 947_204,
+            ssl_mode: SslMode::Disable,
+            ssl_root_cert: None,
+            expect_server: None,
+        };
+
+        // Session 1 runs ~150ms (> 80ms peer_liveness_timeout) and succeeds because heartbeats arrive every 25ms.
+        let mut on_stream = || {};
+        run_replication_stream(&cfg, &mut proc, &mut on_stream)
+            .expect("idle server sending heartbeats must stay healthy past peer_liveness_timeout");
+        let h1 = reader.writer_health().unwrap();
+        assert_eq!(h1.state, WriterHealthState::Ready);
+        assert_eq!(h1.source_lsn, (9u64 << 32) | 0x00a0);
+        assert_eq!(h1.last_sync_ms, 0, "server heartbeats must not advance last_sync_ms");
+
+        // Session 2 goes silent after Rotate+FDE and must fail promptly with TimedOut (connection error).
+        let started = Instant::now();
+        let err = run_replication_stream(&cfg, &mut proc, &mut on_stream)
+            .expect_err("silently hung MySQL peer must time out instead of looping forever");
+        let elapsed = started.elapsed();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "expected TimedOut, got {err}");
+        assert!(
+            talonsearch_cdc_common::is_connection_error(&err),
+            "peer timeout must trigger stale/reconnect path"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "silent peer should time out promptly, took {elapsed:?}"
+        );
+        // Simulate caller's reconnect handler marking stream stale on connection error.
+        eng.record_stream_health(false, WriterHealthState::Stale, 999, false, None);
+        assert_eq!(reader.writer_health().unwrap().state, WriterHealthState::Stale);
+
+        let _ = done_silent_tx.send(());
+        srv.join().unwrap();
         drop((proc, reader, eng));
         let _ = fs::remove_dir_all(&root);
     }

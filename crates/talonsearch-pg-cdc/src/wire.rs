@@ -1476,15 +1476,14 @@ fn run_replication_session(
                         }
                         let wal_end =
                             u64::from_be_bytes(payload[1..9].try_into().expect("8-byte slice"));
-                        let before_lsn = processor.current_lsn();
                         // When no transaction is open and no ops are buffered, advance the durable
                         // checkpoint to `wal_end` so PostgreSQL can recycle WAL even while mapped
                         // tables are idle on a busy primary.
                         if processor.targets.is_idle() {
                             processor.arrived(wal_end)?;
                         }
-                        let advanced = processor.current_lsn() > before_lsn;
-                        processor.publish_health(advanced);
+                        // A keepalive proves liveness and WAL progression, not a completed sync.
+                        processor.publish_health(false);
                         last_heartbeat = Instant::now();
                         if payload[17] != 0 {
                             send_standby_ack(&mut stream, told)?;
@@ -2155,6 +2154,191 @@ mod tests {
         let after = reader.writer_health().unwrap();
         assert_eq!(after.source_lsn, 0x2040);
         assert!(after.last_sync_ms > seeded_sync, "commit must advance last_sync_ms");
+
+        drop((proc, reader, engine));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn advancing_keepalive_updates_cursor_without_advancing_last_sync_ms() {
+        use std::sync::{mpsc, Arc};
+        use talonsearch_core::{IndexSchema, TalonEngine, WriterHealthState};
+
+        fn pg_frame(tag: u8, body: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(5 + body.len());
+            out.push(tag);
+            out.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
+            out.extend_from_slice(body);
+            out
+        }
+        fn keepalive(wal_end: u64) -> Vec<u8> {
+            let mut body = Vec::with_capacity(18);
+            body.push(b'k');
+            body.extend_from_slice(&wal_end.to_be_bytes());
+            body.extend_from_slice(&0i64.to_be_bytes());
+            body.push(0); // reply not requested
+            pg_frame(b'd', &body)
+        }
+        fn xlog_data(lsn: u64, pgoutput_msg: &[u8]) -> Vec<u8> {
+            let mut body = Vec::with_capacity(25 + pgoutput_msg.len());
+            body.push(b'w');
+            body.extend_from_slice(&lsn.to_be_bytes());
+            body.extend_from_slice(&lsn.to_be_bytes());
+            body.extend_from_slice(&0i64.to_be_bytes());
+            body.extend_from_slice(pgoutput_msg);
+            pg_frame(b'd', &body)
+        }
+        fn accept_within(
+            listener: &std::net::TcpListener,
+            timeout: Duration,
+        ) -> Option<std::net::TcpStream> {
+            let _ = listener.set_nonblocking(true);
+            let deadline = Instant::now() + timeout;
+            while Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(timeout));
+                        return Some(stream);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => return None,
+                }
+            }
+            None
+        }
+        let read_startup = |client: &mut std::net::TcpStream| -> io::Result<()> {
+            let mut len = [0; 4];
+            client.read_exact(&mut len)?;
+            let mut buf = vec![0; u32::from_be_bytes(len) as usize - 4];
+            client.read_exact(&mut buf)
+        };
+        let read_msg = |client: &mut std::net::TcpStream| -> io::Result<u8> {
+            let mut head = [0; 5];
+            client.read_exact(&mut head)?;
+            let len = u32::from_be_bytes(head[1..].try_into().unwrap()) as usize;
+            let mut buf = vec![0; len - 4];
+            client.read_exact(&mut buf)?;
+            Ok(head[0])
+        };
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (send_commit, wait_commit) = mpsc::channel();
+        let (ka_sent, wait_ka_sent) = mpsc::channel();
+
+        let srv = std::thread::spawn(move || {
+            let Some(mut repl) = accept_within(&listener, Duration::from_secs(5)) else { return };
+            if read_startup(&mut repl).is_err()
+                || repl.write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I").is_err()
+                || read_msg(&mut repl).ok() != Some(b'Q')
+                || repl.write_all(&pg_frame(b'C', b"SELECT 0\0")).is_err()
+                || repl.write_all(b"Z\0\0\0\x05I").is_err()
+                || read_msg(&mut repl).ok() != Some(b'Q')
+                || repl.write_all(&pg_frame(b'W', &[0, 0, 0])).is_err()
+            {
+                return;
+            }
+            let Some(mut check) = accept_within(&listener, Duration::from_secs(5)) else { return };
+            let check_srv = std::thread::spawn(move || {
+                if read_startup(&mut check).is_err() {
+                    return;
+                }
+                let _ = check.write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I");
+                let mut head = [0; 5];
+                while check.read_exact(&mut head).is_ok() {
+                    let len = u32::from_be_bytes(head[1..].try_into().unwrap()) as usize;
+                    let mut buf = vec![0; len - 4];
+                    if check.read_exact(&mut buf).is_err() {
+                        break;
+                    }
+                    if matches!(head[0], b'Q' | b'S') {
+                        let _ = check.write_all(&pg_frame(b'C', b"SELECT 0\0"));
+                        let _ = check.write_all(b"Z\0\0\0\x05I");
+                    }
+                }
+            });
+
+            // Send an advancing keepalive before any commit arrives.
+            let _ = repl.write_all(&keepalive(0x1500));
+            let _ = ka_sent.send(());
+            if wait_commit.recv_timeout(Duration::from_secs(5)).is_err() {
+                let _ = check_srv.join();
+                return;
+            }
+
+            // Follow with an actual applied commit.
+            let mut begin = vec![b'B'];
+            begin.extend_from_slice(&0x2000u64.to_be_bytes());
+            begin.extend_from_slice(&0i64.to_be_bytes());
+            begin.extend_from_slice(&1u32.to_be_bytes());
+            let _ = repl.write_all(&xlog_data(0x1F00, &begin));
+            let mut commit = vec![b'C', 0];
+            commit.extend_from_slice(&0x2000u64.to_be_bytes());
+            commit.extend_from_slice(&0x2040u64.to_be_bytes());
+            commit.extend_from_slice(&0i64.to_be_bytes());
+            let _ = repl.write_all(&xlog_data(0x2040, &commit));
+            let _ = repl.write_all(&pg_frame(b'c', &[]));
+            let _ = check_srv.join();
+        });
+
+        let dir =
+            std::env::temp_dir().join(format!("talon_pg_wire_ka_nosync_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let engine = Arc::new(TalonEngine::create_empty(&dir, IndexSchema::default()).unwrap());
+        let reader = TalonEngine::open_read_only_live(&dir).unwrap();
+        // Fresh session: last_sync_ms == 0, source_lsn == 0.
+        engine.record_stream_health(false, WriterHealthState::Stale, 100, false, None);
+
+        let map =
+            TableMapping { schema: "public".into(), table: "t".into(), ..TableMapping::default() };
+        let mut proc = CdcProcessor::new_multi(vec![(map, Arc::clone(&engine))], None).unwrap();
+        let cfg = PgReplConfig {
+            host: "127.0.0.1".into(),
+            port,
+            user: "u".into(),
+            password: None,
+            database: "d".into(),
+            slot: "s".into(),
+            publication: "p".into(),
+            ssl_mode: SslMode::Disable,
+            ssl_root_cert: None,
+            expect_server: None,
+            kept: None,
+        };
+
+        let obs_dir = dir.clone();
+        let obs = std::thread::spawn(move || {
+            let obs_reader = TalonEngine::open_read_only_live(&obs_dir).unwrap();
+            wait_ka_sent.recv_timeout(Duration::from_secs(5)).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(2);
+            let mut h = obs_reader.writer_health().unwrap();
+            while h.source_lsn != 0x1500 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+                h = obs_reader.writer_health().unwrap();
+            }
+            assert_eq!(h.state, WriterHealthState::Ready);
+            assert_eq!(h.source_lsn, 0x1500, "keepalive must advance source_lsn");
+            assert!(h.heartbeat_ms > 100, "keepalive must advance heartbeat_ms");
+            assert_eq!(
+                h.last_sync_ms, 0,
+                "advancing keepalive must NOT advance last_sync_ms without an applied sync"
+            );
+            let _ = send_commit.send(());
+        });
+
+        let mut on_stream = || {};
+        let stream_err = run_replication_stream(&cfg, &mut proc, &mut on_stream)
+            .expect_err("mock CopyDone must end stream with UnexpectedEof");
+        assert_eq!(stream_err.kind(), io::ErrorKind::UnexpectedEof);
+        obs.join().unwrap();
+        srv.join().unwrap();
+
+        let after = reader.writer_health().unwrap();
+        assert_eq!(after.source_lsn, 0x2040);
+        assert!(after.last_sync_ms > 0, "subsequent applied commit must advance last_sync_ms");
 
         drop((proc, reader, engine));
         let _ = std::fs::remove_dir_all(&dir);
