@@ -12,7 +12,9 @@ import {
   syncFilter,
 } from "./batch.ts";
 import {
-  assertBundleConfigMatches,
+  assertLiveBundleConfigMatches,
+  canonicalDirPath,
+  type ConfigSource,
   customerFieldName,
   readIndexConfig,
   readRequireCustomerFilter,
@@ -334,10 +336,8 @@ export class TalonNativeIndexBase<
   private readonly idField: string;
   /** The field that keeps customers apart. */
   private readonly customer: string | undefined;
-  /** Schema from `talonsearch.json` when opened via `fromConfig`, checked before `writeBundle`. */
-  protected configuredSchema: IndexSchema | undefined;
-  /** Index name from `talonsearch.json` when opened via `fromConfig`. */
-  protected configuredName: string | undefined;
+  /** Config source when opened via `fromConfig`, reloaded before `writeBundle`. */
+  protected configSource: ConfigSource | undefined;
 
   constructor(backend: NativeBackend, handle: unknown) {
     this.backend = backend;
@@ -681,12 +681,8 @@ export class TalonNativeIndexBase<
 
   /** Writes a single-file read-only browser bundle (`.tsb`) to `filePath`. */
   writeBundle(filePath: string): { documents: number; bytes: number } {
-    if (this.configuredSchema !== undefined) {
-      assertBundleConfigMatches(
-        this.configuredName,
-        this.configuredSchema,
-        () => this.stats().schema,
-      );
+    if (this.configSource !== undefined) {
+      assertLiveBundleConfigMatches(this.configSource, () => this.stats().schema);
     }
     const r = this.exec({ op: "write_bundle", path: filePath });
     return { documents: r.documents ?? 0, bytes: r.bytes ?? 0 };
@@ -868,7 +864,8 @@ export function nativeIndexClass(
       opts?: { config?: string; readOnly?: boolean; libPath?: string },
     ): TalonNativeIndex<D, Id> {
       checkIndexOptions("fromConfig", opts, ["config", "readOnly", "libPath"]);
-      const { dir, schema } = readIndexConfig(name, opts?.config);
+      const configPath = path.resolve(opts?.config ?? "talonsearch.json");
+      const { dir, schema } = readIndexConfig(name, configPath);
       const libPath = opts?.libPath;
       if (opts?.readOnly) {
         const requireCustomer = readRequireCustomerFilter(schema as Record<string, unknown>);
@@ -899,13 +896,11 @@ export function nativeIndexClass(
             );
           }
         }
-        index.configuredSchema = schema;
-        index.configuredName = name;
+        index.configSource = { name, configPath, dir: canonicalDirPath(dir) };
         return index;
       }
       const index = TalonNativeIndex.openOrCreate<D, Id>(dir, { schema, libPath });
-      index.configuredSchema = schema;
-      index.configuredName = name;
+      index.configSource = { name, configPath, dir: canonicalDirPath(dir) };
       return index;
     }
 

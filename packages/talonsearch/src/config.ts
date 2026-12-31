@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import path from "node:path";
 import type { IndexSchema } from "./types.ts";
 
@@ -67,7 +67,26 @@ export function customerFieldName(fields: unknown): string | undefined {
   return found;
 }
 
-function fieldSpecParts(spec: unknown): { words: string[]; weight: number | undefined } | null {
+type SearchGroup = "title" | "heading" | "code" | "text";
+type OwnKind = "filter" | "numeric";
+
+interface NormalizedRole {
+  words: string[];
+  weight: number | undefined;
+  isId: boolean;
+  isPrivate: boolean;
+  group: SearchGroup | null;
+  kind: OwnKind | null;
+}
+
+interface NormalizedFields {
+  list: [string, NormalizedRole][];
+  byName: Map<string, NormalizedRole>;
+}
+
+const SEARCH_GROUPS: readonly SearchGroup[] = ["title", "code", "text", "heading"];
+
+function fieldSpecParts(spec: unknown): NormalizedRole | null {
   let rawWords: string;
   let weight: number | undefined;
   if (typeof spec === "string") {
@@ -91,44 +110,71 @@ function fieldSpecParts(spec: unknown): { words: string[]; weight: number | unde
     return null;
   }
   const unique = new Set(rawWords.trim().split(/\s+/).filter(Boolean));
+  const isId = unique.has("id") || unique.has("text_id");
+  const isPrivate = unique.has("private");
+  let group: SearchGroup | null = null;
+  if (unique.has("title")) {
+    group = "title";
+  } else if (unique.has("heading")) {
+    group = "heading";
+  } else if (unique.has("code")) {
+    group = "code";
+  } else if (unique.has("text") || (unique.has("html") && !isPrivate)) {
+    group = "text";
+  }
+  let kind: OwnKind | null = null;
+  if (unique.has("filter")) {
+    kind = "filter";
+  } else if (unique.has("number") || unique.has("date")) {
+    kind = "numeric";
+  }
   // Matches Rust `Role::words()`: `html` implies `text` unless another group is set.
   if (unique.has("html")) {
     unique.delete("text");
   }
-  return { words: [...unique].sort(), weight };
+  return { words: [...unique].sort(), weight, isId, isPrivate, group, kind };
 }
 
-function normalizeFields(
-  fields: unknown,
-): Map<string, { words: string[]; weight: number | undefined }> | null {
+function normalizeFields(fields: unknown): NormalizedFields | null {
   if (fields === undefined) {
     // Matches Rust `FieldList::default()`: `{ id: "id", title: "title", body: "text" }`.
-    return new Map([
-      ["id", { words: ["id"], weight: undefined }],
-      ["title", { words: ["title"], weight: undefined }],
-      ["body", { words: ["text"], weight: undefined }],
-    ]);
+    return normalizeFields({ id: "id", title: "title", body: "text" });
   }
   if (typeof fields !== "object" || fields === null || Array.isArray(fields)) {
     return null;
   }
-  const map = new Map<string, { words: string[]; weight: number | undefined }>();
+  const list: [string, NormalizedRole][] = [];
+  const byName = new Map<string, NormalizedRole>();
   let hasId = false;
   for (const [name, spec] of Object.entries(fields)) {
     const parts = fieldSpecParts(spec);
     if (!parts) {
       return null;
     }
-    if (parts.words.includes("id") || parts.words.includes("text_id")) {
+    if (parts.isId) {
       hasId = true;
     }
-    map.set(name, parts);
+    list.push([name, parts]);
+    byName.set(name, parts);
   }
-  // Matches Rust `FieldList::of`: implicit numeric `id` field when custom `fields` omits one.
-  if (map.size > 0 && !hasId && !map.has("id")) {
-    map.set("id", { words: ["id"], weight: undefined });
+  // Matches Rust `FieldList::of`: unconditionally insert implicit numeric `id` at position 0
+  // whenever no field has `id` or `text_id` (including empty `{}`).
+  if (!hasId) {
+    if (byName.has("id")) {
+      return null;
+    }
+    const implicitId: NormalizedRole = {
+      words: ["id"],
+      weight: undefined,
+      isId: true,
+      isPrivate: false,
+      group: null,
+      kind: null,
+    };
+    list.unshift(["id", implicitId]);
+    byName.set("id", implicitId);
   }
-  return map;
+  return { list, byName };
 }
 
 function hasPrivateField(fields: unknown): boolean {
@@ -137,47 +183,108 @@ function hasPrivateField(fields: unknown): boolean {
   }
   for (const spec of Object.values(fields)) {
     const parts = fieldSpecParts(spec);
-    if (parts?.words.includes("private")) {
+    if (parts?.isPrivate) {
       return true;
     }
   }
   return false;
 }
 
+function sameNames(a: string[], b: string[]): boolean {
+  return a.length === b.length && a.every((name, i) => name === b[i]);
+}
+
+function diskNames(fields: NormalizedFields): [string | null, string | null] {
+  let firstFilter: string | null = null;
+  let firstNumeric: string | null = null;
+  for (const [name, role] of fields.list) {
+    if (role.kind === "filter" && firstFilter === null) {
+      firstFilter = name;
+    } else if (role.kind === "numeric" && firstNumeric === null) {
+      firstNumeric = name;
+    }
+  }
+  return [firstFilter, firstNumeric];
+}
+
+/** Matches Rust `FieldList::eq` (role equality + order within searchable groups, private fields, and disk order). */
 function fieldsMatch(configured: unknown, stored: unknown): boolean {
-  const cfgMap = normalizeFields(configured);
-  const storedMap = normalizeFields(stored);
-  if (!cfgMap || !storedMap || cfgMap.size !== storedMap.size) {
+  const cfg = normalizeFields(configured);
+  const st = normalizeFields(stored);
+  if (!cfg || !st || cfg.list.length !== st.list.length) {
     return false;
   }
-  for (const [name, cfgParts] of cfgMap) {
-    const storedParts = storedMap.get(name);
+  for (const [name, cfgRole] of cfg.list) {
+    const stRole = st.byName.get(name);
     if (
-      !storedParts ||
-      cfgParts.weight !== storedParts.weight ||
-      cfgParts.words.length !== storedParts.words.length ||
-      cfgParts.words.some((w, i) => w !== storedParts.words[i])
+      !stRole ||
+      cfgRole.weight !== stRole.weight ||
+      cfgRole.words.length !== stRole.words.length ||
+      cfgRole.words.some((w, i) => w !== stRole.words[i])
     ) {
       return false;
     }
   }
-  return true;
+  for (const group of SEARCH_GROUPS) {
+    const cfgGroup = cfg.list.filter(([, r]) => r.group === group).map(([n]) => n);
+    const stGroup = st.list.filter(([, r]) => r.group === group).map(([n]) => n);
+    if (!sameNames(cfgGroup, stGroup)) {
+      return false;
+    }
+  }
+  const cfgPrivate = cfg.list.filter(([, r]) => r.isPrivate).map(([n]) => n);
+  const stPrivate = st.list.filter(([, r]) => r.isPrivate).map(([n]) => n);
+  if (!sameNames(cfgPrivate, stPrivate)) {
+    return false;
+  }
+  const [cfgFilter, cfgNumeric] = diskNames(cfg);
+  const [stFilter, stNumeric] = diskNames(st);
+  return cfgFilter === stFilter && cfgNumeric === stNumeric;
 }
 
-export function assertBundleConfigMatches(
-  configuredName: string | undefined,
-  configured: IndexSchema,
+export function canonicalDirPath(dir: string): string {
+  const resolved = path.resolve(dir);
+  try {
+    return realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+export interface ConfigSource {
+  name: string;
+  configPath: string;
+  dir: string;
+}
+
+export function assertLiveBundleConfigMatches(
+  source: ConfigSource,
   stored: () => IndexSchema,
 ): void {
-  const label = configuredName ? `index \`${configuredName}\`` : "this index";
-  if (hasPrivateField(configured.fields)) {
+  const { dir, schema } = readIndexConfig(source.name, source.configPath);
+  const label = `index \`${source.name}\``;
+  if (canonicalDirPath(dir) !== source.dir) {
+    throw new Error(
+      `cannot create a browser bundle from ${label} because its configured directory changed; reopen it first`,
+    );
+  }
+  if (hasPrivateField(schema.fields)) {
     throw new Error(
       `cannot create a browser bundle from ${label} because its config declares \`private\` fields`,
     );
   }
-  if (!fieldsMatch(configured.fields, stored().fields)) {
+  const currentStored = stored();
+  if (!fieldsMatch(schema.fields, currentStored.fields)) {
     throw new Error(
       `cannot create a browser bundle from ${label} because its configured \`fields\` differ from the built index; rebuild it first`,
+    );
+  }
+  if (
+    readRequireCustomerFilter(schema as Record<string, unknown>) !==
+    (currentStored.require_customer_filter === true)
+  ) {
+    throw new Error(
+      `cannot create a browser bundle from ${label} because its configured \`require_customer_filter\` differs from the built index; rebuild it first`,
     );
   }
 }
