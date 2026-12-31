@@ -1,7 +1,6 @@
 import type { TalonBrowserIndex as Index } from "../../packages/talonsearch/src/browser.ts";
 import type { SimpleSearchOptions } from "../../packages/talonsearch/src/types.ts";
 import { type Arm, type Doc, FILTER, LIMIT, SEARCHES, type Search } from "./arm.ts";
-import { measureIn } from "./measure.ts";
 
 // The package as it is published, which run.ts serves beside this file, plus the .tsb bundle
 // that run.ts builds from the same documents with the native library.
@@ -19,7 +18,7 @@ const searches: Record<Search, [string, SimpleSearchOptions]> = {
   typo: [`${SEARCHES.typo}~1`, {}],
 };
 let index: Awaited<ReturnType<typeof open>>;
-const talonsearchBundle: Arm = {
+export const arm: Arm = {
   async create() {
     index = await open();
   },
@@ -42,4 +41,3 @@ const talonsearchBundle: Arm = {
     return (await index.search(q, { ...options, need_exact_total: true })).total_hits;
   },
 };
-measureIn(talonsearchBundle);

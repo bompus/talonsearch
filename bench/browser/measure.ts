@@ -48,6 +48,16 @@ function base64(bytes: Uint8Array): string {
 }
 
 export function measureIn(arm: Arm): void {
+  // Payload reporting is never part of the timed fill.
+  let filling = false;
+  const payload = arm.payload
+    ? async () => {
+        if (filling) {
+          throw new Error("payload() must not run during the timed fill()");
+        }
+        return base64(await arm.payload!());
+      }
+    : undefined;
   const measures: Measures = {
     async fill() {
       const docs = (await (await fetch("./docs.json")).json()) as Doc[];
@@ -55,9 +65,14 @@ export function measureIn(arm: Arm): void {
         await arm.create();
         await arm.search("word");
       });
-      const fill = await once(() => arm.fill(docs));
-      const payload = arm.payload ? base64(await arm.payload()) : undefined;
-      return { start, fill, payload };
+      filling = true;
+      let fill: number;
+      try {
+        fill = await once(() => arm.fill(docs));
+      } finally {
+        filling = false;
+      }
+      return { start, fill, payload: payload ? await payload() : undefined };
     },
     async visit(withSearches) {
       const reopen = await once(async () => {

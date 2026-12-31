@@ -2,7 +2,6 @@ import type { TalonBrowserIndex as Index } from "../../packages/talonsearch/src/
 import type { SimpleSearchOptions } from "../../packages/talonsearch/src/types.ts";
 import { CORPUS_FIELDS } from "../corpus.ts";
 import { type Arm, type Doc, FILTER, LIMIT, SEARCHES, type Search } from "./arm.ts";
-import { measureIn } from "./measure.ts";
 
 // The package as it is published, which run.ts serves beside this file.
 const file = "./browser.js";
@@ -20,18 +19,21 @@ const searches: Record<Search, [string, SimpleSearchOptions]> = {
   typo: [`${SEARCHES.typo}~1`, {}],
 };
 let index: Awaited<ReturnType<typeof open>>;
-/** The documents download, as the page fetched them. */
-let downloaded: Uint8Array;
-const talonsearch: Arm = {
+/** The documents as fetched, kept for payload() after the timed fill. */
+let documents: Doc[] | undefined;
+export const arm: Arm = {
   async create() {
     index = await open();
   },
   async fill(docs) {
-    downloaded = new TextEncoder().encode(JSON.stringify(docs));
+    documents = docs;
     await index.upsert(docs);
   },
   async payload() {
-    return downloaded;
+    if (!documents) {
+      throw new Error("payload() before fill()");
+    }
+    return new TextEncoder().encode(JSON.stringify(documents));
   },
   async reopen() {
     index = await open();
@@ -46,4 +48,3 @@ const talonsearch: Arm = {
     return (await index.search(q, { ...options, need_exact_total: true })).total_hits;
   },
 };
-measureIn(talonsearch);

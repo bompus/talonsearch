@@ -1,6 +1,5 @@
 import { create, insertMultiple, load, type RawData, save, search } from "@orama/orama";
 import { type Arm, type Doc, FILTER, keep, kept, LIMIT, SEARCHES, type Search } from "./arm.ts";
-import { measureIn } from "./measure.ts";
 
 const empty = () =>
   create({
@@ -41,7 +40,7 @@ async function find(kind: Search) {
   });
   return { ids: found.hits.map((hit) => Number(hit.id)), total: found.count };
 }
-const orama: Arm = {
+export const arm: Arm = {
   async create() {
     index = empty();
   },
@@ -63,4 +62,3 @@ const orama: Arm = {
     return new TextEncoder().encode(JSON.stringify(save(index)));
   },
 };
-measureIn(orama);

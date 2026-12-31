@@ -12,6 +12,8 @@
  * `bun node_modules/playwright-core/cli.js install chromium firefox webkit` downloads. `--out` writes all
  * results as JSON. The engines take turns, and each round starts the browser anew with nothing kept.
  * Memory is what the browser's processes hold more than with an empty page, read on Linux only.
+ * The harness (harness.js, with Tinybench) loads each arm but is not counted in runtime sizes;
+ * payload summaries are per corpus size and engine, with the compressed size kept on every run.
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -52,8 +54,8 @@ function corpus(count: number): string {
 async function filesOf(engine: string): Promise<Map<string, Uint8Array<ArrayBuffer>>> {
   const [name = "", dist = path.join(root, "packages/talonsearch/dist")] = engine.split("@");
   const built = await Bun.build({
-    entrypoints: [`arm-${name}`, ...(name === "sqlite" ? ["sqlite-worker"] : [])].map((file) =>
-      path.join(import.meta.dir, `${file}.ts`),
+    entrypoints: ["harness", `arm-${name}`, ...(name === "sqlite" ? ["sqlite-worker"] : [])].map(
+      (file) => path.join(import.meta.dir, `${file}.ts`),
     ),
     target: "browser",
     minify: true,
@@ -133,7 +135,7 @@ const server = Bun.serve({
     const file = parts.join("/");
     const engine = engines[Number(at)] ?? "";
     if (file === "") {
-      const arm = `<script type="module" src="arm-${engine.split("@")[0]}.js"></script>`;
+      const arm = `<script type="module" src="harness.js"></script>`;
       const html = `<!doctype html><title>Engine</title>${at === "empty" ? "" : arm}`;
       return new Response(html, { headers: { ...headers, "content-type": "text/html" } });
     }
@@ -144,8 +146,8 @@ const server = Bun.serve({
     if (!bytes) {
       return new Response("not found", { status: 404, headers });
     }
-    // The bundle is the payload, counted apart from the runtime it downloads with.
-    if (file !== "search.tsb") {
+    // The bundle is the payload, and harness.js is bench-only code: neither is engine runtime.
+    if (file !== "search.tsb" && file !== "harness.js") {
       loaded.get(engine)?.add(file);
     }
     const type = types[path.extname(file)] ?? "application/octet-stream";
@@ -187,7 +189,8 @@ async function inBrowser<T>(
 }
 
 async function start(page: Page, engine: number): Promise<void> {
-  await page.goto(`${server.url}${engine}/`);
+  const arm = `arm-${engines[engine]!.split("@")[0]}.js`;
+  await page.goto(`${server.url}${engine}/?arm=${arm}`);
   await page.waitForFunction(() => "measures" in globalThis, null, { timeout: 20_000 });
 }
 
@@ -287,14 +290,19 @@ const sizeOf = Object.fromEntries(
 );
 console.table(sizeOf);
 const payloadOf = Object.fromEntries(
-  engines.map((engine) => {
-    const encoded = runs.find((run) => run.engine === engine && run.payload)?.payload;
-    if (!encoded) {
-      return [engine, null];
-    }
-    const bytes = Buffer.from(encoded, "base64");
-    return [engine, { raw: bytes.length, compressed: brotliCompressSync(bytes).length }];
-  }),
+  sizes.flatMap((docs) =>
+    engines.map((engine) => {
+      const encoded = runs.find(
+        (run) => run.engine === engine && run.docs === docs && run.payload,
+      )?.payload;
+      const key = `${docs} ${engine}`;
+      if (!encoded) {
+        return [key, null];
+      }
+      const bytes = Buffer.from(encoded, "base64");
+      return [key, { raw: bytes.length, compressed: brotliCompressSync(bytes).length }];
+    }),
+  ),
 );
 console.table(payloadOf);
 const groups = Map.groupBy(runs, (run) => [run.docs, run.browser, run.engine].join(" "));
@@ -343,10 +351,14 @@ for (const failure of failed) {
 }
 if (given.out) {
   // Payloads are summarized in `payloads`; keeping every copy would multiply the file.
-  const saved = runs.map(({ payload, ...run }) => ({
-    ...run,
-    payloadBytes: payload ? Buffer.byteLength(payload, "base64") : undefined,
-  }));
+  const saved = runs.map(({ payload, ...run }) => {
+    const bytes = payload ? Buffer.from(payload, "base64") : undefined;
+    return {
+      ...run,
+      payloadBytes: bytes?.length,
+      payloadCompressedBytes: bytes ? brotliCompressSync(bytes).length : undefined,
+    };
+  });
   fs.writeFileSync(
     given.out,
     JSON.stringify({ versions, sizes: sizeOf, payloads: payloadOf, runs: saved, failed }, null, 1),

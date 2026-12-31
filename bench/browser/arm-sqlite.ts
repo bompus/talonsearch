@@ -1,5 +1,4 @@
 import { type Arm, type Found, SEARCHES, type Search } from "./arm.ts";
-import { measureIn } from "./measure.ts";
 
 // Only a worker can use the files of a site, where SQLite keeps its database.
 const worker = new Worker("./sqlite-worker.js", { type: "module" });
@@ -30,7 +29,7 @@ const searches: Partial<Record<Search, string>> = {
   phrase: `"${SEARCHES.phrase}"`,
   filtered: SEARCHES.filtered,
 };
-const sqlite: Arm = {
+export const arm: Arm = {
   create: () => ask("create"),
   fill: (docs) => ask("fill", docs),
   reopen: () => ask("reopen"),
@@ -41,4 +40,3 @@ const sqlite: Arm = {
   count: (kind) => ask("count", [searches[kind], kind === "filtered"]),
   payload: () => ask<Uint8Array>("payload"),
 };
-measureIn(sqlite);

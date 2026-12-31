@@ -205,8 +205,8 @@ At 10,000 of the same documents in Chromium on 2026-12-31, medians as in [the co
 
 | Measure                        | Package | Pre-built bundle |
 | ------------------------------ | ------: | ---------------: |
-| Download total ↓ (KiB, Brotli) |     983 |             1948 |
-| Next-visit open ↓ (ms)         |     107 |               29 |
-| Memory ↓ (MiB)                 |   106.3 |             53.9 |
+| Download total ↓ (KiB, Brotli) |     976 |             1942 |
+| Next-visit open ↓ (ms)         |     106 |               30 |
+| Memory ↓ (MiB)                 |   108.4 |             55.1 |
 
-The bundle downloads more — the `.tsb` is 1162 KiB against 196 KiB of documents, on the same 787 KiB of runtime either way — and never re-indexes in the page. Its searches take 0.02 to 0.04 ms across six query kinds, against 0.03 to 0.10 ms for the package. The full five-engine table, with ranges and match counts, is in [the comparison](comparison.md#in-the-browser-measured); [bench/results/browser-compare.json](../bench/results/browser-compare.json) has every run, and `bun bench/browser/run.ts --engines talonsearch,talonsearch-bundle,minisearch,orama,sqlite --browsers chromium --docs 10000 --rounds 3` (after the builds in its header) does the same.
+The bundle downloads more — the `.tsb` is 1162 KiB against 196 KiB of documents, on 781 KiB of runtime for the package and 780 KiB for the bundle — and never re-indexes in the page. Its searches take 0.02 to 0.04 ms across six query kinds, against 0.03 to 0.10 ms for the package. The full five-engine table, with ranges and match counts, is in [the comparison](comparison.md#in-the-browser-measured); [bench/results/browser-compare.json](../bench/results/browser-compare.json) has every run, and `bun bench/browser/run.ts --engines talonsearch,talonsearch-bundle,minisearch,orama,sqlite --browsers chromium --docs 10000 --rounds 3` (after the builds in its header) does the same.
