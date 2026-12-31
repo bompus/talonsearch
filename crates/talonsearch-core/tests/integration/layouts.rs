@@ -162,9 +162,22 @@ fn request(rng: &mut Rng) -> SearchRequest {
     ];
     let field_mask = masks[rng.below(masks.len())];
     let filter = match rng.below(6) {
-        0 => FilterSpec { status: Some("active".into()), ..FilterSpec::default() },
-        1 => FilterSpec { tenant_id: Some(1), year_min: Some(2021), ..FilterSpec::default() },
-        2 => FilterSpec { exclude_categories: Some(vec!["memo".into()]), ..FilterSpec::default() },
+        0 => {
+            let mut s = FilterSpec::default();
+            s.status = Some("active".into());
+            s
+        }
+        1 => {
+            let mut s = FilterSpec::default();
+            s.tenant_id = Some(1);
+            s.year_min = Some(2021);
+            s
+        }
+        2 => {
+            let mut s = FilterSpec::default();
+            s.exclude_categories = Some(vec!["memo".into()]);
+            s
+        }
         _ => FilterSpec::default(),
     };
     let sorts =
@@ -411,11 +424,16 @@ fn a_misspelled_word_is_taken_for_the_same_one_everywhere() {
             let mut terms = vec![typo(&mut rng, 1), word(&mut rng), word(&mut rng)];
             terms.truncate(2 + rng.below(2));
             let filter = match rng.below(3) {
-                0 => FilterSpec { tenant_id: Some(1), ..FilterSpec::default() },
-                1 => FilterSpec {
-                    exclude_categories: Some(vec!["memo".into()]),
-                    ..FilterSpec::default()
-                },
+                0 => {
+                    let mut s = FilterSpec::default();
+                    s.tenant_id = Some(1);
+                    s
+                }
+                1 => {
+                    let mut s = FilterSpec::default();
+                    s.exclude_categories = Some(vec!["memo".into()]);
+                    s
+                }
                 _ => FilterSpec::default(),
             };
             let req = plain(terms.clone(), filter.clone());
@@ -572,7 +590,11 @@ fn the_other_words_choose_among_the_words_near_a_misspelled_one() {
 fn suggested(eng: &TalonEngine, query: &str, tenant_id: Option<u32>) -> Option<String> {
     let req = ParsedSearchRequest {
         query: query.into(),
-        filter: FilterSpec { tenant_id, ..FilterSpec::default() },
+        filter: {
+            let mut s = FilterSpec::default();
+            s.tenant_id = tenant_id;
+            s
+        },
         ..ParsedSearchRequest::default()
     };
     let read = |req: ParsedSearchRequest| req.into_search_request(eng.mapper()).unwrap();
@@ -925,7 +947,16 @@ fn completions_show_nothing_that_only_others_have() {
         }
         engine.delete_live(99).unwrap();
         let of = |tenant: Option<u32>, q: &str| {
-            complete(&engine, q, &FilterSpec { tenant_id: tenant, ..FilterSpec::default() }, 5)
+            complete(
+                &engine,
+                q,
+                &{
+                    let mut s = FilterSpec::default();
+                    s.tenant_id = tenant;
+                    s
+                },
+                5,
+            )
         };
         assert_eq!(of(Some(1), "attendance po"), ["attendance policy", "attendance points"]);
         assert_eq!(of(Some(2), "attendance po"), ["attendance polecat", "attendance policies"]);
@@ -976,7 +1007,16 @@ fn completes_in_a_large_segment() {
     let dir = temp_dir("large");
     let engine = index(&dir, &[docs], &[]);
     let of = |q: &str, tenant| {
-        complete(&engine, q, &FilterSpec { tenant_id: tenant, ..FilterSpec::default() }, 4)
+        complete(
+            &engine,
+            q,
+            &{
+                let mut s = FilterSpec::default();
+                s.tenant_id = tenant;
+                s
+            },
+            4,
+        )
     };
     for tenant in [0, 2] {
         assert_eq!(of("co", Some(tenant)), ["cobweb", "common"]);
@@ -1089,8 +1129,12 @@ fn estimates_a_word_within_what_the_filter_allows() {
     };
     let segments = [segment("cobalt", 800, 9, 1), segment("cotton", 2000, 1, 20_001)];
     let engine = index(&dir, &segments, &[]);
-    let open =
-        FilterSpec { tenant_id: Some(5), category: Some("open".into()), ..FilterSpec::default() };
+    let open = {
+        let mut s = FilterSpec::default();
+        s.tenant_id = Some(5);
+        s.category = Some("open".into());
+        s
+    };
     assert_eq!(complete(&engine, "co", &open, 5), ["cotton", "cobalt"]);
 }
 
@@ -1118,8 +1162,11 @@ fn completes_after_many_documents_that_do_not_count() {
         ..DocInput::default()
     };
     let engine = index(&dir, &[(0..10_000).map(doc).collect()], &[]);
-    let open =
-        FilterSpec { exclude_statuses: Some(vec!["archived".into()]), ..FilterSpec::default() };
+    let open = {
+        let mut s = FilterSpec::default();
+        s.exclude_statuses = Some(vec!["archived".into()]);
+        s
+    };
     assert_eq!(complete(&engine, "co", &open, 5), ["cobalt"]);
     engine.delete_batch_live(&(1..=5000).collect::<Vec<u64>>()).unwrap();
     assert_eq!(complete(&engine, "co", &FilterSpec::default(), 5), ["cobalt"]);
@@ -1351,8 +1398,11 @@ fn a_customer_gets_the_scores_of_an_index_of_their_own() {
                 req.query = parse_query(typed[i / 2 % typed.len()], 1).query;
             }
             (req.sort_by, req.exclude_terms) = (SortBy::Relevance, Vec::new());
-            req.filter =
-                FilterSpec { year_min: [None, Some(2021)][i % 2], ..FilterSpec::default() };
+            req.filter = {
+                let mut s = FilterSpec::default();
+                s.year_min = [None, Some(2021)][i % 2];
+                s
+            };
             let run = |eng: &TalonEngine, req: &SearchRequest| -> Vec<(u64, u32)> {
                 eng.search(req).unwrap().hits.iter().map(|h| (h.id, h.score.to_bits())).collect()
             };
@@ -1393,17 +1443,64 @@ fn a_sync_deletes_only_in_its_scope() {
     let all = FilterSpec::default;
     let scopes = [
         all(),
-        FilterSpec { tenant_id: Some(1), ..all() },
-        FilterSpec { tenant_id: Some(9), ..all() },
-        FilterSpec { tenant_ids: Some(vec![0, 2]), ..all() },
-        FilterSpec { tenant_ids: Some(Vec::new()), ..all() },
-        FilterSpec { status: Some("draft".into()), ..all() },
-        FilterSpec { statuses: texts(&["active", "none"]), year_max: Some(2022), ..all() },
-        FilterSpec { exclude_statuses: texts(&["active"]), ..all() },
-        FilterSpec { exclude_statuses: texts(&["active", "draft"]), ..all() },
-        FilterSpec { exclude_categories: texts(&["none"]), ..all() },
-        FilterSpec { tenant_id: Some(2), exclude_categories: texts(&["memo"]), ..all() },
-        FilterSpec { category: Some("form".into()), year_min: Some(2021), ..all() },
+        {
+            let mut s = all();
+            s.tenant_id = Some(1);
+            s
+        },
+        {
+            let mut s = all();
+            s.tenant_id = Some(9);
+            s
+        },
+        {
+            let mut s = all();
+            s.tenant_ids = Some(vec![0, 2]);
+            s
+        },
+        {
+            let mut s = all();
+            s.tenant_ids = Some(Vec::new());
+            s
+        },
+        {
+            let mut s = all();
+            s.status = Some("draft".into());
+            s
+        },
+        {
+            let mut s = all();
+            s.statuses = texts(&["active", "none"]);
+            s.year_max = Some(2022);
+            s
+        },
+        {
+            let mut s = all();
+            s.exclude_statuses = texts(&["active"]);
+            s
+        },
+        {
+            let mut s = all();
+            s.exclude_statuses = texts(&["active", "draft"]);
+            s
+        },
+        {
+            let mut s = all();
+            s.exclude_categories = texts(&["none"]);
+            s
+        },
+        {
+            let mut s = all();
+            s.tenant_id = Some(2);
+            s.exclude_categories = texts(&["memo"]);
+            s
+        },
+        {
+            let mut s = all();
+            s.category = Some("form".into());
+            s.year_min = Some(2021);
+            s
+        },
     ];
     for (n, scope) in scopes.iter().enumerate() {
         let mut rng = Rng(300 + n as u64);
@@ -1591,13 +1688,22 @@ fn counts_and_orders_of_common_words_come_from_the_documents() {
                 words.dedup();
                 let without = (rng.below(4) == 0).then(|| WORDS[2 + rng.below(4)].0.to_owned());
                 let filter = match rng.below(6) {
-                    0 => FilterSpec { tenant_id: Some(1), ..FilterSpec::default() },
-                    1 => FilterSpec { status: Some("active".into()), ..FilterSpec::default() },
-                    2 => FilterSpec {
-                        exclude_categories: Some(vec!["memo".into()]),
-                        year_min: Some(2020),
-                        ..FilterSpec::default()
-                    },
+                    0 => {
+                        let mut s = FilterSpec::default();
+                        s.tenant_id = Some(1);
+                        s
+                    }
+                    1 => {
+                        let mut s = FilterSpec::default();
+                        s.status = Some("active".into());
+                        s
+                    }
+                    2 => {
+                        let mut s = FilterSpec::default();
+                        s.exclude_categories = Some(vec!["memo".into()]);
+                        s.year_min = Some(2020);
+                        s
+                    }
                     _ => FilterSpec::default(),
                 };
                 let query = if words.is_empty() {

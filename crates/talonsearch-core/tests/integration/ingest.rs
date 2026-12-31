@@ -371,7 +371,11 @@ fn sync_deletes_only_what_is_missing_and_skips_unchanged() {
     assert!(eng.get_doc(4).unwrap().is_none() && eng.get_doc(100).unwrap().is_some());
 
     // Scoped sync leaves the other tenant alone and rejects documents outside the scope.
-    let scope = FilterSpec { tenant_id: Some(1), ..FilterSpec::default() };
+    let scope = {
+        let mut s = FilterSpec::default();
+        s.tenant_id = Some(1);
+        s
+    };
     let t = eng.sync_begin(scope).unwrap();
     assert!(eng.sync_put(&t, vec![doc(9, 0, "x")]).is_err());
     eng.sync_put(&t, vec![doc(1, 1, "old")]).unwrap();
@@ -931,7 +935,13 @@ fn a_scoped_sync_cannot_take_another_tenants_document() {
     let dir = temp_dir("takeover");
     let eng = TalonEngine::open_or_create(&dir.0, IndexSchema::default()).unwrap();
     eng.upsert(vec![doc(3, 8, "theirs")]).unwrap();
-    let t = eng.sync_begin(FilterSpec { tenant_id: Some(7), ..FilterSpec::default() }).unwrap();
+    let t = eng
+        .sync_begin({
+            let mut s = FilterSpec::default();
+            s.tenant_id = Some(7);
+            s
+        })
+        .unwrap();
     let e = eng.sync_put(&t, vec![doc(4, 7, "mine"), doc(3, 7, "mine")]).unwrap_err();
     assert!(e.to_string().contains("outside this sync's scope"), "{e}");
     assert_eq!(eng.get_doc(3).unwrap().unwrap().title, "theirs");

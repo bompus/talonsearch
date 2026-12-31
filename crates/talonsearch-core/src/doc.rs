@@ -182,25 +182,29 @@ pub struct FilterSpec {
     pub exclude_categories: Option<Vec<String>>,
     pub year_min: Option<u32>,
     pub year_max: Option<u32>,
-    /// Optional primary-ID (`id` / `text_id`) constraints.
-    pub id_filter: Option<Box<IdFilter>>,
+    /// Optional primary-ID (`id` / `text_id`) constraints. Crate-private so outside code
+    /// can only set them through `id_filter_mut`, which keeps `ids_may_be_present` exact.
+    pub(crate) id_filter: Option<Box<IdFilter>>,
     /// Conditions on the caller's own fields. [`DocMapper::read_filter`] makes them.
     pub own: Few<OwnFilter>,
     /// Disjunctive filter groups (`any` / `all`): each inner `Vec` is an `OR` group of branches,
     /// and every group must match (`AND` across groups and top-level predicates).
-    /// Boxed to keep `FilterSpec` compact on the common non-OR filter path.
-    pub any: Option<Box<Vec<Vec<FilterSpec>>>>,
+    /// Boxed to keep `FilterSpec` compact on the common non-OR filter path. Crate-private
+    /// for the same reason as `id_filter`; add groups through `push_any_group` /
+    /// `extend_any_groups`.
+    pub(crate) any: Option<Box<Vec<Vec<FilterSpec>>>>,
     /// Conservative discriminant: set by `id_filter_mut`, `push_any_group`, and
     /// `extend_any_groups`, so `false` proves there is no ID filter at the root or in any
-    /// branch. `true` only means ID filters must be checked the slow way. Code that sets
-    /// `id_filter` or `any` directly must set this too.
-    pub ids_may_be_present: bool,
+    /// branch. `true` only means ID filters must be checked the slow way. Maintained only
+    /// by `id_filter_mut`, `push_any_group`, and `extend_any_groups` (the sole writers of
+    /// `id_filter` and `any`).
+    pub(crate) ids_may_be_present: bool,
 }
 
 impl FilterSpec {
     /// Returns all disjunctive `OR` groups (empty slice when none).
     #[inline]
-    pub(crate) fn any_groups(&self) -> &[Vec<FilterSpec>] {
+    pub fn any_groups(&self) -> &[Vec<FilterSpec>] {
         self.any.as_deref().map_or(&[], Vec::as_slice)
     }
 
@@ -311,6 +315,13 @@ impl FilterSpec {
                 && idf.exclude_ids.as_deref().is_none_or(<[u64]>::is_sorted)
         });
         local && (self.any.is_none() || any_ids_are_sorted(self.any_groups()))
+    }
+
+    /// The primary-ID constraints, if any. Set them through [`FilterSpec::id_filter_mut`]
+    /// so `may_have_ids` stays exact.
+    #[inline]
+    pub fn id_filter(&self) -> Option<&IdFilter> {
+        self.id_filter.as_deref()
     }
 
     /// Returns a mutable reference to the boxed [`IdFilter`], allocating it if needed.

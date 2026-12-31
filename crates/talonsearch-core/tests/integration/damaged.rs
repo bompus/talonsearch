@@ -171,9 +171,17 @@ fn no_filter_is_applied_with_damaged_bitmaps() {
         let e = got.unwrap_or_else(|| panic!("{what} has an answer"));
         assert!(e.to_string().contains("roaring.bin is damaged"), "{what}: {e}");
     };
-    let filter = FilterSpec { tenant_id: Some(3), ..FilterSpec::default() };
+    let filter = {
+        let mut s = FilterSpec::default();
+        s.tenant_id = Some(3);
+        s
+    };
     let drafts = Some(vec!["draft".into()]);
-    let drafts = FilterSpec { exclude_statuses: drafts, ..FilterSpec::default() };
+    let drafts = {
+        let mut s = FilterSpec::default();
+        s.exclude_statuses = drafts;
+        s
+    };
     let all = || ask(&engine, json!({ "q": "all" }));
     for (what, req) in [
         ("customer", SearchRequest { filter: filter.clone(), ..all() }),
@@ -208,7 +216,11 @@ fn writing_the_documents_again_makes_the_index_whole() {
                 "upsert" => assert_eq!(engine.upsert(docs[..8].to_vec()).unwrap(), 8),
                 "sync" => {
                     // It compares with what is stored. Of someone else's documents it cannot tell.
-                    let scope = FilterSpec { tenant_id: Some(1), ..FilterSpec::default() };
+                    let scope = {
+                        let mut s = FilterSpec::default();
+                        s.tenant_id = Some(1);
+                        s
+                    };
                     let sync = engine.sync_begin(scope).unwrap();
                     assert_unreadable(engine.sync_put(&sync, docs[..1].to_vec()), "sync_put");
                     let sync = engine.sync_begin(FilterSpec::default()).unwrap();

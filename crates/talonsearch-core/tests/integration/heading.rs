@@ -556,7 +556,11 @@ fn heading_prefix_last_term_and_typo_fallback() {
             .unwrap();
             eng.search(&req).unwrap()
         };
-        let tenant_1 = FilterSpec { tenant_id: Some(1), ..FilterSpec::default() };
+        let tenant_1 = {
+            let mut s = FilterSpec::default();
+            s.tenant_id = Some(1);
+            s
+        };
 
         // `@heading monograp` matches both heading docs via prefix expansion.
         let heading_prefix = ask("@heading monograp", FilterSpec::default());

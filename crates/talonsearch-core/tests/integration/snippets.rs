@@ -2898,21 +2898,21 @@ fn primary_id_filter_works_for_numeric_text_and_several_indexes() {
     let big_num: Vec<u64> = (1..=4_100).collect();
     let raw_in = serde_json::to_vec(&serde_json::json!({ "filter": { "id": big_num } })).unwrap();
     let parsed_in = engine.mapper().read_sync_body(&raw_in).unwrap();
-    let idf_in = parsed_in.id_filter.as_deref().unwrap();
+    let idf_in = parsed_in.id_filter().unwrap();
     assert_eq!(idf_in.ids.as_ref().unwrap().len(), 4_100);
     assert!(idf_in.ids.as_ref().unwrap().contains(&4_100));
 
     let raw_ex =
         serde_json::to_vec(&serde_json::json!({ "filter": { "id": { "not": big_num } } })).unwrap();
     let parsed_ex = engine.mapper().read_sync_body(&raw_ex).unwrap();
-    let idf_ex = parsed_ex.id_filter.as_deref().unwrap();
+    let idf_ex = parsed_ex.id_filter().unwrap();
     assert_eq!(idf_ex.exclude_ids.as_ref().unwrap().len(), 4_100);
     assert!(idf_ex.exclude_ids.as_ref().unwrap().contains(&4_100));
 
     let big_keys: Vec<String> = (1..=4_100).map(|i| format!("k-{i}")).collect();
     let raw_t = serde_json::to_vec(&serde_json::json!({ "filter": { "sku": big_keys } })).unwrap();
     let parsed_t = eng_a.mapper().read_sync_body(&raw_t).unwrap();
-    let idf_t = parsed_t.id_filter.as_deref().unwrap();
+    let idf_t = parsed_t.id_filter().unwrap();
     assert_eq!(idf_t.ids.as_ref().unwrap().len(), 4_100);
     assert_eq!(idf_t.id_keys.as_ref().unwrap().len(), 4_100);
     assert!(idf_t.id_keys.as_ref().unwrap().iter().any(|k| k == "k-4100"));
@@ -3029,15 +3029,23 @@ fn l0_and_l1_id_filter_matrix_sorted_unsorted_any_and_text_id() {
     f_ex_large.id_filter_mut().exclude_ids = Some((1..=200u64).rev().step_by(2).collect());
     check_filter(&l0_eng, &live_map, "l0_large_unsorted_exclude", f_ex_large);
 
-    let mut f_combo =
-        FilterSpec { tenant_id: Some(2), status: Some("active".into()), ..Default::default() };
+    let mut f_combo = {
+        let mut s = FilterSpec::default();
+        s.tenant_id = Some(2);
+        s.status = Some("active".into());
+        s
+    };
     f_combo.id_filter_mut().ids = Some((1..=200u64).step_by(3).collect());
     check_filter(&l0_eng, &live_map, "l0_ids_with_tenant_status", f_combo);
 
     // Nested `any` groups combining large unsorted `ids` and `exclude_ids`.
     let mut br1 = FilterSpec::default();
     br1.id_filter_mut().ids = Some((2..=140u64).rev().step_by(2).collect());
-    let mut br2 = FilterSpec { status: Some("active".into()), ..Default::default() };
+    let mut br2 = {
+        let mut s = FilterSpec::default();
+        s.status = Some("active".into());
+        s
+    };
     br2.id_filter_mut().exclude_ids = Some((1..=100u64).collect());
     let mut f_any = FilterSpec::default();
     f_any.push_any_group(vec![br1, br2]);

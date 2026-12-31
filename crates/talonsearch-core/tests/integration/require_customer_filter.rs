@@ -197,7 +197,11 @@ fn engine_reads_enforce_customer_filter_while_full_sync_stays_allowed() {
     );
 
     // Valid single customer filter works across every read entrypoint.
-    let single_filter = FilterSpec { tenant_id: Some(7), ..FilterSpec::default() };
+    let single_filter = {
+        let mut s = FilterSpec::default();
+        s.tenant_id = Some(7);
+        s
+    };
     let single_req = SearchRequest { filter: single_filter.clone(), ..empty_req.clone() };
     assert_eq!(eng.search(&single_req).unwrap().hits.len(), 1);
     assert_eq!(eng.search_unclamped(&single_req).unwrap().hits.len(), 1);
@@ -226,14 +230,22 @@ fn engine_reads_enforce_customer_filter_while_full_sync_stays_allowed() {
 
     // Valid customer array (multi-tenant) and empty array (zero hits, no leak) both work.
     let multi_req = SearchRequest {
-        filter: FilterSpec { tenant_ids: Some(vec![7, 8]), ..FilterSpec::default() },
+        filter: {
+            let mut s = FilterSpec::default();
+            s.tenant_ids = Some(vec![7, 8]);
+            s
+        },
         ..empty_req.clone()
     };
     assert_eq!(eng.search(&multi_req).unwrap().hits.len(), 2);
     assert_eq!(eng.search_ids(&multi_req, None).unwrap().total(), 2);
 
     let zero_req = SearchRequest {
-        filter: FilterSpec { tenant_ids: Some(vec![]), ..FilterSpec::default() },
+        filter: {
+            let mut s = FilterSpec::default();
+            s.tenant_ids = Some(vec![]);
+            s
+        },
         ..empty_req
     };
     assert_eq!(eng.search(&zero_req).unwrap().hits.len(), 0);
@@ -287,14 +299,22 @@ fn several_indexes_and_command_layer_enforce_require_customer_filter() {
     );
 
     let scoped = SearchRequest {
-        filter: FilterSpec { tenant_id: Some(7), ..FilterSpec::default() },
+        filter: {
+            let mut s = FilterSpec::default();
+            s.tenant_id = Some(7);
+            s
+        },
         ..empty_req
     };
     assert_eq!(several.search(&scoped).unwrap().hits.len(), 2);
     assert_eq!(
         several
             .complete(&CompleteRequest {
-                filter: FilterSpec { tenant_id: Some(7), ..FilterSpec::default() },
+                filter: {
+                    let mut s = FilterSpec::default();
+                    s.tenant_id = Some(7);
+                    s
+                },
                 ..CompleteRequest::new("trav")
             })
             .unwrap()
@@ -417,7 +437,11 @@ fn public_execute_search_multi_enforces_require_customer_filter() {
     );
 
     let scoped = SearchRequest {
-        filter: FilterSpec { tenant_id: Some(7), ..FilterSpec::default() },
+        filter: {
+            let mut s = FilterSpec::default();
+            s.tenant_id = Some(7);
+            s
+        },
         ..unscoped
     };
     let r1 = execute_search_multi(&[Arc::clone(&seg)], &tombstones, &l0, &schema, &scoped, false)
