@@ -582,7 +582,8 @@ pub(super) fn search(
                 let parts: Vec<_> =
                     only.map(|(&part, only)| Part { only: Some(only), ..part }).collect();
                 let ranked = in_each(&parts, parallel, |part| {
-                    (rank(part, schema, &scored, Some(&weights), (0, count), None, None), None)
+                    let scored_p = part.request_for(&scored);
+                    (rank(part, schema, &scored_p, Some(&weights), (0, count), None, None), None)
                 });
                 best(&parts, &ranked, SortBy::Relevance, 0, count)
             };
