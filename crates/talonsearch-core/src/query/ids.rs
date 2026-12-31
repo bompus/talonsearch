@@ -1769,4 +1769,71 @@ mod tests {
         drop(eng_one);
         let _ = std::fs::remove_dir_all(&dir_one);
     }
+
+    #[test]
+    fn scored_ids_single_segment_sort_checks_clock_before_result_copying() {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let dir =
+            std::env::temp_dir().join(format!("talon_ids_scored_sort_clk_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let eng = TalonEngine::open_or_create(&dir, IndexSchema::default()).unwrap();
+        let docs: Vec<DocInput> = (1..=256u64)
+            .map(|id| DocInput {
+                id,
+                title: format!("{} item {id}", WORDS[0]),
+                body: format!("{} {}", WORDS[0], WORDS[(id as usize) % WORDS.len()]),
+                ..DocInput::default()
+            })
+            .collect();
+        eng.upsert_batch_live(docs).unwrap();
+
+        let base_req = crate::parser::parse_query(WORDS[0], 20);
+        for flush in [false, true] {
+            if flush {
+                eng.flush_l0(1).unwrap();
+            }
+            // Measure scan-only looks (`limit = Some(1)` keeps 1 doc in `TopK::Few` / `Page`,
+            // avoiding the O(N log N) sort and result-copying ticks).
+            let (scan_deadline, scan_counter) = crate::clock::Deadline::at_look(u64::MAX);
+            let mut scan_req = base_req.clone();
+            scan_req.deadline = Some(scan_deadline);
+            let one = eng.search_ids_scored(&scan_req, Some(1)).unwrap();
+            assert_eq!(one.total(), 256, "flush={flush}");
+            let scan_looks = scan_counter.count.load(Relaxed);
+
+            // Measure unlimited scored looks (scan + O(N log N) sort + result copying).
+            let (all_deadline, all_counter) = crate::clock::Deadline::at_look(u64::MAX);
+            let mut all_req = base_req.clone();
+            all_req.deadline = Some(all_deadline);
+            let all = eng.search_ids_scored(&all_req, None).unwrap();
+            assert_eq!(all.left(), 256, "flush={flush}");
+            let all_looks = all_counter.count.load(Relaxed);
+
+            // Result copying for 256 hits contributes at most `1 + 256 / TURNS` (~65) looks,
+            // whereas sorting 256 items ticks on every comparison (hundreds of looks).
+            let max_copy_looks = (256 / crate::clock::TURNS as u64) + 2;
+            assert!(
+                all_looks > scan_looks + max_copy_looks * 4,
+                "flush={flush}: expected sort to add many clock looks (scan={scan_looks}, all={all_looks})"
+            );
+
+            // Expiring well before result copying would begin stops immediately inside the sort.
+            let stop_at = scan_looks + 10;
+            assert!(stop_at + max_copy_looks < all_looks, "flush={flush}");
+            let (sort_deadline, sort_counter) = crate::clock::Deadline::at_look(stop_at);
+            let mut sort_req = base_req.clone();
+            sort_req.deadline = Some(sort_deadline);
+            let err = eng.search_ids_scored(&sort_req, None).unwrap_err();
+            assert!(crate::is_search_timeout(&err), "flush={flush}: expected timeout, got {err}");
+            assert_eq!(
+                sort_counter.count.load(Relaxed),
+                stop_at + 1,
+                "flush={flush}: sort must stop on the first expired look"
+            );
+        }
+
+        drop(eng);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

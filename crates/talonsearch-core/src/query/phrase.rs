@@ -657,7 +657,7 @@ pub(super) fn search_l1_phrase_scored(
         let bm = facet_acc.as_ref().unwrap();
         select_sorted_docs(seg, bm, Some(&custom_scores), sort_by, limit, start.ticks)
     } else {
-        heap.into_sorted()
+        heap.into_sorted(start.ticks)
     };
     if let (Some(slot), Some(bm)) = (facet_bm_out, facet_acc) {
         *slot = Some(bm);

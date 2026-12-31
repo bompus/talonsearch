@@ -1359,7 +1359,7 @@ pub(super) fn search_segment(
         Some(matched) if !by_score => {
             select_sorted_docs(seg, matched, None, sort_by, limit, start.ticks)
         }
-        _ => heap.into_sorted(),
+        _ => heap.into_sorted(start.ticks),
     };
     if let (Some(out), Some(matched)) = (facet_bm_out, matched) {
         *out = Some(matched);
@@ -1381,7 +1381,7 @@ pub(super) fn search_memory(
 ) -> (Vec<L0Hit>, u64) {
     let tables = l0.read();
     let ticks = Ticks::new(clock);
-    let (mut page, mut total) = (Page::new(sort_by, limit), 0);
+    let (mut page, mut total) = (Page::new(sort_by, limit, &ticks), 0);
     let mut facets = facets_out.as_deref().map(FacetCounter::new);
     for table in tables.iter() {
         let Some(hi) = (table.docs.len() as u32).checked_sub(1) else { continue };

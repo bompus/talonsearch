@@ -1568,6 +1568,48 @@ fn prefix_last_term_falls_back_to_typos_when_prefix_matches_nothing() {
             unclamped_hits.iter().map(|h| h.id).collect::<Vec<_>>(),
             "flush={flush}"
         );
+
+        // `mikroscope` with `prefix_last_term: true` + `allow_typos: true` returns the same 35 IDs
+        // and `similar_words` for both `include_scores: false` and `include_scores: true`.
+        let run_ids_json = |include_scores: bool| -> serde_json::Value {
+            let (req, lim, scored) = serde_json::from_value::<IdsRequest>(serde_json::json!({
+                "q": "mikroscope",
+                "prefix_last_term": true,
+                "allow_typos": true,
+                "include_scores": include_scores,
+            }))
+            .unwrap()
+            .into_search_with_scores(engine.mapper())
+            .unwrap();
+            assert_eq!(scored, include_scores);
+            let mut found = if scored {
+                engine.search_ids_scored(&req, lim).unwrap()
+            } else {
+                engine.search_ids(&req, lim).unwrap()
+            };
+            let mut bytes = Vec::new();
+            while found.write_json(&mut bytes, usize::MAX).unwrap() {}
+            serde_json::from_slice(&bytes).unwrap()
+        };
+        let unscored = run_ids_json(false);
+        let scored = run_ids_json(true);
+        let mut unscored_ids: Vec<u64> =
+            unscored["ids"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect();
+        let mut scored_ids: Vec<u64> =
+            scored["ids"].as_array().unwrap().iter().map(|v| v.as_u64().unwrap()).collect();
+        unscored_ids.sort_unstable();
+        scored_ids.sort_unstable();
+        let expected_ids: Vec<u64> = (1..=35).collect();
+        assert_eq!(unscored["total_hits"], 35, "flush={flush}");
+        assert_eq!(scored["total_hits"], 35, "flush={flush}");
+        assert_eq!(unscored_ids, expected_ids, "flush={flush}");
+        assert_eq!(scored_ids, expected_ids, "flush={flush}");
+        assert_eq!(scored["scores"].as_array().unwrap().len(), 35, "flush={flush}");
+        assert_eq!(scored["similar_words"], unscored["similar_words"], "flush={flush}");
+        assert!(
+            scored["similar_words"].as_array().unwrap().iter().any(|s| s["word"] == "mikroscope"),
+            "flush={flush}: {scored}"
+        );
     }
 
     // 6. Multi-index `SeveralIndexes`: if another index HAS a prefix match for the tail, keep it as a
@@ -2768,7 +2810,35 @@ fn primary_id_filter_works_for_numeric_text_and_several_indexes() {
             serde_json::json!({"sku": "b-2", "title": "Beryl mug", "body": "emerald"}),
         ],
     );
-    eng_b.flush_l0(1).unwrap();
+
+    // `prefix_last_term: true` + `allow_typos: true` with a `text_id` filter across
+    // `SeveralIndexes` probes each index with its own `IdKey` in both `[A, B]` and `[B, A]`
+    // orders, both in L0 and after flushing to disk segments.
+    for flush in [false, true] {
+        if flush {
+            eng_a.flush_l0(1).unwrap();
+            eng_b.flush_l0(1).unwrap();
+        }
+        let ab = SeveralIndexes::new(vec![("a", &eng_a), ("b", &eng_b)]).unwrap();
+        let ba = SeveralIndexes::new(vec![("b", &eng_b), ("a", &eng_a)]).unwrap();
+        for (order, multi) in [("AB", &ab), ("BA", &ba)] {
+            let body: SearchBody = serde_json::from_value(serde_json::json!({
+                "q": "emer",
+                "prefix_last_term": true,
+                "allow_typos": true,
+                "filter": { "sku": ["b-2"] }
+            }))
+            .unwrap();
+            let res = multi.search(&body.into_search_request(multi.mapper()).unwrap()).unwrap();
+            let keys: Vec<String> = res.hits.into_iter().map(|h| h.key.unwrap()).collect();
+            assert_eq!(keys, vec!["b-2"], "order={order}, flush={flush}");
+            assert!(
+                res.similar_words.is_empty(),
+                "live prefix `emer` must not demote to typos (order={order}, flush={flush}): {:?}",
+                res.similar_words
+            );
+        }
+    }
 
     let both = SeveralIndexes::new(vec![("a", &eng_a), ("b", &eng_b)]).unwrap();
     let req_in: SearchBody = serde_json::from_value(serde_json::json!({

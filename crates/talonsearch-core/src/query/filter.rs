@@ -644,7 +644,7 @@ pub(super) fn top_k_by_ext_id<I: Iterator<Item = u32>>(
             }
         }
         let mut v = heap.into_vec();
-        crate::sort::unstable_by(&mut v, |a, b| a.0.cmp(&b.0));
+        ticks.sort(&mut v, |a, b| a.0.cmp(&b.0));
         v
     } else {
         // Min-heap holding the `limit` largest `(ext_id, internal_doc)` pairs.
@@ -664,10 +664,25 @@ pub(super) fn top_k_by_ext_id<I: Iterator<Item = u32>>(
                 }
             }
         }
-        let mut v: Vec<(u64, u32)> = heap.into_iter().map(|r| r.0).collect();
-        crate::sort::unstable_by(&mut v, |a, b| b.0.cmp(&a.0));
-        v
+        let mut v = heap.into_vec();
+        ticks.sort(&mut v, |a, b| b.0 .0.cmp(&a.0 .0));
+        if v.len() > crate::clock::LONG {
+            unwrap_rev_long(v, ticks)
+        } else {
+            v.into_iter().map(|r| r.0).collect()
+        }
     }
+}
+
+#[cold]
+#[inline(never)]
+fn unwrap_rev_long(v: Vec<std::cmp::Reverse<(u64, u32)>>, ticks: &Ticks<'_>) -> Vec<(u64, u32)> {
+    let mut out = Vec::with_capacity(v.len());
+    for (i, r) in v.into_iter().enumerate() {
+        ticks.turn(i);
+        out.push(r.0);
+    }
+    out
 }
 
 /// The years of a segment, the first in the order of `sort_by` first.
@@ -749,7 +764,7 @@ pub(super) fn select_sorted_docs(
                 ticks.turn(n);
                 push_top_k(&mut heap, &mut threshold, limit, d, score_of(d), None, true);
             }
-            heap.into_sorted()
+            heap.into_sorted(ticks)
         }
     }
 }

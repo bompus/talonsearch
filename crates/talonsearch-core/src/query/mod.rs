@@ -266,14 +266,18 @@ fn run_segments_scored(
             need_facets.then_some(&mut facet_bm),
         );
         let before = hits.len();
-        hits.extend(scored.into_iter().map(|sd| InternalHit {
-            ext_id: seg.external_id(sd.doc_id),
-            score: sd.score,
-            seg_idx,
-            internal_doc: sd.doc_id,
-            body_pos: sd.body_pos,
-            sort_year: 0,
-        }));
+        if scored.len() > LONG {
+            extend_hits_long(hits, seg, seg_idx, scored, start.ticks);
+        } else {
+            hits.extend(scored.into_iter().map(|sd| InternalHit {
+                ext_id: seg.external_id(sd.doc_id),
+                score: sd.score,
+                seg_idx,
+                internal_doc: sd.doc_id,
+                body_pos: sd.body_pos,
+                sort_year: 0,
+            }));
+        }
         if need_sort_year {
             let seg_hits = &mut hits[before..];
             let years = seg.years(seg_hits.iter().map(|hit| hit.internal_doc), start.ticks);
@@ -857,13 +861,16 @@ fn rank_scored_ids(
     whole(|| {
         typed::check(schema, req)?;
         part.check_filter(req)?;
+        let parts = [part];
+        let demoted = req
+            .allow_typos
+            .then(|| demote_dead_prefer_exact_prefixes(&parts, schema, req))
+            .flatten();
+        let req = demoted.as_ref().unwrap_or(req);
         let simpler = simplified_with(req, typed::is_on(schema, req));
         let req = simpler.as_ref().unwrap_or(req);
-        let near = if req.allow_typos {
-            near::find(&[part], schema, req)?
-        } else {
-            near::Found::default()
-        };
+        let near =
+            if req.allow_typos { near::find(&parts, schema, req)? } else { near::Found::default() };
         let also = near.apart.as_ref().unwrap_or(req);
         let part = if near.near.is_empty() { part } else { part.with_near(&near) };
         if segments.is_empty() && l0.is_empty() {
@@ -1962,66 +1969,76 @@ fn rank(
     }
 
     if !single_clean || custom_sort {
-        let ticks = (all_hits.len() > LONG).then(|| Ticks::new(clock));
-        match effective_sort(req) {
-            SortBy::Relevance => {
-                // Sort descending by score; if equal-score hits span multiple segments/L0, break
-                // ties by the exact canonical clustering key, `CanonicalKey`,
-                // so multi-segment / L0 / pagination order matches single-segment internal order 100%.
-                crate::sort::stable_by(&mut all_hits, |a, b| {
-                    if let Some(ref t) = ticks {
-                        t.tick(1);
-                    }
-                    b.score
-                        .total_cmp(&a.score)
-                        .then_with(|| a.seg_idx.cmp(&b.seg_idx))
-                        .then_with(|| a.internal_doc.cmp(&b.internal_doc))
-                        .then_with(|| a.ext_id.cmp(&b.ext_id))
-                });
-                // Docs of one segment are stored in canonical order. Live docs are not.
-                let unordered =
-                    |w: &[InternalHit]| w[0].seg_idx != w[1].seg_idx || w[0].seg_idx == usize::MAX;
-                let mut from = 0;
-                while from < all_hits.len().min(fetch_limit) {
-                    let bits = all_hits[from].score.to_bits();
-                    let rest = &mut all_hits[from..];
-                    let count = rest.iter().take_while(|h| h.score.to_bits() == bits).count();
-                    let equal = &mut rest[..count];
-                    // Everything that ties with the last result of the page can take its place.
-                    if equal.windows(2).any(unordered) {
-                        order_equal(part, equal, fetch_limit - from);
-                    }
-                    from += count;
+        let sort_by = effective_sort(req);
+        if all_hits.len() > LONG {
+            sort_all_hits_long(&mut all_hits, sort_by, clock);
+        } else {
+            match sort_by {
+                SortBy::Relevance => {
+                    // Sort descending by score; if equal-score hits span multiple segments/L0, break
+                    // ties by the exact canonical clustering key, `CanonicalKey`,
+                    // so multi-segment / L0 / pagination order matches single-segment internal order 100%.
+                    crate::sort::stable_by(&mut all_hits, |a, b| {
+                        b.score
+                            .total_cmp(&a.score)
+                            .then_with(|| a.seg_idx.cmp(&b.seg_idx))
+                            .then_with(|| a.internal_doc.cmp(&b.internal_doc))
+                            .then_with(|| a.ext_id.cmp(&b.ext_id))
+                    });
+                }
+                // One call, as the code of a sort is compiled again for each.
+                by => {
+                    let key = |h: &InternalHit| match by {
+                        SortBy::YearDesc => (u32::MAX - h.sort_year, h.ext_id),
+                        SortBy::YearAsc => (h.sort_year, h.ext_id),
+                        SortBy::IdDesc => (0, u64::MAX - h.ext_id),
+                        _ => (0, h.ext_id),
+                    };
+                    crate::sort::stable_by(&mut all_hits, |a, b| key(a).cmp(&key(b)));
                 }
             }
-            // One call, as the code of a sort is compiled again for each.
-            by => {
-                let key = |h: &InternalHit| match by {
-                    SortBy::YearDesc => (u32::MAX - h.sort_year, h.ext_id),
-                    SortBy::YearAsc => (h.sort_year, h.ext_id),
-                    SortBy::IdDesc => (0, u64::MAX - h.ext_id),
-                    _ => (0, h.ext_id),
-                };
-                crate::sort::stable_by(&mut all_hits, |a, b| {
-                    if let Some(ref t) = ticks {
-                        t.tick(1);
-                    }
-                    key(a).cmp(&key(b))
-                });
+        }
+        if sort_by == SortBy::Relevance {
+            // Docs of one segment are stored in canonical order. Live docs are not.
+            let unordered =
+                |w: &[InternalHit]| w[0].seg_idx != w[1].seg_idx || w[0].seg_idx == usize::MAX;
+            let mut from = 0;
+            while from < all_hits.len().min(fetch_limit) {
+                let bits = all_hits[from].score.to_bits();
+                let rest = &mut all_hits[from..];
+                let count = rest.iter().take_while(|h| h.score.to_bits() == bits).count();
+                let equal = &mut rest[..count];
+                // Everything that ties with the last result of the page can take its place.
+                if equal.windows(2).any(unordered) {
+                    order_equal(part, equal, fetch_limit - from);
+                }
+                from += count;
             }
         }
     }
     if !l0_empty && all_hits.len() > 1 {
-        let ticks = (all_hits.len() > LONG).then(|| Ticks::new(clock));
-        let mut seen = KeyedSet::with_capacity_and_hasher(all_hits.len(), KeyedState::default());
-        let mut idx = 0usize;
-        all_hits.retain(|h| {
-            if let Some(ref t) = ticks {
-                t.turn(idx);
+        if fetch_limit <= 32 && all_hits.len() <= LONG && total_hits >= all_hits.len() as u64 {
+            let mut kept = 0usize;
+            for i in 0..all_hits.len() {
+                if kept == fetch_limit {
+                    break;
+                }
+                let id = all_hits[i].ext_id;
+                if all_hits[..kept].iter().all(|h| h.ext_id != id) {
+                    if kept != i {
+                        all_hits[kept] = all_hits[i];
+                    }
+                    kept += 1;
+                }
             }
-            idx += 1;
-            seen.insert(h.ext_id)
-        });
+            all_hits.truncate(kept);
+        } else if all_hits.len() > LONG {
+            dedup_hits_long(&mut all_hits, clock);
+        } else {
+            let mut seen =
+                KeyedSet::with_capacity_and_hasher(all_hits.len(), KeyedState::default());
+            all_hits.retain(|h| seen.insert(h.ext_id));
+        }
         if total_hits < all_hits.len() as u64 {
             total_hits = all_hits.len() as u64;
         }
@@ -2108,6 +2125,73 @@ fn order_equal(part: Part<'_>, hits: &mut [InternalHit], need: usize) {
             }
         }
     }
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[cold]
+#[inline(never)]
+fn extend_hits_long(
+    hits: &mut Vec<InternalHit>,
+    seg: &MmapSegment,
+    seg_idx: usize,
+    scored: Vec<ScoredDoc>,
+    ticks: &Ticks<'_>,
+) {
+    hits.reserve(scored.len());
+    for (i, sd) in scored.into_iter().enumerate() {
+        ticks.turn(i);
+        hits.push(InternalHit {
+            ext_id: seg.external_id(sd.doc_id),
+            score: sd.score,
+            seg_idx,
+            internal_doc: sd.doc_id,
+            body_pos: sd.body_pos,
+            sort_year: 0,
+        });
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn sort_all_hits_long(all_hits: &mut [InternalHit], sort_by: SortBy, clock: &Clock) {
+    let ticks = Ticks::new(clock);
+    match sort_by {
+        SortBy::Relevance => {
+            crate::sort::stable_by(all_hits, |a, b| {
+                ticks.tick(1);
+                b.score
+                    .total_cmp(&a.score)
+                    .then_with(|| a.seg_idx.cmp(&b.seg_idx))
+                    .then_with(|| a.internal_doc.cmp(&b.internal_doc))
+                    .then_with(|| a.ext_id.cmp(&b.ext_id))
+            });
+        }
+        by => {
+            let key = |h: &InternalHit| match by {
+                SortBy::YearDesc => (u32::MAX - h.sort_year, h.ext_id),
+                SortBy::YearAsc => (h.sort_year, h.ext_id),
+                SortBy::IdDesc => (0, u64::MAX - h.ext_id),
+                _ => (0, h.ext_id),
+            };
+            crate::sort::stable_by(all_hits, |a, b| {
+                ticks.tick(1);
+                key(a).cmp(&key(b))
+            });
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn dedup_hits_long(all_hits: &mut Vec<InternalHit>, clock: &Clock) {
+    let ticks = Ticks::new(clock);
+    let mut seen = KeyedSet::with_capacity_and_hasher(all_hits.len(), KeyedState::default());
+    let mut idx = 0usize;
+    all_hits.retain(|h| {
+        ticks.turn(idx);
+        idx += 1;
+        seen.insert(h.ext_id)
+    });
 }
 
 /// The order of the hits. Where no part of a search gives a score, it is that of the IDs.

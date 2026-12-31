@@ -110,8 +110,8 @@ pub(super) struct ScoredDoc {
 }
 
 impl ScoredDoc {
-    pub(super) fn by_score(docs: &mut [Self]) {
-        crate::sort::stable_by(docs, |a, b| {
+    pub(super) fn by_score(docs: &mut [Self], ticks: &Ticks<'_>) {
+        ticks.stable_sort(docs, |a, b| {
             b.score.total_cmp(&a.score).then_with(|| a.doc_id.cmp(&b.doc_id))
         });
     }
@@ -1019,22 +1019,42 @@ impl TopK {
         }
     }
 
-    pub(super) fn into_sorted(self) -> Vec<ScoredDoc> {
-        let docs = match self.docs {
-            Docs::Few(docs) => docs,
-            Docs::Many(docs) => {
-                // Faster than to take one after the other off the heap.
-                let mut docs = docs.into_vec();
-                docs.sort_unstable();
-                docs
-            }
-        };
-        let doc = |d: Kept| ScoredDoc {
-            doc_id: d.place as u32,
-            score: Kept::score(d.place),
-            body_pos: d.body_pos,
-            all_terms_matched: d.all_terms_matched,
-        };
+    pub(super) fn into_sorted(self, ticks: &Ticks<'_>) -> Vec<ScoredDoc> {
+        match self.docs {
+            Docs::Few(docs) => docs
+                .into_iter()
+                .map(|d| ScoredDoc {
+                    doc_id: d.place as u32,
+                    score: Kept::score(d.place),
+                    body_pos: d.body_pos,
+                    all_terms_matched: d.all_terms_matched,
+                })
+                .collect(),
+            Docs::Many(docs) => into_sorted_many(docs, ticks),
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn into_sorted_many(docs: BinaryHeap<Kept>, ticks: &Ticks<'_>) -> Vec<ScoredDoc> {
+    // Faster than to take one after the other off the heap.
+    let mut docs = docs.into_vec();
+    ticks.sort(&mut docs, Ord::cmp);
+    let doc = |d: Kept| ScoredDoc {
+        doc_id: d.place as u32,
+        score: Kept::score(d.place),
+        body_pos: d.body_pos,
+        all_terms_matched: d.all_terms_matched,
+    };
+    if docs.len() > crate::clock::LONG {
+        let mut out = Vec::with_capacity(docs.len());
+        for (i, d) in docs.into_iter().enumerate() {
+            ticks.turn(i);
+            out.push(doc(d));
+        }
+        out
+    } else {
         docs.into_iter().map(doc).collect()
     }
 }
@@ -1226,7 +1246,9 @@ mod tests {
                 want.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
                 want.truncate(limit);
                 assert_eq!(best.len(), want.len());
-                let found = best.into_sorted().into_iter().map(|d| (d.score, d.doc_id));
+                let clock = crate::clock::Clock::new(None, None);
+                let ticks = Ticks::new(&clock);
+                let found = best.into_sorted(&ticks).into_iter().map(|d| (d.score, d.doc_id));
                 assert_eq!(found.collect::<Vec<_>>(), want, "{limit} of {docs}");
             }
         }

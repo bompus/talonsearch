@@ -372,6 +372,7 @@ impl<'a> Ticks<'a> {
     }
 
     /// Sorts a list with looks at the clock when it is a long one.
+    #[inline]
     pub(crate) fn sort<T>(&self, list: &mut [T], order: impl Fn(&T, &T) -> Ordering) {
         #[cfg(target_family = "wasm")]
         {
@@ -380,18 +381,55 @@ impl<'a> Ticks<'a> {
         }
         #[cfg(not(target_family = "wasm"))]
         {
-            let long = list.len() > LONG;
-            crate::sort::unstable_by(list, |a, b| {
-                if long {
-                    self.tick(1);
-                }
-                order(a, b)
-            });
+            if list.len() > LONG {
+                self.sort_long(list, order);
+            } else {
+                crate::sort::unstable_by(list, order);
+            }
         }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[cold]
+    #[inline(never)]
+    fn sort_long<T>(&self, list: &mut [T], order: impl Fn(&T, &T) -> Ordering) {
+        crate::sort::unstable_by(list, |a, b| {
+            self.tick(1);
+            order(a, b)
+        });
+    }
+
+    /// Stable-sorts a list with looks at the clock when it is a long one.
+    #[inline]
+    pub(crate) fn stable_sort<T>(&self, list: &mut [T], order: impl Fn(&T, &T) -> Ordering) {
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = self;
+            crate::sort::stable_by(list, order);
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            if list.len() > LONG {
+                self.stable_sort_long(list, order);
+            } else {
+                crate::sort::stable_by(list, order);
+            }
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[cold]
+    #[inline(never)]
+    fn stable_sort_long<T>(&self, list: &mut [T], order: impl Fn(&T, &T) -> Ordering) {
+        crate::sort::stable_by(list, |a, b| {
+            self.tick(1);
+            order(a, b)
+        });
     }
 
     /// Puts those before the others that are the first `count` in order, with looks at the clock when the list
     /// is a long one.
+    #[inline]
     pub(crate) fn select<T>(
         &self,
         list: &mut [T],
@@ -405,14 +443,22 @@ impl<'a> Ticks<'a> {
         }
         #[cfg(not(target_family = "wasm"))]
         {
-            let long = list.len() > LONG;
-            crate::sort::select_nth_unstable_by(list, count, |a, b| {
-                if long {
-                    self.tick(1);
-                }
-                order(a, b)
-            });
+            if list.len() > LONG {
+                self.select_long(list, count, order);
+            } else {
+                crate::sort::select_nth_unstable_by(list, count, order);
+            }
         }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[cold]
+    #[inline(never)]
+    fn select_long<T>(&self, list: &mut [T], count: usize, order: impl Fn(&T, &T) -> Ordering) {
+        crate::sort::select_nth_unstable_by(list, count, |a, b| {
+            self.tick(1);
+            order(a, b)
+        });
     }
 
     /// The first `limit` of a list in order, with looks at the clock when it is a long one.

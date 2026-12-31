@@ -1788,7 +1788,7 @@ impl L0Memtable {
         let parts = self.read();
         let ticks = Ticks::new(clock);
         let do_prox = enable_proximity_boost && (2..=16).contains(&stems.len());
-        let (mut page, mut total) = (Page::new(sort_by, limit), 0u64);
+        let (mut page, mut total) = (Page::new(sort_by, limit, &ticks), 0u64);
         let mut facets = facets_out.as_deref().map(FacetCounter::new);
         for part in parts.iter() {
             let wanted = Wanted::new(part, &ticks, filter, exclude, field_mask, field_weights);
@@ -1917,7 +1917,7 @@ impl L0Memtable {
         }
         let ticks = Ticks::new(clock);
         let parts = self.read();
-        let (mut page, mut total) = (Page::new(sort_by, limit), 0u64);
+        let (mut page, mut total) = (Page::new(sort_by, limit, &ticks), 0u64);
         let mut facets = facets_out.as_deref().map(FacetCounter::new);
         for part in parts.iter() {
             let wanted = Wanted::new(part, &ticks, filter, exclude, field_mask, field_weights);
@@ -2027,7 +2027,7 @@ impl L0Memtable {
         let field_weights = field_weights.map(FieldWeights::sanitized);
         let ticks = Ticks::new(clock);
         let parts = self.read();
-        let (mut page, mut total) = (Page::new(sort_by, limit), 0u64);
+        let (mut page, mut total) = (Page::new(sort_by, limit, &ticks), 0u64);
         let mut facets = facets_out.as_deref().map(FacetCounter::new);
         // The places of a word that comes again are counted once.
         let places = Places::of(stems);
@@ -2136,7 +2136,7 @@ impl L0Memtable {
         let ticks = Ticks::new(clock);
         let parts = self.read();
         let sort_by = if sort_by == SortBy::Relevance { SortBy::IdAsc } else { sort_by };
-        let (mut page, mut total) = (Page::new(sort_by, limit), 0u64);
+        let (mut page, mut total) = (Page::new(sort_by, limit, &ticks), 0u64);
         let mut facets = facets_out.as_deref().map(FacetCounter::new);
         for part in parts.iter() {
             let wanted = Wanted::new(part, &ticks, filter, exclude, FieldMask::All, None);
@@ -2341,17 +2341,18 @@ pub(crate) fn key_without_fields(doc: &DocInput) -> SortKey {
 }
 
 /// The best `limit` hits so far, in the order asked for.
-pub(crate) struct Page {
+pub(crate) struct Page<'t, 'a> {
     sort_by: SortBy,
     limit: usize,
     hits: Vec<(L0Hit, CanonicalKey)>,
     /// The last hit of a full page. Whatever comes after it needs no look.
     last: Option<(L0Hit, CanonicalKey)>,
+    ticks: &'t Ticks<'a>,
 }
 
-impl Page {
-    pub(crate) const fn new(sort_by: SortBy, limit: usize) -> Self {
-        Self { sort_by, limit, hits: Vec::new(), last: None }
+impl<'t, 'a> Page<'t, 'a> {
+    pub(crate) const fn new(sort_by: SortBy, limit: usize, ticks: &'t Ticks<'a>) -> Self {
+        Self { sort_by, limit, hits: Vec::new(), last: None, ticks }
     }
 
     fn order(&self, a: &(L0Hit, CanonicalKey), b: &(L0Hit, CanonicalKey)) -> Order {
@@ -2429,15 +2430,20 @@ impl Page {
         self.hits.push(hit);
         if self.hits.len() >= self.limit.saturating_mul(2).max(64) {
             self.cut();
-            self.last = self.hits.iter().copied().max_by(|a, b| self.order(a, b));
+            self.last = if self.hits.len() > crate::clock::LONG {
+                self.ticks.each(self.hits.iter().copied()).max_by(|a, b| self.order(a, b))
+            } else {
+                self.hits.iter().copied().max_by(|a, b| self.order(a, b))
+            };
         }
     }
 
     /// Leaves the best `limit` hits, in any order.
+    #[inline(never)]
     fn cut(&mut self) {
         if self.hits.len() > self.limit {
             let mut hits = std::mem::take(&mut self.hits);
-            crate::sort::select_nth_unstable_by(&mut hits, self.limit, |a, b| self.order(a, b));
+            self.ticks.select(&mut hits, self.limit, |a, b| self.order(a, b));
             hits.truncate(self.limit);
             self.hits = hits;
         }
@@ -2446,9 +2452,24 @@ impl Page {
     pub(crate) fn finish(mut self) -> Vec<L0Hit> {
         self.cut();
         let mut hits = std::mem::take(&mut self.hits);
-        crate::sort::stable_by(&mut hits, |a, b| self.order(a, b));
-        hits.into_iter().map(|(hit, _)| hit).collect()
+        self.ticks.stable_sort(&mut hits, |a, b| self.order(a, b));
+        if hits.len() > crate::clock::LONG {
+            finish_page_long(hits, self.ticks)
+        } else {
+            hits.into_iter().map(|(hit, _)| hit).collect()
+        }
     }
+}
+
+#[cold]
+#[inline(never)]
+fn finish_page_long(hits: Vec<(L0Hit, CanonicalKey)>, ticks: &Ticks<'_>) -> Vec<L0Hit> {
+    let mut out = Vec::with_capacity(hits.len());
+    for (i, (hit, _)) in hits.into_iter().enumerate() {
+        ticks.turn(i);
+        out.push(hit);
+    }
+    out
 }
 
 /// What a search of the documents in memory gathers of all that it finds, as far as it is `Some`.

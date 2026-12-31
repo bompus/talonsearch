@@ -825,8 +825,11 @@ pub(super) fn has_prefix_match(
     let exact_stems = schema.synonyms.stems(&lower, analyzer);
     for part in parts {
         let ticks = Ticks::new(part.clock);
-        if exact_stems.iter().any(|stem| part.l0.has_live_term(stem, field_mask, filter, &ticks))
-            || part.l0.has_prefix(&lower, field_mask, filter, &ticks)
+        let part_filter = part.filter_for(filter);
+        if exact_stems
+            .iter()
+            .any(|stem| part.l0.has_live_term(stem, field_mask, &part_filter, &ticks))
+            || part.l0.has_prefix(&lower, field_mask, &part_filter, &ticks)
         {
             return true;
         }
@@ -834,10 +837,10 @@ pub(super) fn has_prefix_match(
             if u64::from(seg.meta.doc_count) <= ts.len() {
                 continue;
             }
-            let cf = if filter.is_empty() {
+            let cf = if part_filter.is_empty() {
                 None
             } else {
-                let resolved = super::filter::resolve_filter_cached(seg, filter, &ticks);
+                let resolved = super::filter::resolve_filter_cached(seg, &part_filter, &ticks);
                 if matches!(resolved, Some(CachedFilter::Empty)) {
                     continue;
                 }

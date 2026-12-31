@@ -524,7 +524,7 @@ pub(super) fn search_l1_terms_general(
                     tc0.next_doc(bp);
                 }
                 if (p_heap.len() == limit || initial_threshold > 0.0) && p_thr > non_title_max {
-                    let docs = p_heap.into_sorted();
+                    let docs = p_heap.into_sorted(start.ticks);
                     if can_prune {
                         return (docs, p_eval);
                     }
@@ -777,7 +777,7 @@ pub(super) fn search_l1_terms_general(
 
     let matched_bm = matched_bm.into_bitmap();
     let out = if sort_by == SortBy::Relevance {
-        let mut docs = settled.unwrap_or_else(|| heap.into_sorted());
+        let mut docs = settled.unwrap_or_else(|| heap.into_sorted(start.ticks));
         if !found.is_empty() {
             let mut rarest_first = metas.to_vec();
             rarest_first.sort_unstable_by_key(|sm| sm.meta.df);
@@ -785,7 +785,7 @@ pub(super) fn search_l1_terms_general(
             let bonus = Bonus { seg, bp, metas: &rarest_first, unit };
             let cutoff = if can_prune { start } else { start.open() };
             docs.extend(bonus.best(found, limit, cutoff));
-            ScoredDoc::by_score(&mut docs);
+            ScoredDoc::by_score(&mut docs, start.ticks);
             docs.truncate(limit);
         }
         docs
@@ -1038,7 +1038,7 @@ pub(super) fn search_l1_groups_and(
     }
     let facet_acc = facet_acc.map(DocCollector::into_bitmap);
     let out = if sort_by == SortBy::Relevance {
-        heap.into_sorted()
+        heap.into_sorted(ticks)
     } else {
         select_sorted_docs(seg, facet_acc.as_ref().unwrap(), None, sort_by, limit, ticks)
     };
@@ -1254,7 +1254,7 @@ impl Bonus<'_> {
                 start.offer(score);
             }
         }
-        heap.into_sorted()
+        heap.into_sorted(start.ticks)
     }
 }
 
@@ -1439,7 +1439,7 @@ pub(super) fn search_l1_metas_scored(
     let total = total.max(seen);
     if !require_all {
         docs.extend(base.into_iter().filter(|sd| !sd.all_terms_matched));
-        ScoredDoc::by_score(&mut docs);
+        ScoredDoc::by_score(&mut docs, base_start.ticks);
         docs.truncate(limit);
     }
     (docs, total)
@@ -1910,7 +1910,7 @@ pub(super) fn search_single_term(
         if let (Some(slot), Some(bm)) = (facet_bm_out.as_deref_mut(), facet_acc) {
             *slot = Some(bm.into_bitmap());
         }
-        return (heap.into_sorted(), matched_count);
+        return (heap.into_sorted(start.ticks), matched_count);
     }
 
     if let Some(fbm) = filter_bm {
@@ -1955,7 +1955,7 @@ pub(super) fn search_single_term(
             if let (Some(slot), Some(bm)) = (facet_bm_out.as_deref_mut(), facet_acc) {
                 *slot = Some(bm.into_bitmap());
             }
-            return (heap.into_sorted(), matched_count);
+            return (heap.into_sorted(start.ticks), matched_count);
         }
     }
 
@@ -2370,7 +2370,7 @@ pub(super) fn search_single_term(
         *slot = Some(bm.into_bitmap());
     }
 
-    (heap.into_sorted(), filter_total.unwrap_or(matched_count))
+    (heap.into_sorted(start.ticks), filter_total.unwrap_or(matched_count))
 }
 
 /// Keeps those docs in `range` of a block that are among the best. All that have too few of the word are
@@ -2825,7 +2825,7 @@ pub(super) fn search_or_bmw_2(
         }
     });
 
-    (heap.into_sorted(), eval_count)
+    (heap.into_sorted(start.ticks), eval_count)
 }
 
 /// The best docs of an OR, a window of docs at a time. In each window, the words with the lowest
@@ -2989,7 +2989,7 @@ pub(super) fn search_or_best(
             scores.fill(0.0);
         }
     }
-    (heap.into_sorted(), scored)
+    (heap.into_sorted(start.ticks), scored)
 }
 
 /// One score for every doc of a segment. A window needs a reader for each list at the same time, and
@@ -3284,7 +3284,7 @@ pub(super) fn search_or_exact(
             score_small_or(seg, bp, metas, field_mask, expected, keep, hit)
         };
         if let Some(total) = total {
-            return (heap.into_sorted(), total);
+            return (heap.into_sorted(ticks), total);
         }
     }
     let open = |&sm| {
@@ -3340,7 +3340,7 @@ pub(super) fn search_or_exact(
         if let (Some(slot), Some(bm)) = (facet_bm_out.as_deref_mut(), facet_acc) {
             *slot = Some(bm.into_bitmap());
         }
-        return (heap.into_sorted(), total_hits);
+        return (heap.into_sorted(ticks), total_hits);
     }
 
     let mut cursors: Vec<PostingCursor<'_>> =
@@ -3370,7 +3370,7 @@ pub(super) fn search_or_exact(
     if let (Some(slot), Some(bm)) = (facet_bm_out.as_deref_mut(), facet_acc) {
         *slot = Some(bm.into_bitmap());
     }
-    (heap.into_sorted(), total_hits)
+    (heap.into_sorted(ticks), total_hits)
 }
 
 /// Zero-allocation stack-cursor 2-term AND scorer with ACL range pushdown and exact inline
@@ -3580,7 +3580,7 @@ pub(super) fn search_and_2(
         }
     });
 
-    (heap.into_sorted(), total_hits)
+    (heap.into_sorted(start.ticks), total_hits)
 }
 
 #[expect(clippy::too_many_arguments, reason = "internal AND scorer with ACL range pushdown")]
@@ -3709,7 +3709,7 @@ pub(super) fn search_and(
     if let (Some(slot), Some(bm)) = (facet_bm_out.as_deref_mut(), facet_acc) {
         *slot = Some(bm);
     }
-    (heap.into_sorted(), total_hits)
+    (heap.into_sorted(start.ticks), total_hits)
 }
 
 #[cfg(test)]
