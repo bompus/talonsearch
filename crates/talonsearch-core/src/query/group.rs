@@ -13,11 +13,9 @@ use crate::clock::{
 use crate::doc::{GroupBy, GroupField, HitGroup, SearchHit, MAX_GROUP_LIMIT};
 use crate::invalid_input;
 use crate::keyed::KeyedMap;
-#[cfg(not(target_family = "wasm"))]
 use crate::own::file::FirstValueReader;
 use crate::own::{FieldKind, OwnFirst};
 use crate::schema::IndexSchema;
-#[cfg(not(target_family = "wasm"))]
 use crate::segment::MmapSegment;
 use std::borrow::Cow;
 use std::io;
@@ -94,23 +92,19 @@ impl Seen<'_> {
 
 /// Request-wide cap on retained `(start, end, tenant_id)` runs across all segments (~768 KiB in
 /// release, ~12 KiB in unit tests).
-#[cfg(not(target_family = "wasm"))]
 const MAX_CUSTOMER_RUNS: usize = if cfg!(test) { 1_024 } else { 65_536 };
 /// Segments with at most this many distinct customers build `Runs` immediately on first hit.
-#[cfg(not(target_family = "wasm"))]
 const SMALL_CUSTOMER_SEG: usize = 64;
 /// Higher-cardinality segments only upgrade to `Runs` (while within `remaining_customer_runs`)
 /// after this many matched hits land in the segment, so selective queries never allocate
 /// O(`tenants.len()`) tables.
-#[cfg(not(target_family = "wasm"))]
 const BUILD_CUSTOMER_RUNS_AFTER: u32 = 32;
 
-#[cfg(all(test, not(target_family = "wasm")))]
+#[cfg(test)]
 thread_local! {
     static LAST_CUSTOMER_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-#[cfg(not(target_family = "wasm"))]
 enum CustomerLookup {
     Unloaded,
     One(u32),
@@ -122,7 +116,6 @@ enum CustomerLookup {
     Runs(Vec<(u32, u32, u32)>),
 }
 
-#[cfg(not(target_family = "wasm"))]
 impl CustomerLookup {
     fn try_build_runs(
         tenants: &KeyedMap<u32, roaring::RoaringBitmap>,
@@ -236,7 +229,6 @@ impl CustomerLookup {
     }
 }
 
-#[cfg(not(target_family = "wasm"))]
 enum OwnSlot<'a> {
     Unloaded,
     Missing,
@@ -247,17 +239,13 @@ struct GroupResolver<'a> {
     parts: &'a [Part<'a>],
     field: &'a GroupField,
     ticks: Ticks<'a>,
-    #[cfg(not(target_family = "wasm"))]
     own_readers: Vec<Vec<OwnSlot<'a>>>,
-    #[cfg(not(target_family = "wasm"))]
     customer_lookups: Vec<Vec<CustomerLookup>>,
-    #[cfg(not(target_family = "wasm"))]
     remaining_customer_runs: usize,
 }
 
 impl<'a> GroupResolver<'a> {
     fn new(parts: &'a [Part<'a>], field: &'a GroupField, ticks: Ticks<'a>) -> Self {
-        #[cfg(not(target_family = "wasm"))]
         let (own_readers, customer_lookups) = match field {
             GroupField::Own(_, _) => (
                 parts
@@ -278,11 +266,8 @@ impl<'a> GroupResolver<'a> {
             parts,
             field,
             ticks,
-            #[cfg(not(target_family = "wasm"))]
             own_readers,
-            #[cfg(not(target_family = "wasm"))]
             customer_lookups,
-            #[cfg(not(target_family = "wasm"))]
             remaining_customer_runs: MAX_CUSTOMER_RUNS,
         }
     }
@@ -324,12 +309,6 @@ impl<'a> GroupResolver<'a> {
                 }
             };
         }
-        #[cfg(target_family = "wasm")]
-        {
-            state.push_missing(part_idx, hit);
-            Ok(())
-        }
-        #[cfg(not(target_family = "wasm"))]
         match self.field {
             GroupField::Customer(_) => {
                 let seg = &self.parts[part_idx].segments[hit.seg_idx];
@@ -451,7 +430,6 @@ impl<'a> CollapseState<'a> {
         }
     }
 
-    #[cfg(not(target_family = "wasm"))]
     #[inline]
     fn push_borrowed_text(
         &mut self,
@@ -544,7 +522,7 @@ impl<'a> Collapser<'a> {
     }
 
     pub(super) fn finish(self) -> Collapsed {
-        #[cfg(all(test, not(target_family = "wasm")))]
+        #[cfg(test)]
         LAST_CUSTOMER_RUNS
             .set(MAX_CUSTOMER_RUNS.saturating_sub(self.resolver.remaining_customer_runs));
         Collapsed { hits: self.state.groups, total_groups: self.state.total_groups as u64 }

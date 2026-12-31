@@ -2810,7 +2810,8 @@ fn execute_single_term_fast(
 ) -> SearchResponse {
     let bp = BitPacker4x::new();
     let analyzer = Analyzer::new(schema.language);
-    let resolved = resolve_filter_cached(seg, &req.filter, &Ticks::new(clock));
+    let ticks = Ticks::new(clock);
+    let resolved = resolve_filter_cached(seg, &req.filter, &ticks);
     if matches!(resolved, Some(CachedFilter::Empty)) || seg.meta.doc_count == 0 {
         return SearchResponse {
             hits: Vec::new(),
@@ -2856,20 +2857,22 @@ fn execute_single_term_fast(
         } else {
             sm
         };
-        let (scored, total) = search_l1_metas_scored(
+        let _ = require_all;
+        let mut facet_out = req.need_facets.then_some(&mut matched_bitmap_for_facets);
+        let (scored, total) = scorers::search_single_term_uncapped(
             seg,
+            &seg.postings,
             bp,
-            &[sm],
-            require_all,
+            sm,
             field_mask,
             filter_bm,
             filter_range,
             active_ts,
             limit,
-            Cutoff { at_start: 0.0, live: None, ticks: &Ticks::new(clock), max_matches: u64::MAX },
+            Cutoff { at_start: 0.0, live: None, ticks: &ticks, max_matches: u64::MAX },
             req.need_exact_total,
-            false,
-            req.need_facets.then_some(&mut matched_bitmap_for_facets),
+            &mut facet_out,
+            &[],
         );
         let hits = scored
             .into_iter()
@@ -2889,13 +2892,14 @@ fn execute_single_term_fast(
         (Vec::new(), 0)
     };
 
-    let facets = if req.need_facets {
-        Some(matched_bitmap_for_facets.map_or_else(FacetCounts::default, |bm| {
-            compute_facets(seg, &bm, &req.filter, &Ticks::new(clock))
-        }))
-    } else {
-        None
-    };
+    let facets =
+        if req.need_facets {
+            Some(matched_bitmap_for_facets.map_or_else(FacetCounts::default, |bm| {
+                compute_facets(seg, &bm, &req.filter, &ticks)
+            }))
+        } else {
+            None
+        };
     SearchResponse { hits, total_hits, facets, ..SearchResponse::default() }
 }
 

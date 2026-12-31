@@ -92,24 +92,23 @@ pub(super) fn search_l1_match_all(
     facet_bm_out: Option<&mut Option<RoaringBitmap>>,
     ticks: &Ticks<'_>,
 ) -> (Vec<ScoredDoc>, u64) {
+    if max_matches != u64::MAX {
+        return search_l1_match_all_capped(
+            seg,
+            sort_by,
+            filter_bm,
+            filter_range,
+            tombstones,
+            limit,
+            max_matches,
+            facet_bm_out,
+            ticks,
+        );
+    }
     let sort_by = if sort_by == SortBy::Relevance { SortBy::IdAsc } else { sort_by };
     let Some(bm) = filter_bm else {
         let end = seg.meta.doc_count;
         let docs = filter_range.map_or(0..end, |(lo, hi)| lo..hi.saturating_add(1).min(end));
-        if max_matches != u64::MAX {
-            let live = live_in_range(seg, docs.clone(), tombstones);
-            if live > max_matches {
-                return (Vec::new(), live);
-            }
-            if let Some(slot) = facet_bm_out {
-                *slot = Some(if live == 0 {
-                    RoaringBitmap::new()
-                } else {
-                    live_range_bitmap(docs.clone(), tombstones, ticks)
-                });
-            }
-            return match_range(seg, sort_by, docs, tombstones, limit, ticks);
-        }
         if let Some(slot) = facet_bm_out {
             let mut matched = doc_range(docs.clone());
             if !tombstones.is_empty() {
@@ -119,51 +118,82 @@ pub(super) fn search_l1_match_all(
         }
         return match_range(seg, sort_by, docs, tombstones, limit, ticks);
     };
-    if max_matches != u64::MAX {
-        if tombstones.is_empty() {
-            let total = bm.len();
-            if total > max_matches {
-                return (Vec::new(), total);
-            }
-            let out = select_sorted_docs(seg, bm, None, sort_by, limit, ticks);
-            if let Some(slot) = facet_bm_out {
-                #[cfg(test)]
-                super::filter::note_collector_len(total as usize);
-                *slot = Some(bm.clone());
-            }
-            return (out, total);
-        }
-        let min_live = bm.len().saturating_sub(tombstones.len());
-        if min_live > max_matches {
-            return (Vec::new(), min_live);
-        }
-        let mut matched = RoaringBitmap::new();
-        let mut total = 0u64;
-        for (steps, d) in bm.iter().enumerate() {
-            ticks.turn(steps);
-            if !tombstones.contains(d) {
-                total += 1;
-                if total > max_matches {
-                    #[cfg(test)]
-                    super::filter::note_collector_len(matched.len() as usize);
-                    return (Vec::new(), total);
-                }
-                matched.insert(d);
-            }
-        }
-        #[cfg(test)]
-        super::filter::note_collector_len(matched.len() as usize);
-        let out = select_sorted_docs(seg, &matched, None, sort_by, limit, ticks);
-        if let Some(slot) = facet_bm_out {
-            *slot = Some(matched);
-        }
-        return (out, total);
-    }
     let mut matched = bm.clone();
     if !tombstones.is_empty() {
         matched -= tombstones.to_roaring().as_ref();
     }
     let total = matched.len();
+    let out = select_sorted_docs(seg, &matched, None, sort_by, limit, ticks);
+    if let Some(slot) = facet_bm_out {
+        *slot = Some(matched);
+    }
+    (out, total)
+}
+
+#[cold]
+#[inline(never)]
+#[expect(clippy::too_many_arguments, reason = "bounded grouped match-all scorer")]
+fn search_l1_match_all_capped(
+    seg: &MmapSegment,
+    sort_by: SortBy,
+    filter_bm: Option<&RoaringBitmap>,
+    filter_range: Option<(u32, u32)>,
+    tombstones: &SegmentTombstones,
+    limit: usize,
+    max_matches: u64,
+    facet_bm_out: Option<&mut Option<RoaringBitmap>>,
+    ticks: &Ticks<'_>,
+) -> (Vec<ScoredDoc>, u64) {
+    let sort_by = if sort_by == SortBy::Relevance { SortBy::IdAsc } else { sort_by };
+    let Some(bm) = filter_bm else {
+        let end = seg.meta.doc_count;
+        let docs = filter_range.map_or(0..end, |(lo, hi)| lo..hi.saturating_add(1).min(end));
+        let live = live_in_range(seg, docs.clone(), tombstones);
+        if live > max_matches {
+            return (Vec::new(), live);
+        }
+        if let Some(slot) = facet_bm_out {
+            *slot = Some(if live == 0 {
+                RoaringBitmap::new()
+            } else {
+                live_range_bitmap(docs.clone(), tombstones, ticks)
+            });
+        }
+        return match_range(seg, sort_by, docs, tombstones, limit, ticks);
+    };
+    if tombstones.is_empty() {
+        let total = bm.len();
+        if total > max_matches {
+            return (Vec::new(), total);
+        }
+        let out = select_sorted_docs(seg, bm, None, sort_by, limit, ticks);
+        if let Some(slot) = facet_bm_out {
+            #[cfg(test)]
+            super::filter::note_collector_len(total as usize);
+            *slot = Some(bm.clone());
+        }
+        return (out, total);
+    }
+    let min_live = bm.len().saturating_sub(tombstones.len());
+    if min_live > max_matches {
+        return (Vec::new(), min_live);
+    }
+    let mut matched = RoaringBitmap::new();
+    let mut total = 0u64;
+    for (steps, d) in bm.iter().enumerate() {
+        ticks.turn(steps);
+        if !tombstones.contains(d) {
+            total += 1;
+            if total > max_matches {
+                #[cfg(test)]
+                super::filter::note_collector_len(matched.len() as usize);
+                return (Vec::new(), total);
+            }
+            matched.insert(d);
+        }
+    }
+    #[cfg(test)]
+    super::filter::note_collector_len(matched.len() as usize);
     let out = select_sorted_docs(seg, &matched, None, sort_by, limit, ticks);
     if let Some(slot) = facet_bm_out {
         *slot = Some(matched);
@@ -2075,6 +2105,125 @@ pub(super) fn search_single_term(
     facet_bm_out: &mut Option<&mut Option<RoaringBitmap>>,
     excluded: &[ScoredMeta],
 ) -> (Vec<ScoredDoc>, u64) {
+    if start.max_matches == u64::MAX {
+        search_single_term_inner::<false>(
+            seg,
+            postings,
+            bp,
+            sm,
+            field_mask,
+            filter_bm,
+            filter_range,
+            tombstones,
+            limit,
+            start,
+            need_exact_total,
+            facet_bm_out,
+            excluded,
+        )
+    } else {
+        search_single_term_capped(
+            seg,
+            postings,
+            bp,
+            sm,
+            field_mask,
+            filter_bm,
+            filter_range,
+            tombstones,
+            limit,
+            start,
+            need_exact_total,
+            facet_bm_out,
+            excluded,
+        )
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[expect(clippy::too_many_arguments, reason = "grouped capped single-term scorer")]
+fn search_single_term_capped(
+    seg: &MmapSegment,
+    postings: &Checked,
+    bp: BitPacker4x,
+    sm: ScoredMeta,
+    field_mask: FieldMask,
+    filter_bm: Option<&RoaringBitmap>,
+    filter_range: Option<(u32, u32)>,
+    tombstones: &SegmentTombstones,
+    limit: usize,
+    start: Cutoff<'_>,
+    need_exact_total: bool,
+    facet_bm_out: &mut Option<&mut Option<RoaringBitmap>>,
+    excluded: &[ScoredMeta],
+) -> (Vec<ScoredDoc>, u64) {
+    search_single_term_inner::<true>(
+        seg,
+        postings,
+        bp,
+        sm,
+        field_mask,
+        filter_bm,
+        filter_range,
+        tombstones,
+        limit,
+        start,
+        need_exact_total,
+        facet_bm_out,
+        excluded,
+    )
+}
+
+#[expect(clippy::too_many_arguments, reason = "internal single-term scorer")]
+pub(super) fn search_single_term_uncapped(
+    seg: &MmapSegment,
+    postings: &Checked,
+    bp: BitPacker4x,
+    sm: ScoredMeta,
+    field_mask: FieldMask,
+    filter_bm: Option<&RoaringBitmap>,
+    filter_range: Option<(u32, u32)>,
+    tombstones: &SegmentTombstones,
+    limit: usize,
+    start: Cutoff<'_>,
+    need_exact_total: bool,
+    facet_bm_out: &mut Option<&mut Option<RoaringBitmap>>,
+    excluded: &[ScoredMeta],
+) -> (Vec<ScoredDoc>, u64) {
+    search_single_term_inner::<false>(
+        seg,
+        postings,
+        bp,
+        sm,
+        field_mask,
+        filter_bm,
+        filter_range,
+        tombstones,
+        limit,
+        start,
+        need_exact_total,
+        facet_bm_out,
+        excluded,
+    )
+}
+
+#[expect(clippy::too_many_arguments, reason = "internal single-term scorer")]
+fn search_single_term_inner<const CAPPED: bool>(
+    seg: &MmapSegment,
+    postings: &Checked,
+    bp: BitPacker4x,
+    sm: ScoredMeta,
+    field_mask: FieldMask,
+    filter_bm: Option<&RoaringBitmap>,
+    filter_range: Option<(u32, u32)>,
+    tombstones: &SegmentTombstones,
+    limit: usize,
+    start: Cutoff<'_>,
+    need_exact_total: bool,
+    facet_bm_out: &mut Option<&mut Option<RoaringBitmap>>,
+    excluded: &[ScoredMeta],
+) -> (Vec<ScoredDoc>, u64) {
     let initial_threshold = start.now();
     let meta = sm.meta;
     let term_idf = sm.term_idf;
@@ -2088,7 +2237,7 @@ pub(super) fn search_single_term(
         {
             return (Vec::new(), 0);
         }
-        if 1 > start.max_matches {
+        if CAPPED && 1 > start.max_matches {
             return (Vec::new(), 1);
         }
         let sc = bm25f_score_from_qtf(term_idf, qtf);
@@ -2112,7 +2261,7 @@ pub(super) fn search_single_term(
 
     if field_mask == FieldMask::All {
         if let Some(slot) = facet_bm_out.as_deref_mut() {
-            if start.max_matches != u64::MAX {
+            if CAPPED {
                 let matched = match docs_with_any_capped(
                     seg,
                     postings,
@@ -2131,7 +2280,7 @@ pub(super) fn search_single_term(
                 let docs = if limit == 0 || total == 0 {
                     Vec::new()
                 } else {
-                    search_single_term(
+                    search_single_term_inner::<true>(
                         seg,
                         postings,
                         bp,
@@ -2153,7 +2302,7 @@ pub(super) fn search_single_term(
             }
             // The best docs are found without reading most of the list. The others only have to be
             // counted, which needs no scores.
-            let (docs, _) = search_single_term(
+            let (docs, _) = search_single_term_inner::<false>(
                 seg,
                 postings,
                 bp,
@@ -2196,9 +2345,12 @@ pub(super) fn search_single_term(
     let seeded = initial_threshold > 0.0;
     let mut docs_buf = [0u32; BLOCK_LEN];
     let mut tfs_buf = [0u32; BLOCK_LEN];
-    let mut facet_acc = facet_bm_out
-        .is_some()
-        .then(|| DocCollector::new(seg, u64::from(meta.df).min(start.max_matches)));
+    let mut facet_acc = facet_bm_out.is_some().then(|| {
+        DocCollector::new(
+            seg,
+            if CAPPED { u64::from(meta.df).min(start.max_matches) } else { u64::from(meta.df) },
+        )
+    });
     let mut single = match excluded {
         [word] => Some(PostingCursor::new(postings, *word)),
         _ => None,
@@ -2218,7 +2370,7 @@ pub(super) fn search_single_term(
         && facet_acc.is_none()
         && has_tombstones
         && excluded.is_empty()
-        && (start.max_matches == u64::MAX || tombstones.len() * 16 < u64::from(meta.df))
+        && (!CAPPED || tombstones.len() * 16 < u64::from(meta.df))
         && (tombstones.len() * 8 < u64::from(meta.df)
             || (need_exact_total
                 && meta.df >= 1024
@@ -2258,10 +2410,7 @@ pub(super) fn search_single_term(
             return count;
         }
         // For scattered documents, intersect whole words of bits instead of testing each posting.
-        if start.max_matches != u64::MAX
-            || sparse
-            || u64::from(meta.df) * 64 < u64::from(seg.meta.doc_count)
-        {
+        if CAPPED || sparse || u64::from(meta.df) * 64 < u64::from(seg.meta.doc_count) {
             return None;
         }
         let mut docs = DocCollector::new(seg, u64::from(meta.df));
@@ -2276,7 +2425,7 @@ pub(super) fn search_single_term(
     // A contiguous filter need not test every hit against the deletions
     // just to count it. Read the document IDs in the range without scores.
     let range_total = filter_range.and_then(|(lo, hi)| {
-        if start.max_matches != u64::MAX
+        if CAPPED
             || !need_exact_total
             || !has_tombstones
             || field_mask != FieldMask::All
@@ -2305,7 +2454,7 @@ pub(super) fn search_single_term(
     } else {
         0u64
     };
-    if start.max_matches != u64::MAX {
+    if CAPPED {
         let known = filter_total.unwrap_or(matched_count);
         if known > start.max_matches {
             return (Vec::new(), known);
@@ -2345,7 +2494,7 @@ pub(super) fn search_single_term(
                 {
                     if count_each {
                         matched_count += hdr.count() as u64;
-                        if matched_count > start.max_matches {
+                        if CAPPED && matched_count > start.max_matches {
                             return (Vec::new(), matched_count);
                         }
                     }
@@ -2366,7 +2515,7 @@ pub(super) fn search_single_term(
                         range = before(u64::from(lo))..before(u64::from(hi) + 1);
                     }
                     matched_count += range.len() as u64;
-                    if matched_count > start.max_matches {
+                    if CAPPED && matched_count > start.max_matches {
                         return (Vec::new(), matched_count);
                     }
                     if !non_competitive {
@@ -2419,7 +2568,7 @@ pub(super) fn search_single_term(
                     }
                     if count_each {
                         matched_count += 1;
-                        if matched_count > start.max_matches {
+                        if CAPPED && matched_count > start.max_matches {
                             return (Vec::new(), matched_count);
                         }
                     }
@@ -2470,7 +2619,7 @@ pub(super) fn search_single_term(
                         && cursor.block_max() <= threshold
                     {
                         matched_count += 1;
-                        if matched_count > start.max_matches {
+                        if CAPPED && matched_count > start.max_matches {
                             return (Vec::new(), matched_count);
                         }
                         if let Some(ref mut acc) = facet_acc {
@@ -2481,7 +2630,7 @@ pub(super) fn search_single_term(
                     let qtf = cursor.current_packed_tf(bp);
                     if field_mask == FieldMask::All || (qtf & 1) != 0 {
                         matched_count += 1;
-                        if matched_count > start.max_matches {
+                        if CAPPED && matched_count > start.max_matches {
                             return (Vec::new(), matched_count);
                         }
                         if let Some(ref mut acc) = facet_acc {
@@ -2607,7 +2756,7 @@ pub(super) fn search_single_term(
                 && facet_acc.is_none()
             {
                 matched_count += rc;
-                if matched_count > start.max_matches {
+                if CAPPED && matched_count > start.max_matches {
                     return (Vec::new(), matched_count);
                 }
                 continue;
@@ -2643,7 +2792,7 @@ pub(super) fn search_single_term(
                         }
                         if count_each {
                             matched_count += 1;
-                            if matched_count > start.max_matches {
+                            if CAPPED && matched_count > start.max_matches {
                                 return (Vec::new(), matched_count);
                             }
                         }
@@ -2739,7 +2888,7 @@ pub(super) fn search_single_term(
                     }
                     if count_each {
                         matched_count += 1;
-                        if matched_count > start.max_matches {
+                        if CAPPED && matched_count > start.max_matches {
                             return (Vec::new(), matched_count);
                         }
                     }
@@ -2903,7 +3052,7 @@ pub(super) fn search_single_term(
             }
             if count_each {
                 matched_count += 1;
-                if matched_count > start.max_matches {
+                if CAPPED && matched_count > start.max_matches {
                     return (Vec::new(), matched_count);
                 }
             }

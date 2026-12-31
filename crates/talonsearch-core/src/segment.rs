@@ -3820,6 +3820,8 @@ impl MmapSegment {
             roaring_file,
             roaring_lazy: OnceLock::new(),
             roaring_damage: OnceLock::new(),
+            #[cfg(test)]
+            roaring_decodes: std::sync::atomic::AtomicUsize::new(0),
             sort_runs: OnceLock::new(),
             keys_unpacked: AtomicU32::new(0),
             filter_cache: RwLock::new(FilterMapCache {
