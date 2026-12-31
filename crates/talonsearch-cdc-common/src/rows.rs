@@ -724,6 +724,24 @@ impl RowReader {
         self.soft_delete_col.is_some() || self.row_predicate.is_some()
     }
 
+    /// `true` when any optional default mapped column (such as `title` or `body`) is absent from
+    /// `have`, so a live WAL consumer may refresh SQL catalog column names to detect unpublished
+    /// generated columns.
+    pub fn has_missing_optional_column(&self, have: &[Column], ignore_case: bool) -> bool {
+        let id = self.mapper.id_name();
+        self.wanted.iter().any(|(name, required, _)| {
+            !*required
+                && name != id
+                && !have.iter().any(|c| {
+                    if ignore_case {
+                        c.name.eq_ignore_ascii_case(name)
+                    } else {
+                        c.name == *name
+                    }
+                })
+        })
+    }
+
     /// Finds this reader's columns in a row layout. `label` names the table or query in errors.
     pub fn layout(&self, label: &str, have: &[Column], ignore_case: bool) -> io::Result<RowLayout> {
         let (layout, _) = self.places_inner(label, have, ignore_case, false, None)?;

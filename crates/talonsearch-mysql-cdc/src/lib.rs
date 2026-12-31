@@ -105,6 +105,26 @@ pub fn is_virtual_generated_extra(extra: &str) -> bool {
     extra.to_ascii_lowercase().contains("virtual generated")
 }
 
+/// Returns `true` when a MySQL/MariaDB foreign-key `DELETE_RULE` or `UPDATE_RULE` can mutate a
+/// child table's `source.where` predicate column without emitting a binlog row event on the child.
+pub fn is_mutating_fk_rule(rule: &str) -> bool {
+    matches!(rule.trim().to_ascii_uppercase().as_str(), "SET NULL" | "CASCADE" | "SET DEFAULT")
+}
+
+pub fn unsupported_where_fk_action_error(
+    label: &str,
+    col: &str,
+    constraint: &str,
+    action: &str,
+) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "{label}: `where.{col}` is referenced by foreign key `{constraint}` with {action}, which MySQL/MariaDB can apply without emitting a binlog row event; remove the cascading/SET NULL/SET DEFAULT action or set `every` to poll instead"
+        ),
+    )
+}
+
 pub(crate) fn unsupported_where_virtual_generated_error(label: &str, col: &str) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
@@ -693,6 +713,15 @@ impl MysqlCdcProcessor {
         self.table_types.remove(key);
         self.charsets.remove(key);
         self.virtual_cols.remove(key);
+    }
+
+    /// Marks a table as absent/moved away before streaming begins (for example, after an offline
+    /// `RENAME TABLE` cleared a filtered index) so a subsequent `TABLE_MAP` for a recreated table
+    /// triggers `READ_AGAIN` and full re-introspection.
+    pub fn mark_gone(&mut self, schema: &str, table: &str) {
+        let key = format!("{schema}.{table}");
+        self.evict_table_metadata(&key);
+        self.gone.insert(key);
     }
 
     /// The binlog has no rows for what these statements do to a table.
@@ -2260,5 +2289,76 @@ mod tests {
             drop((proc, items_engine, other_engine));
             let _ = fs::remove_dir_all(&root);
         }
+    }
+
+    #[test]
+    fn mark_gone_lets_siblings_stream_and_triggers_read_again_on_recreate() {
+        let root =
+            std::env::temp_dir().join(format!("talon_mysql_mark_gone_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let schema: IndexSchema =
+            serde_json::from_str(r#"{"fields": {"title": "title"}}"#).unwrap();
+        let items_engine =
+            Arc::new(TalonEngine::create_empty(&root.join("items"), schema.clone()).unwrap());
+        let other_engine =
+            Arc::new(TalonEngine::create_empty(&root.join("other"), schema).unwrap());
+        let items_map = TableMapping {
+            schema: "app".into(),
+            table: "items".into(),
+            soft_delete_col: None,
+            row_predicate: Some(
+                RowPredicate::from_json(&serde_json::json!({"published": true})).unwrap(),
+            ),
+        };
+        let other_map = TableMapping {
+            schema: "app".into(),
+            table: "other".into(),
+            soft_delete_col: None,
+            row_predicate: None,
+        };
+        let mut proc = MysqlCdcProcessor::new_multi(
+            vec![(items_map, Arc::clone(&items_engine)), (other_map, Arc::clone(&other_engine))],
+            None,
+        )
+        .unwrap();
+        proc.mark_gone("app", "items");
+        proc.apply_raw_event(&rotate_frame("mysql-bin.000002", 4, 0)).unwrap();
+        proc.apply_raw_event(&fde_crc32_frame()).unwrap();
+        let cols = ["id", "title", "status", "tenant_id", "published"];
+        proc.apply_raw_event(&table_map_frame(81, "app", "other", &cols, 200)).unwrap();
+        proc.apply_raw_event(&write_rows_frame(
+            81,
+            &[encode_row(2, "Sibling Row", "active", 1, 1)],
+            260,
+        ))
+        .unwrap();
+        assert_eq!(other_engine.get_doc(2).unwrap().unwrap().title, "Sibling Row");
+
+        // Recreating `items` (even with FULL binlog metadata) must trigger READ_AGAIN.
+        let err =
+            proc.apply_raw_event(&table_map_frame(82, "app", "items", &cols, 320)).unwrap_err();
+        assert!(err.to_string().contains(READ_AGAIN), "unexpected error: {err}");
+
+        drop((proc, items_engine, other_engine));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fk_mutating_rule_classifier() {
+        for rule in ["SET NULL", "CASCADE", "SET DEFAULT", "set null", "cascade"] {
+            assert!(is_mutating_fk_rule(rule), "expected mutating for {rule}");
+        }
+        for rule in ["RESTRICT", "NO ACTION", ""] {
+            assert!(!is_mutating_fk_rule(rule), "expected safe for {rule}");
+        }
+        let err = unsupported_where_fk_action_error(
+            "app.items",
+            "parent_id",
+            "fk_parent",
+            "ON DELETE SET NULL",
+        );
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("ON DELETE SET NULL"));
+        assert!(err.to_string().contains("every"));
     }
 }

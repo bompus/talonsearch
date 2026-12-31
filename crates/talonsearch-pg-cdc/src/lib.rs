@@ -127,6 +127,7 @@ pub struct CdcProcessor {
     fetch_row: Option<FetchRow>,
     fetch_oid: Option<FetchOid>,
     fetch_tree: Option<FetchTree>,
+    fetch_cols: Option<FetchCols>,
     /// The relations whose name is none of ours, each asked about once: what is wrong with a change of it,
     /// if anything.
     foreign: FxHashMap<u32, Option<String>>,
@@ -169,6 +170,12 @@ impl std::fmt::Debug for CdcProcessor {
 
 /// Gives the tables above and below a relation in a tree of partitions, as `schema.table`.
 pub type FetchTree = Arc<dyn Fn(u32) -> io::Result<Vec<String>> + Send + Sync>;
+
+/// Reads the current non-dropped SQL column names of `schema.table` (visible at `xid`, or
+/// immediately when `xid == 0`) so WAL `Relation` messages that omit optional default mapped
+/// columns (for example, a newly added stored generated `title`) refresh catalog knowledge before
+/// deciding whether to defer to `fetch_row`.
+pub type FetchCols = Arc<dyn Fn(&str, &str, u32) -> io::Result<Vec<String>> + Send + Sync>;
 
 /// Looks at the publication. An error that `START_OVER` begins says that it leaves something out.
 pub type Look = Arc<dyn Fn() -> io::Result<()> + Send + Sync>;
@@ -225,6 +232,7 @@ impl CdcProcessor {
             fetch_row: None,
             fetch_oid: None,
             fetch_tree: None,
+            fetch_cols: None,
             foreign: FxHashMap::default(),
             look: None,
             looked_at: Instant::now(),
@@ -266,6 +274,12 @@ impl CdcProcessor {
     /// Sets how to tell that a change under a foreign name is one of our tables.
     pub fn set_fetch_tree(&mut self, f: FetchTree) {
         self.fetch_tree = Some(f);
+    }
+
+    /// Sets how to refresh a table's SQL catalog column names when a WAL `Relation` omits optional
+    /// default mapped columns.
+    pub fn set_fetch_cols(&mut self, f: FetchCols) {
+        self.fetch_cols = Some(f);
     }
 
     pub fn set_look(&mut self, f: Look) {
@@ -550,6 +564,7 @@ impl CdcProcessor {
                     self.followed.insert(rel_id, columns);
                 }
                 if let Some((reader, engine_idx)) = self.targets.table(&key) {
+                    let reader = Arc::clone(reader);
                     let where_col_sig: WhereColSig =
                         reader.row_predicate().map_or_default(|pred| {
                             pred.iter()
@@ -578,6 +593,12 @@ impl CdcProcessor {
                         .iter()
                         .map(|c| Column { name: c.name.clone(), kind: pg_kind(c.type_oid) })
                         .collect();
+                    if reader.has_row_filter() && reader.has_missing_optional_column(&have, false) {
+                        if let Some(fetch_cols) = &self.fetch_cols {
+                            let fresh = fetch_cols(&namespace, &name, self.xid)?;
+                            self.table_columns.insert(key.clone(), fresh);
+                        }
+                    }
                     let (layout, missing_filter_col) = reader.layout_allowing_missing_filters(
                         &format!("relation {key}"),
                         &have,
@@ -589,7 +610,7 @@ impl CdcProcessor {
                         ResolvedRelation {
                             mapping,
                             engine_idx,
-                            reader: Arc::clone(reader),
+                            reader,
                             layout,
                             missing_filter_col,
                             replica_identity,
@@ -2381,6 +2402,136 @@ mod tests {
         assert_eq!(doc2.body, "Only body");
 
         drop((proc_has, proc_no, eng_has, eng_no));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fetch_cols_refreshes_newly_added_default_column_and_propagates_errors() {
+        let dir = std::env::temp_dir().join(format!("talon_pg_fetch_cols_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let col = |name: &str, oid: u32| pgoutput::ColumnDef {
+            flags: 0,
+            name: name.into(),
+            type_oid: oid,
+            type_mod: -1,
+        };
+
+        let eng = Arc::new(
+            TalonEngine::create_empty(&dir.join("items"), IndexSchema::default()).unwrap(),
+        );
+        let map = TableMapping {
+            schema: "public".into(),
+            table: "items".into(),
+            soft_delete_col: None,
+            row_predicate: Some(
+                RowPredicate::from_json(&serde_json::json!({"published": true})).unwrap(),
+            ),
+        };
+        let mut proc = CdcProcessor::new_multi(vec![(map, Arc::clone(&eng))], None).unwrap();
+        proc.set_table_columns(
+            "public",
+            "items",
+            vec!["id".into(), "body".into(), "published".into()],
+        );
+
+        let catalog_cols = Arc::new(std::sync::Mutex::new(Ok(vec![
+            "id".to_owned(),
+            "body".to_owned(),
+            "published".to_owned(),
+        ])));
+        let cat_ref = Arc::clone(&catalog_cols);
+        proc.set_fetch_cols(Arc::new(move |_, _, _| {
+            cat_ref
+                .lock()
+                .unwrap()
+                .as_ref()
+                .cloned()
+                .map_err(|kind| io::Error::new(*kind, "transient catalog lookup error"))
+        }));
+
+        let fetches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let f_cnt = Arc::clone(&fetches);
+        proc.set_fetch_row(Arc::new(move |_, reader, key, _| {
+            f_cnt.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let cols = [
+                Column { name: "id".into(), kind: ColumnKind::Number },
+                Column { name: "title".into(), kind: ColumnKind::Text },
+                Column { name: "body".into(), kind: ColumnKind::Text },
+                Column { name: "published".into(), kind: ColumnKind::Bool },
+            ];
+            let layout = reader.layout("items", &cols, false)?;
+            let row = [key, "Generated Added Title", "Updated Body", "t"];
+            let doc = reader.read_doc(&layout, |i| Some(std::borrow::Cow::Borrowed(row[i])))?;
+            Ok((Some(doc), 0))
+        }));
+
+        // Initially table lacks `title` -> streams directly without fetching.
+        proc.apply_message(PgOutputMsg::Relation {
+            rel_id: 60,
+            namespace: "public".into(),
+            name: "items".into(),
+            replica_identity: b'd',
+            columns: vec![col("id", 20), col("body", 25), col("published", 16)],
+        })
+        .unwrap();
+        proc.apply_message(PgOutputMsg::Insert {
+            rel_id: 60,
+            tuple: vec![
+                TupleValue::Text("1".into()),
+                TupleValue::Text("Initial Body".into()),
+                TupleValue::Text("t".into()),
+            ],
+        })
+        .unwrap();
+        assert_eq!(fetches.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert_eq!(eng.get_doc(1).unwrap().unwrap().title, "");
+
+        // A transient catalog error on Relation must propagate instead of silently dropping fields.
+        *catalog_cols.lock().unwrap() = Err(io::ErrorKind::TimedOut);
+        let err = proc
+            .apply_message(PgOutputMsg::Relation {
+                rel_id: 60,
+                namespace: "public".into(),
+                name: "items".into(),
+                replica_identity: b'd',
+                columns: vec![col("id", 20), col("body", 25), col("published", 16)],
+            })
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+
+        // After `ALTER TABLE items ADD COLUMN title TEXT GENERATED ALWAYS AS (...) STORED`,
+        // Relation still omits `title`, `fetch_cols` refreshes `known_sql_cols`, and matching
+        // updates defer to `fetch_row` and index the generated `title`.
+        *catalog_cols.lock().unwrap() = Ok(vec![
+            "id".to_owned(),
+            "title".to_owned(),
+            "body".to_owned(),
+            "published".to_owned(),
+        ]);
+        proc.apply_message(PgOutputMsg::Relation {
+            rel_id: 60,
+            namespace: "public".into(),
+            name: "items".into(),
+            replica_identity: b'd',
+            columns: vec![col("id", 20), col("body", 25), col("published", 16)],
+        })
+        .unwrap();
+        proc.apply_message(PgOutputMsg::Update {
+            rel_id: 60,
+            old_tuple: None,
+            new_tuple: vec![
+                TupleValue::Text("1".into()),
+                TupleValue::Text("Updated Body".into()),
+                TupleValue::Text("t".into()),
+            ],
+        })
+        .unwrap();
+        assert_eq!(fetches.load(std::sync::atomic::Ordering::Relaxed), 1);
+        let doc = eng.get_doc(1).unwrap().unwrap();
+        assert_eq!(doc.title, "Generated Added Title");
+        assert_eq!(doc.body, "Updated Body");
+
+        drop((proc, eng));
         let _ = fs::remove_dir_all(&dir);
     }
 
