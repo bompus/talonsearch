@@ -342,6 +342,22 @@ fn has_physical_dir(data_dir: &Path, name: &str) -> bool {
     is_valid_index_name(name) && data_dir.join(name).join("manifest.json").exists()
 }
 
+/// Whether `data_dir` contains a physical index directory whose on-disk entry name matches `name`
+/// with exact spelling (preventing case-insensitive filesystems from opening `products/` under a
+/// differently-cased alias target like `PRODUCTS`).
+fn has_exact_physical_dir(data_dir: &Path, name: &str) -> bool {
+    if !has_physical_dir(data_dir, name) {
+        return false;
+    }
+    fs::read_dir(data_dir).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            entry.file_name().to_str() == Some(name)
+                && entry.path().is_dir()
+                && entry.path().join("manifest.json").exists()
+        })
+    })
+}
+
 /// Case-insensitive ASCII check for whether any physical index directory, active native build
 /// holding `writer.lock`, or CLI set-aside `.<name>.previous` recovery directory matching `name`
 /// exists on disk, so alias/index collision guards behave identically across case-sensitive and
@@ -1557,20 +1573,13 @@ impl IndexRegistry {
                 ),
             ));
         }
+        let mut newly_opened: Option<Arc<Served>> = None;
         if !cur.indexes.contains_key(target) {
             if let Some(why) = self.damaged.lock().get(target) {
                 return Err((
                     "500 Internal Server Error",
                     INDEX_DAMAGED,
                     format!("index '{target}' cannot be opened: {why}"),
-                ));
-            }
-            if self.is_unavailable_on_disk(target) {
-                let why = self.unavailable.lock().get(target).cloned().unwrap_or_default();
-                return Err((
-                    "503 Service Unavailable",
-                    "index_unavailable",
-                    format!("index '{target}' is currently unavailable: {why}"),
                 ));
             }
             if let Some(why) = self.outdated.lock().get(target).copied() {
@@ -1595,18 +1604,85 @@ impl IndexRegistry {
                     ),
                 ));
             }
-            return Err((
-                "404 Not Found",
-                "index_not_found",
-                format!("index '{target}' not found"),
-            ));
+            let case_reserved = cur.indexes.keys().any(|k| k.eq_ignore_ascii_case(target))
+                || cur
+                    .aliases
+                    .values()
+                    .any(|t| t.eq_ignore_ascii_case(target) && t.as_str() != target)
+                || self
+                    .configured_names
+                    .iter()
+                    .any(|n| n.eq_ignore_ascii_case(target) && n.as_str() != target);
+            if !case_reserved && has_exact_physical_dir(&self.data_dir, target) {
+                let dir = self.data_dir.join(target);
+                match TalonEngine::is_outdated(&dir) {
+                    Ok(true) => {
+                        return Err((
+                            "503 Service Unavailable",
+                            "index_outdated",
+                            format!(
+                                "index '{target}' was made by an earlier version of TalonSearch and must be upgraded before targeting it with an alias"
+                            ),
+                        ));
+                    }
+                    Ok(false) => {}
+                    Err(e) => {
+                        let (status, code) = if is_damaged(&e) || e.kind() == ErrorKind::InvalidData
+                        {
+                            ("500 Internal Server Error", INDEX_DAMAGED)
+                        } else {
+                            ("503 Service Unavailable", "index_unavailable")
+                        };
+                        return Err((
+                            status,
+                            code,
+                            format!("index '{target}' cannot be opened: {e}"),
+                        ));
+                    }
+                }
+                match TalonEngine::open(&dir) {
+                    Ok(eng) => {
+                        newly_opened = Some(Served::new(Arc::new(eng)));
+                    }
+                    Err(e) => {
+                        let (status, code) = if is_damaged(&e) || e.kind() == ErrorKind::InvalidData
+                        {
+                            ("500 Internal Server Error", INDEX_DAMAGED)
+                        } else {
+                            ("503 Service Unavailable", "index_unavailable")
+                        };
+                        return Err((
+                            status,
+                            code,
+                            format!("index '{target}' is currently unavailable: {e}"),
+                        ));
+                    }
+                }
+            } else if self.is_unavailable_on_disk(target) {
+                let why = self.unavailable.lock().get(target).cloned().unwrap_or_default();
+                return Err((
+                    "503 Service Unavailable",
+                    "index_unavailable",
+                    format!("index '{target}' is currently unavailable: {why}"),
+                ));
+            } else {
+                return Err((
+                    "404 Not Found",
+                    "index_not_found",
+                    format!("index '{target}' not found"),
+                ));
+            }
         }
         let mut next = (**cur).clone();
+        if let Some(served) = newly_opened {
+            next.indexes.insert(target.to_owned(), served);
+        }
         let previous = next.aliases.insert(alias.to_owned(), target.to_owned());
         replace_aliases_file(&self.data_dir, &next.aliases)
             .map_err(|e| ("500 Internal Server Error", "alias_persist_failed", e.to_string()))?;
         // Rename has already committed on disk; publish in memory before syncing the directory so
         // live lookups and deletion guards stay consistent with disk even if directory fsync fails.
+        self.unavailable.lock().remove(target);
         self.catalog.store(Arc::new(next));
         self.sync_aliases_dir()
             .map_err(|e| ("500 Internal Server Error", "alias_persist_failed", e.to_string()))?;
@@ -8767,6 +8843,96 @@ mod tests {
         );
 
         drop((reader, writer));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_alias_opens_post_startup_imported_index_and_preserves_alias_on_open_failure() {
+        let dir = std::env::temp_dir().join(format!("talon_alias_import_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let writer = IndexRegistry::open(
+            dir.clone(),
+            false,
+            false,
+            Vec::new(),
+            None,
+            SlowLog::new(None, false),
+        )
+        .unwrap();
+        assert_eq!(http_call(&writer, "POST", "/indexes/products_v1", "", b"{}").0, "201");
+        assert_eq!(
+            http_call(
+                &writer,
+                "POST",
+                "/indexes/products_v1/documents",
+                "",
+                br#"[{"id":1,"title":"old lamp"}]"#,
+            )
+            .0,
+            "200"
+        );
+        assert_eq!(
+            http_call(&writer, "PUT", "/aliases/live", "", br#"{"index":"products_v1"}"#).0,
+            "200"
+        );
+
+        // 1. External CLI import creates `products_v2` in `data_dir` after writer startup, still
+        // holding its writer lock -> `PUT /aliases/live` must fail and preserve `live -> products_v1`.
+        let imported =
+            TalonEngine::create_empty(&dir.join("products_v2"), IndexSchema::default()).unwrap();
+        imported
+            .upsert(imported.mapper().parse_docs(br#"[{"id":2,"title":"solar lantern"}]"#).unwrap())
+            .unwrap();
+        let (st, err) =
+            http_call(&writer, "PUT", "/aliases/live", "", br#"{"index":"products_v2"}"#);
+        assert_eq!((st.as_str(), err["code"].as_str()), ("503", Some("index_unavailable")));
+        assert_eq!(
+            http_call(&writer, "GET", "/aliases", "", b""),
+            ("200".into(), serde_json::json!({"aliases": {"live": "products_v1"}}))
+        );
+        assert_eq!(
+            http_call(&writer, "POST", "/indexes/live/search", "", br#"{"q":"lamp"}"#).1["hits"][0]
+                ["id"],
+            1
+        );
+
+        // 2. A damaged post-startup directory also fails without altering `live -> products_v1`.
+        let broken = dir.join("broken_v2");
+        fs::create_dir_all(&broken).unwrap();
+        fs::write(broken.join("manifest.json"), b"{not valid json").unwrap();
+        let (st, err) = http_call(&writer, "PUT", "/aliases/live", "", br#"{"index":"broken_v2"}"#);
+        assert_eq!((st.as_str(), err["code"].as_str()), ("500", Some(INDEX_DAMAGED)));
+        assert_eq!(
+            http_call(&writer, "GET", "/aliases", "", b""),
+            ("200".into(), serde_json::json!({"aliases": {"live": "products_v1"}}))
+        );
+
+        // 3. Once the CLI import closes `products_v2`, `PUT /aliases/live -> products_v2` opens
+        // it and atomically swaps `live` without restarting the writer!
+        drop(imported);
+        let (st, swapped) =
+            http_call(&writer, "PUT", "/aliases/live", "", br#"{"index":"products_v2"}"#);
+        assert_eq!(st, "200", "{swapped}");
+        assert_eq!(
+            swapped,
+            serde_json::json!({
+                "ok": true,
+                "alias": "live",
+                "index": "products_v2",
+                "previous": "products_v1",
+            })
+        );
+        assert_eq!(
+            http_call(&writer, "GET", "/indexes", "", b""),
+            ("200".into(), serde_json::json!(["products_v1", "products_v2"]))
+        );
+        assert_eq!(
+            http_call(&writer, "POST", "/indexes/live/search", "", br#"{"q":"lantern"}"#).1["hits"]
+                [0]["id"],
+            2
+        );
+
+        drop(writer);
         let _ = fs::remove_dir_all(&dir);
     }
 }
