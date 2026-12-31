@@ -773,6 +773,103 @@ const CJK_MAX_CANDIDATES: usize = MOST_NAMED;
 /// Maximum distinct accent/shown spelling variants kept per folded CJK completion candidate.
 const CJK_MAX_FORMS_PER_CAND: usize = 8;
 
+/// Bounded Space-Saving heavy-hitter table for CJK completions. Keeps at most `CJK_MAX_CANDIDATES`
+/// distinct folded spellings in memory while ensuring frequent later candidates always displace
+/// low-frequency singletons instead of being permanently dropped.
+#[derive(Default)]
+struct CjkHeavyHitters {
+    entries: KeyedMap<String, CjkCandidate>,
+}
+
+#[derive(Default)]
+struct CjkCandidate {
+    /// Upper-bound estimated document count (Space-Saving counter).
+    count: f64,
+    /// Maximum possible over-estimation inherited from the evicted entry when inserted.
+    err: f64,
+    /// Observed display/accent spellings for this folded candidate.
+    forms: KeyedMap<String, u32>,
+}
+
+impl CjkHeavyHitters {
+    fn evict_min(&mut self) -> f64 {
+        let Some((min_key, min_count)) = self
+            .entries
+            .iter()
+            .min_by(|(ka, va), (kb, vb)| {
+                va.count
+                    .total_cmp(&vb.count)
+                    .then_with(|| vb.err.total_cmp(&va.err))
+                    .then_with(|| ka.cmp(kb))
+            })
+            .map(|(k, v)| (k.clone(), v.count))
+        else {
+            return 0.0;
+        };
+        self.entries.remove(&min_key);
+        min_count
+    }
+
+    fn record_one(&mut self, key: &str, count_delta: f64, shown_form: String) {
+        let entry = if let Some(existing) = self.entries.get_mut(key) {
+            existing.count += count_delta;
+            existing
+        } else {
+            let err = if self.entries.len() >= CJK_MAX_CANDIDATES { self.evict_min() } else { 0.0 };
+            self.entries.entry(key.to_owned()).or_insert_with(|| CjkCandidate {
+                count: err + count_delta,
+                err,
+                forms: KeyedMap::default(),
+            })
+        };
+        if let Some(count) = entry.forms.get_mut(shown_form.as_str()) {
+            *count = count.saturating_add(1);
+        } else if entry.forms.len() < CJK_MAX_FORMS_PER_CAND {
+            entry.forms.insert(shown_form, 1);
+        }
+    }
+
+    fn record_form_only(&mut self, key: &str, shown_form: String) {
+        if let Some(entry) = self.entries.get_mut(key) {
+            if let Some(count) = entry.forms.get_mut(shown_form.as_str()) {
+                *count = count.saturating_add(1);
+            } else if entry.forms.len() < CJK_MAX_FORMS_PER_CAND {
+                entry.forms.insert(shown_form, 1);
+            }
+        }
+    }
+
+    fn merge_scaled(&mut self, local: Self, weight: f64) {
+        for (key, cand) in local.entries {
+            // Use the guaranteed lower bound (`count - err`) from the local sketch so singletons
+            // that evicted another singleton inside a shard do not inflate their merged weight.
+            let delta = (cand.count - cand.err).max(0.0) * weight;
+            if delta <= 0.0 {
+                continue;
+            }
+            let entry = if let Some(existing) = self.entries.get_mut(&key) {
+                existing.count += delta;
+                existing
+            } else {
+                let err =
+                    if self.entries.len() >= CJK_MAX_CANDIDATES { self.evict_min() } else { 0.0 };
+                self.entries.entry(key).or_insert_with(|| CjkCandidate {
+                    count: err + delta,
+                    err,
+                    forms: KeyedMap::default(),
+                })
+            };
+            for (form, count) in cand.forms {
+                if let Some(existing) = entry.forms.get_mut(form.as_str()) {
+                    *existing = existing.saturating_add(count);
+                } else if entry.forms.len() < CJK_MAX_FORMS_PER_CAND {
+                    entry.forms.insert(form, count);
+                }
+            }
+        }
+    }
+}
+
 /// Extracts contiguous CJK completions starting with `typed` (strictly longer than `typed`, up to
 /// `CJK_MAX_COMPLETION_BYTES`) from a single text field using reusable scratch buffers.
 #[expect(clippy::too_many_arguments, reason = "reusable scratch buffers for bounded CJK recovery")]
@@ -784,7 +881,7 @@ fn read_cjk_completions(
     matched_folded: &mut String,
     cand_folded: &mut String,
     seen_in_doc: &mut KeyedSet<String>,
-    found: &mut KeyedMap<String, (u32, KeyedMap<String, u32>)>,
+    found: &mut CjkHeavyHitters,
 ) {
     if text.is_ascii() || text.len() <= typed.len() / 2 {
         return;
@@ -852,23 +949,12 @@ fn read_cjk_completions(
                     }
                     if cand_folded.len() > typed.len() {
                         let key = cand_folded.as_str();
-                        let entry = if let Some(existing) = found.get_mut(key) {
-                            existing
-                        } else if found.len() < CJK_MAX_CANDIDATES {
-                            found.entry(key.to_owned()).or_default()
-                        } else {
-                            pos += c1_len;
-                            continue;
-                        };
-                        if !seen_in_doc.contains(key) {
-                            seen_in_doc.insert(key.to_owned());
-                            entry.0 += 1;
-                        }
                         let shown_form = shown(cand_raw);
-                        if let Some(count) = entry.1.get_mut(shown_form.as_str()) {
-                            *count += 1;
-                        } else if entry.1.len() < CJK_MAX_FORMS_PER_CAND {
-                            entry.1.insert(shown_form, 1);
+                        if seen_in_doc.contains(key) {
+                            found.record_form_only(key, shown_form);
+                        } else {
+                            seen_in_doc.insert(key.to_owned());
+                            found.record_one(key, 1.0, shown_form);
                         }
                     }
                 }
@@ -878,47 +964,40 @@ fn read_cjk_completions(
     }
 }
 
-/// Deterministic xorshift64* step for reproducible Phase 2 reservoir sampling.
+/// Appends `doc_id` to a deterministic systematic sample whose size stays in `[1..=2*target]`
+/// (1 KiB buffer) by doubling `stride` and keeping every even entry whenever the buffer fills.
+/// This yields evenly-spaced samples across the entire population with zero random variance.
 #[inline]
-fn next_sample_rand(state: &mut u64) -> u64 {
-    let mut x = *state;
-    x ^= x >> 12;
-    x ^= x << 25;
-    x ^= x >> 27;
-    *state = x;
-    x.wrapping_mul(0x2545_F491_4F6C_DD1D)
-}
-
-/// Merges a Phase 1 or scaled Phase 2 completion tally into the global map.
-fn merge_cjk_counts(
-    global: &mut KeyedMap<String, (f64, KeyedMap<String, u32>)>,
-    local: KeyedMap<String, (u32, KeyedMap<String, u32>)>,
-    weight: f64,
+fn systematic_push(
+    sampled: &mut Vec<u32>,
+    matched: usize,
+    stride: &mut usize,
+    target: usize,
+    doc_id: u32,
 ) {
-    for (key, (doc_count, forms)) in local {
-        let entry = if let Some(existing) = global.get_mut(&key) {
-            existing
-        } else if global.len() < CJK_MAX_CANDIDATES {
-            global.entry(key).or_default()
-        } else {
-            continue;
-        };
-        entry.0 += f64::from(doc_count) * weight;
-        for (form, count) in forms {
-            if let Some(existing) = entry.1.get_mut(form.as_str()) {
-                *existing = existing.saturating_add(count);
-            } else if entry.1.len() < CJK_MAX_FORMS_PER_CAND {
-                entry.1.insert(form, count);
+    if matched.is_multiple_of(*stride) {
+        if sampled.len() >= target * 2 {
+            let mut write = 0usize;
+            for read in (0..sampled.len()).step_by(2) {
+                sampled[write] = sampled[read];
+                write += 1;
+            }
+            sampled.truncate(write);
+            *stride *= 2;
+            if !matched.is_multiple_of(*stride) {
+                return;
             }
         }
+        sampled.push(doc_id);
     }
 }
 
 /// Bigram-backed autocomplete for 2+ cluster CJK prefixes (e.g. `한국` -> `한국어`, `東京タ` ->
-/// `東京タワー`). Samples every L0 shard and segment independently with a two-phase estimator
-/// (exact head scan up to `PHASE1` helpful docs, then deterministic reservoir sample of up to
-/// `PHASE2` remaining matching allowed docs scaled to the remaining match count) so early
-/// segments or doc-ID runs cannot drown out more common completions later in the index.
+/// `東京タワー`). Samples every L0 shard and segment independently across its entire remaining
+/// posting range (exact head scan up to `PHASE1` helpful docs, then either exact full-tail
+/// reservoir sampling or distributed stratified probing all the way to the tail) with Space-Saving
+/// heavy-hitter tracking so neither early segments, long tails, nor singleton floods hide common
+/// completions.
 #[cold]
 #[inline(never)]
 #[expect(clippy::too_many_arguments, reason = "internal CJK completion helper")]
@@ -934,7 +1013,10 @@ fn complete_cjk(
 ) -> io::Result<Vec<String>> {
     const PHASE1: usize = STEPS / 2;
     const PHASE2: usize = STEPS / 2;
-    const MAX_RESERVOIR_SCAN: usize = 16_384;
+    const L0_EXACT_RESERVOIR_MAX: usize = 16_384;
+    const L0_BUCKET_PROBES: usize = 64;
+    const SEG_EXACT_RESERVOIR_MAX: u32 = 65_536;
+    const SEG_STRATUM_PROBES: usize = 16;
 
     if limit == 0 {
         return Ok(Vec::new());
@@ -945,28 +1027,27 @@ fn complete_cjk(
     }
     let ticks = Ticks::new(clock);
     let typed_first_cluster = &typed[..cjk_cluster_len(typed)];
-    let mut global_found: KeyedMap<String, (f64, KeyedMap<String, u32>)> = KeyedMap::default();
+    let mut global_found = CjkHeavyHitters::default();
     let mut seen_in_doc: KeyedSet<String> = KeyedSet::default();
     let mut matched_folded = String::with_capacity(typed.len());
     let mut cand_folded = String::with_capacity(CJK_MAX_COMPLETION_BYTES);
 
-    let mut visit_doc =
-        |doc: &DocInput, local: &mut KeyedMap<String, (u32, KeyedMap<String, u32>)>| -> bool {
-            seen_in_doc.clear();
-            for text in [&doc.title, &doc.heading, &doc.code, &doc.body] {
-                read_cjk_completions(
-                    text,
-                    typed,
-                    typed_first_cluster,
-                    &ticks,
-                    &mut matched_folded,
-                    &mut cand_folded,
-                    &mut seen_in_doc,
-                    local,
-                );
-            }
-            !seen_in_doc.is_empty()
-        };
+    let mut visit_doc = |doc: &DocInput, local: &mut CjkHeavyHitters| -> bool {
+        seen_in_doc.clear();
+        for text in [&doc.title, &doc.heading, &doc.code, &doc.body] {
+            read_cjk_completions(
+                text,
+                typed,
+                typed_first_cluster,
+                &ticks,
+                &mut matched_folded,
+                &mut cand_folded,
+                &mut seen_in_doc,
+                local,
+            );
+        }
+        !seen_in_doc.is_empty()
+    };
 
     for part in parts {
         let part_filter = part.filter_for(filter);
@@ -986,7 +1067,7 @@ fn complete_cjk(
             }
             lists.sort_unstable_by_key(|l| l.len());
             let table_filter = TableFilter::new(l0_part, &part_filter, &ticks);
-            let mut p1_local: KeyedMap<String, (u32, KeyedMap<String, u32>)> = KeyedMap::default();
+            let mut p1_local = CjkHeavyHitters::default();
             let mut p1_helpful = 0usize;
             let mut pos = 0usize;
             while pos < lists[0].len() && p1_helpful < PHASE1 {
@@ -1004,53 +1085,77 @@ fn complete_cjk(
                     }
                 }
             }
-            merge_cjk_counts(&mut global_found, p1_local, 1.0);
+            global_found.merge_scaled(p1_local, 1.0);
 
             if pos < lists[0].len() {
-                let mut rng = 0x9E37_79B9_7F4A_7C15u64 ^ (lists[0].len() as u64);
-                let mut reservoir: Vec<u32> = Vec::with_capacity(PHASE2);
-                let mut rem_matched = 0usize;
-                let mut scanned_posts = 0usize;
-                let start_pos = pos;
-                while pos < lists[0].len() && rem_matched < MAX_RESERVOIR_SCAN {
-                    ticks.tick(1);
-                    let d = lists[0][pos].local_idx();
-                    pos += 1;
-                    scanned_posts += 1;
-                    if !l0_part.allows(d, &table_filter) {
-                        continue;
+                let rem_slice = &lists[0][pos..];
+                let rem_len = rem_slice.len();
+                let mut sampled: Vec<u32> = Vec::with_capacity(PHASE2 * 2);
+                let est_rem: f64 = if rem_len <= L0_EXACT_RESERVOIR_MAX {
+                    // Exact deterministic systematic sample over the entire remaining slice.
+                    let mut rem_matched = 0usize;
+                    let mut stride = 1usize;
+                    for posting in rem_slice {
+                        ticks.tick(1);
+                        let d = posting.local_idx();
+                        if !l0_part.allows(d, &table_filter) {
+                            continue;
+                        }
+                        if lists[1..]
+                            .iter()
+                            .all(|l| l.binary_search_by_key(&d, |p| p.local_idx()).is_ok())
+                        {
+                            systematic_push(&mut sampled, rem_matched, &mut stride, PHASE2, d);
+                            rem_matched += 1;
+                        }
                     }
-                    if lists[1..]
-                        .iter()
-                        .all(|l| l.binary_search_by_key(&d, |p| p.local_idx()).is_ok())
-                    {
-                        rem_matched += 1;
-                        if reservoir.len() < PHASE2 {
-                            reservoir.push(d);
-                        } else {
-                            let j = (next_sample_rand(&mut rng) as usize) % rem_matched;
-                            if j < PHASE2 {
-                                reservoir[j] = d;
+                    rem_matched as f64
+                } else {
+                    // Distributed stratified sampling across the entire remaining slice `[0..rem_len)`.
+                    let mut tested_posts = 0usize;
+                    let mut matched_posts = 0usize;
+                    for k in 0..PHASE2 {
+                        let b_start = (k * rem_len) / PHASE2;
+                        let b_end = ((k + 1) * rem_len) / PHASE2;
+                        let b_len = b_end.saturating_sub(b_start);
+                        if b_len == 0 {
+                            continue;
+                        }
+                        let probes = b_len.min(L0_BUCKET_PROBES);
+                        let offset = b_len / 2;
+                        for step in 0..probes {
+                            ticks.tick(1);
+                            tested_posts += 1;
+                            let idx = b_start + ((offset + step) % b_len);
+                            let d = rem_slice[idx].local_idx();
+                            if !l0_part.allows(d, &table_filter) {
+                                continue;
+                            }
+                            if lists[1..]
+                                .iter()
+                                .all(|l| l.binary_search_by_key(&d, |p| p.local_idx()).is_ok())
+                            {
+                                matched_posts += 1;
+                                sampled.push(d);
+                                break;
                             }
                         }
                     }
-                }
-                if !reservoir.is_empty() {
-                    let est_rem = if pos < lists[0].len() && scanned_posts > 0 {
-                        (rem_matched as f64)
-                            * ((lists[0].len() - start_pos) as f64 / scanned_posts as f64)
+                    if tested_posts > 0 {
+                        (rem_len as f64) * (matched_posts as f64 / tested_posts as f64)
                     } else {
-                        rem_matched as f64
-                    };
-                    let mut p2_local: KeyedMap<String, (u32, KeyedMap<String, u32>)> =
-                        KeyedMap::default();
-                    for d in &reservoir {
+                        0.0
+                    }
+                };
+                if !sampled.is_empty() && est_rem > 0.0 {
+                    let mut p2_local = CjkHeavyHitters::default();
+                    for d in &sampled {
                         ticks.look();
                         if let Some(entry) = l0_part.docs.get(*d as usize) {
                             visit_doc(&entry.doc, &mut p2_local);
                         }
                     }
-                    merge_cjk_counts(&mut global_found, p2_local, est_rem / reservoir.len() as f64);
+                    global_found.merge_scaled(p2_local, est_rem / sampled.len() as f64);
                 }
             }
         }
@@ -1080,7 +1185,7 @@ fn complete_cjk(
                 .into_iter()
                 .map(|m| PostingCursor::new(&seg.postings, ScoredMeta::with_global_idf(0, m, 1.0)))
                 .collect();
-            let mut p1_local: KeyedMap<String, (u32, KeyedMap<String, u32>)> = KeyedMap::default();
+            let mut p1_local = CjkHeavyHitters::default();
             let mut p1_helpful = 0usize;
             let mut p1_matched = 0usize;
             let mut next_doc = 0u32;
@@ -1117,85 +1222,136 @@ fn complete_cjk(
                 p1_helpful += usize::from(visit_doc(&doc, &mut p1_local));
                 next_doc = doc_id.saturating_add(1);
             }
-            merge_cjk_counts(&mut global_found, p1_local, 1.0);
+            global_found.merge_scaled(p1_local, 1.0);
 
             if !exhausted {
-                let start_doc = next_doc;
-                let max_allowed = allowed_docs.max().unwrap_or(0);
-                let mut rng = 0x9E37_79B9_7F4A_7C15u64 ^ u64::from(rarest_df);
-                let mut reservoir: Vec<u32> = Vec::with_capacity(PHASE2);
-                let mut rem_matched = 0usize;
-                let mut last_matched_doc = start_doc;
-                let mut p2_exhausted = false;
-                'p2: while rem_matched < MAX_RESERVOIR_SCAN {
-                    ticks.tick(1);
-                    let doc_id = cursors[0].advance_to(bp, next_doc);
-                    if doc_id == u32::MAX {
-                        p2_exhausted = true;
-                        break;
+                let base_rank = allowed_docs.rank(next_doc.saturating_sub(1));
+                let rem_allowed = allowed_docs.len().saturating_sub(base_rank);
+                let mut sampled: Vec<u32> = Vec::with_capacity(PHASE2 * 2);
+                let est_rem: f64 = if rarest_df <= SEG_EXACT_RESERVOIR_MAX
+                    || rem_allowed <= u64::from(SEG_EXACT_RESERVOIR_MAX)
+                {
+                    // Exact deterministic systematic sample over the entire remaining posting stream.
+                    let mut rem_matched = 0usize;
+                    let mut stride = 1usize;
+                    'p2: loop {
+                        ticks.tick(1);
+                        let doc_id = cursors[0].advance_to(bp, next_doc);
+                        if doc_id == u32::MAX {
+                            break;
+                        }
+                        if !allowed_docs.contains(doc_id) {
+                            let Some(next_allowed) = allowed_docs.range(doc_id..).next() else {
+                                break;
+                            };
+                            next_doc = next_allowed;
+                            continue;
+                        }
+                        for c in &mut cursors[1..] {
+                            let d = c.advance_to(bp, doc_id);
+                            if d == u32::MAX {
+                                break 'p2;
+                            }
+                            if d > doc_id {
+                                next_doc = d;
+                                continue 'p2;
+                            }
+                        }
+                        systematic_push(&mut sampled, rem_matched, &mut stride, PHASE2, doc_id);
+                        rem_matched += 1;
+                        next_doc = doc_id.saturating_add(1);
                     }
-                    if !allowed_docs.contains(doc_id) {
-                        let Some(next_allowed) = allowed_docs.range(doc_id..).next() else {
-                            p2_exhausted = true;
+                    rem_matched as f64
+                } else {
+                    // Distributed stratified skip-table seeks spanning the entire remaining
+                    // allowed doc range `[base_rank .. allowed_docs.len())`.
+                    let mut tested_probes = 0usize;
+                    let mut matched_probes = 0usize;
+                    let mut cur_min = next_doc;
+                    'strata: for k in 0..PHASE2 {
+                        let r_start = base_rank + ((k as u64) * rem_allowed) / (PHASE2 as u64);
+                        let r_end = base_rank + (((k + 1) as u64) * rem_allowed) / (PHASE2 as u64);
+                        let Some(start_doc) = allowed_docs.select(r_start as u32) else {
                             break;
                         };
-                        next_doc = next_allowed;
-                        continue;
-                    }
-                    for c in &mut cursors[1..] {
-                        let d = c.advance_to(bp, doc_id);
-                        if d == u32::MAX {
-                            p2_exhausted = true;
-                            break 'p2;
+                        let end_doc = if r_end < allowed_docs.len() {
+                            allowed_docs.select(r_end as u32).unwrap_or(u32::MAX)
+                        } else {
+                            u32::MAX
+                        };
+                        let mut probe = start_doc.max(cur_min);
+                        for _ in 0..SEG_STRATUM_PROBES {
+                            if probe >= end_doc {
+                                break;
+                            }
+                            ticks.tick(1);
+                            tested_probes += 1;
+                            let doc_id = cursors[0].advance_to(bp, probe);
+                            if doc_id == u32::MAX {
+                                break 'strata;
+                            }
+                            cur_min = doc_id.saturating_add(1);
+                            if doc_id >= end_doc {
+                                break;
+                            }
+                            if !allowed_docs.contains(doc_id) {
+                                let Some(next_allowed) = allowed_docs.range(doc_id..).next() else {
+                                    break 'strata;
+                                };
+                                probe = next_allowed;
+                                continue;
+                            }
+                            let mut ok = true;
+                            for c in &mut cursors[1..] {
+                                let d = c.advance_to(bp, doc_id);
+                                if d == u32::MAX {
+                                    break 'strata;
+                                }
+                                if d > doc_id {
+                                    probe = d;
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if ok {
+                                matched_probes += 1;
+                                sampled.push(doc_id);
+                                break;
+                            }
                         }
-                        if d > doc_id {
-                            next_doc = d;
-                            continue 'p2;
-                        }
                     }
-                    rem_matched += 1;
-                    last_matched_doc = doc_id;
-                    if reservoir.len() < PHASE2 {
-                        reservoir.push(doc_id);
+                    let upper = f64::from(rarest_df.saturating_sub(p1_matched as u32))
+                        .min(rem_allowed as f64);
+                    if tested_probes > 0 {
+                        upper * (matched_probes as f64 / tested_probes as f64)
                     } else {
-                        let j = (next_sample_rand(&mut rng) as usize) % rem_matched;
-                        if j < PHASE2 {
-                            reservoir[j] = doc_id;
-                        }
+                        0.0
                     }
-                    next_doc = doc_id.saturating_add(1);
-                }
-                if !reservoir.is_empty() {
-                    let est_rem = if !p2_exhausted && last_matched_doc > start_doc {
-                        let span_seen = f64::from(last_matched_doc - start_doc);
-                        let span_all = f64::from(max_allowed.saturating_sub(start_doc).max(1));
-                        let upper = f64::from(rarest_df.saturating_sub(p1_matched as u32));
-                        ((rem_matched as f64) * (span_all / span_seen)).min(upper)
-                    } else {
-                        rem_matched as f64
-                    };
-                    reservoir.sort_unstable();
-                    let mut p2_local: KeyedMap<String, (u32, KeyedMap<String, u32>)> =
-                        KeyedMap::default();
-                    for doc_id in &reservoir {
+                };
+                if !sampled.is_empty() && est_rem > 0.0 {
+                    sampled.sort_unstable();
+                    let mut p2_local = CjkHeavyHitters::default();
+                    for doc_id in &sampled {
                         ticks.look();
                         let doc = seg.get_doc_by_internal_id(*doc_id)?;
                         visit_doc(&doc, &mut p2_local);
                     }
-                    merge_cjk_counts(&mut global_found, p2_local, est_rem / reservoir.len() as f64);
+                    global_found.merge_scaled(p2_local, est_rem / sampled.len() as f64);
                 }
             }
         }
     }
 
-    if global_found.is_empty() {
+    if global_found.entries.is_empty() {
         return Ok(Vec::new());
     }
 
     let mut ranked: Vec<(f64, u8, u32, String)> = global_found
+        .entries
         .into_values()
-        .filter_map(|(doc_count, forms)| {
-            let (word, form_count) = forms.into_iter().min_by(|(wa, na), (wb, nb)| {
+        .filter_map(|cand| {
+            let lower_count = (cand.count - cand.err).max(0.0);
+            let (word, form_count) = cand.forms.into_iter().min_by(|(wa, na), (wb, nb)| {
                 accents
                     .fit(wa)
                     .cmp(&accents.fit(wb))
@@ -1203,7 +1359,7 @@ fn complete_cjk(
                     .then_with(|| wa.len().cmp(&wb.len()))
                     .then_with(|| wa.cmp(wb))
             })?;
-            Some((doc_count, accents.fit(&word), form_count, word))
+            Some((lower_count, accents.fit(&word), form_count, word))
         })
         .collect();
     crate::sort::unstable_by(&mut ranked, |a, b| {

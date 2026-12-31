@@ -2323,6 +2323,73 @@ impl L0Memtable {
         }
     }
 
+    /// Calls `found(surface, stem, dist)` for each in-memory surface spelling within `max_dist`
+    /// UTF-8 byte edits of `lower` in `field_mask`.
+    pub(crate) fn surfaces_near(
+        &self,
+        lower: &str,
+        max_dist: u8,
+        field_mask: FieldMask,
+        ticks: &Ticks<'_>,
+        mut found: impl FnMut(&str, &str, u8),
+    ) {
+        if self.is_empty() {
+            return;
+        }
+        for part in self.read().iter() {
+            let words = &part.surfaces;
+            for n in 0..part.seen_words {
+                ticks.tick(1);
+                let w = words.word(n);
+                if let Some(d) = damerau_levenshtein_bounded(lower, w, max_dist) {
+                    let is_in = match field_mask {
+                        FieldMask::Heading => words.words[n].headed <= part.last_gone,
+                        _ if field_mask.is_title_or_code() => {
+                            words.words[n].titled <= part.last_gone
+                        }
+                        _ => true,
+                    };
+                    if is_in {
+                        found(w, words.stem(n), d);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Calls `found(stem)` for each in-memory non-CJK surface spelling of exact byte length `len`
+    /// in `field_mask`.
+    pub(crate) fn non_cjk_stems_of_len(
+        &self,
+        len: usize,
+        field_mask: FieldMask,
+        ticks: &Ticks<'_>,
+        mut found: impl FnMut(&str),
+    ) {
+        if self.is_empty() {
+            return;
+        }
+        for part in self.read().iter() {
+            let words = &part.surfaces;
+            for n in 0..part.seen_words {
+                ticks.tick(1);
+                let w = words.word(n);
+                if w.len() == len && !w.chars().next().is_some_and(crate::analyzer::is_cjk_start) {
+                    let is_in = match field_mask {
+                        FieldMask::Heading => words.words[n].headed <= part.last_gone,
+                        _ if field_mask.is_title_or_code() => {
+                            words.words[n].titled <= part.last_gone
+                        }
+                        _ => true,
+                    };
+                    if is_in {
+                        found(words.stem(n));
+                    }
+                }
+            }
+        }
+    }
+
     /// Whether a document had just this word, also one that was replaced or deleted.
     pub(crate) fn has_word(&self, word: &str) -> bool {
         self.accents_of(word).is_some()

@@ -715,7 +715,18 @@ pub(super) fn demote_dead_prefer_exact_prefixes(
     ) -> bool {
         match query {
             QueryKind::Prefix { prefix, field_mask, highlight, prefer_exact: true } => {
-                if expand::has_prefix_match(parts, schema, prefix, *field_mask, filter) {
+                let live = if is_cjk_compound(prefix) {
+                    let low = lowercase(prefix);
+                    schema.synonyms.has_compound_in_group(&low)
+                        || crate::combined::split_mixed_prefix_tail(prefix).is_some_and(
+                            |(_, tail)| {
+                                expand::has_prefix_match(parts, schema, tail, *field_mask, filter)
+                            },
+                        )
+                } else {
+                    expand::has_prefix_match(parts, schema, prefix, *field_mask, filter)
+                };
+                if live {
                     false
                 } else {
                     *query = QueryKind::Terms {

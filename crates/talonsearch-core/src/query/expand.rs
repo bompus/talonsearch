@@ -1051,6 +1051,176 @@ fn resolve_fuzzy_tids(
     }
 }
 
+/// Collects `(surface_spelling, stem, edit_distance)` pairs within `max_dist` UTF-8 byte edits of
+/// `lower` across L0 and all segments, preserving surface spellings even under stemming.
+#[cold]
+#[inline(never)]
+pub(super) fn surfaces_near_everywhere(
+    segments: &[Arc<MmapSegment>],
+    l0: &L0Memtable,
+    analyzer: Analyzer,
+    lower: &str,
+    max_dist: u8,
+    field_mask: FieldMask,
+    clock: &Clock,
+) -> Vec<(String, String, u8)> {
+    let max_dist = max_dist.min(2);
+    let ticks = Ticks::new(clock);
+    let look = Lookup::new(clock);
+    let pattern = Pattern::Typo { word: lower, max_dist, analyzer };
+    let mut best: KeyedMap<(String, String), u8> = KeyedMap::default();
+    let mut seen_count = 0usize;
+
+    let mut record = |surface: &str, stem: &str, dist: u8| {
+        if let Some(prev) = best.get_mut(&(surface.to_owned(), stem.to_owned())) {
+            if dist < *prev {
+                *prev = dist;
+            }
+            return;
+        }
+        seen_count += 1;
+        if seen_count >= AT_ONCE {
+            look.take(std::mem::take(&mut seen_count), pattern);
+        }
+        best.insert((surface.to_owned(), stem.to_owned()), dist);
+    };
+
+    // Always include the exact spelling when its stem exists in L0 or any segment.
+    let exact_stem = analyzer.stem_lower(lower).into_owned();
+    let exact_exists = l0.term_df(&exact_stem) > 0
+        || segments.iter().any(|seg| {
+            seg.dict()
+                .lookup_term(&exact_stem)
+                .is_some_and(|(tid, _)| in_fields(seg, tid, field_mask))
+        });
+    if exact_exists {
+        record(lower, &exact_stem, 0);
+    }
+
+    if max_dist > 0 {
+        l0.surfaces_near(lower, max_dist, field_mask, &ticks, |w, stem, d| {
+            record(w, stem, d);
+        });
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let bytes = lower.as_bytes();
+            let first = (bytes.len() / 3).min(3);
+            let mut swapped = bytes.to_vec();
+            if first > 0 {
+                swapped.swap(first - 1, first);
+            }
+            let need = required_mark(field_mask);
+            for seg in segments {
+                let infix = seg.infix();
+                let mut cache = TermStringCache::default();
+                let mut seen_swapped = false;
+                let mut find = |word: &[u8], spelling: Spelling| {
+                    if (spelling.marks() & need) == need {
+                        if let Some(d) = byte_edits_bounded(bytes, word, max_dist) {
+                            seen_swapped |= word == swapped;
+                            if let Ok(ws) = std::str::from_utf8(word) {
+                                let stem = seg.dict().get_term_cached(spelling.term(), &mut cache);
+                                record(ws, stem, d);
+                            }
+                        }
+                    }
+                };
+                if max_dist == 1 && bytes.len() > 2 {
+                    let same_start = infix.blocks_with_prefix(&bytes[..first]);
+                    infix.for_each_near(same_start.clone(), bytes, 1, &ticks, &mut find);
+                    for block in
+                        infix.blocks_with(&bytes[first..], field_mask.is_title_or_code(), &ticks)
+                    {
+                        if !same_start.contains(&(block as usize)) {
+                            ticks.tick(4);
+                            infix.for_each_in_block(
+                                block as usize,
+                                bytes.len() - 1..bytes.len() + 2,
+                                |w, s| find(w, s),
+                            );
+                        }
+                    }
+                    if !seen_swapped {
+                        if let Some(s) =
+                            infix.lookup(&swapped).filter(|&s| (s.marks() & need) == need)
+                        {
+                            if let Some(d) = byte_edits_bounded(bytes, &swapped, max_dist) {
+                                if let Ok(ws) = std::str::from_utf8(&swapped) {
+                                    let stem = seg.dict().get_term_cached(s.term(), &mut cache);
+                                    record(ws, stem, d);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    infix.for_each_near(0..infix.block_count(), bytes, max_dist, &ticks, &mut find);
+                }
+            }
+        }
+    }
+    look.take(seen_count, pattern);
+
+    let mut out: Vec<(String, String, u8)> =
+        best.into_iter().map(|((surface, stem), dist)| (surface, stem, dist)).collect();
+    out.sort_unstable_by(|a, b| {
+        a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)).then_with(|| a.1.cmp(&b.1))
+    });
+    out
+}
+
+/// Collects all distinct stems of non-CJK surface words having exact UTF-8 byte length `len`
+/// across L0 and all segments, bounded by `MOST_WORDS`.
+#[cold]
+#[inline(never)]
+pub(super) fn non_cjk_stems_of_len_everywhere(
+    segments: &[Arc<MmapSegment>],
+    l0: &L0Memtable,
+    len: usize,
+    field_mask: FieldMask,
+    clock: &Clock,
+) -> Vec<String> {
+    let ticks = Ticks::new(clock);
+    let look = Lookup::new(clock);
+    let pattern = Pattern::Prefix("");
+    let mut seen: KeyedSet<String> = KeyedSet::default();
+    let mut batch = 0usize;
+    let mut add = |stem: &str| {
+        if !seen.contains(stem) {
+            seen.insert(stem.to_owned());
+            batch += 1;
+            if batch >= AT_ONCE {
+                look.take(std::mem::take(&mut batch), pattern);
+            }
+        }
+    };
+    l0.non_cjk_stems_of_len(len, field_mask, &ticks, &mut add);
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let need = required_mark(field_mask);
+        for seg in segments {
+            let infix = seg.infix();
+            let mut cache = TermStringCache::default();
+            for block in 0..infix.block_count() {
+                ticks.tick(4);
+                infix.for_each_in_block(block, len..len + 1, |w, s| {
+                    if (s.marks() & need) == need
+                        && std::str::from_utf8(w).is_ok_and(|ws| {
+                            !ws.chars().next().is_some_and(crate::analyzer::is_cjk_start)
+                        })
+                    {
+                        let stem = seg.dict().get_term_cached(s.term(), &mut cache);
+                        add(stem);
+                    }
+                });
+            }
+        }
+    }
+    look.take(batch, pattern);
+    let mut out: Vec<String> = seen.into_iter().collect();
+    out.sort_unstable();
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
