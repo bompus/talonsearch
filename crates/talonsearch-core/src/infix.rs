@@ -94,6 +94,18 @@ fn gram(bytes: &[u8]) -> u32 {
     u32::from_be_bytes([0, bytes[0], bytes[1], bytes[2]])
 }
 
+/// Whether two bytes in a row can occur in a word: a spelling is valid UTF-8 and a gram's last byte
+/// is 0 only at the end of a word, so it is never the middle byte. Longer-range UTF-8 restrictions
+/// (overlong forms, surrogates) are left out: saying yes too often only costs a gram table lookup.
+fn pair_can_occur(a: u8, b: u8) -> bool {
+    match a {
+        0x00..=0x7f => matches!(b, 0x01..=0x7f | 0xc2..=0xf4),
+        0x80..=0xbf => matches!(b, 0x01..=0xbf | 0xc2..=0xf4),
+        0xc2..=0xf4 => matches!(b, 0x80..=0xbf),
+        _ => false,
+    }
+}
+
 fn damaged(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, format!("infix.zst is damaged: {what}"))
 }
@@ -570,6 +582,14 @@ impl InfixDict {
     pub(crate) fn blocks_with(&self, part: &[u8], title_code: bool, ticks: &Ticks<'_>) -> Vec<u32> {
         // Without a table of their own, words in a title or code are most of the words.
         let table = usize::from(title_code && !self.sections[5].is_empty());
+        // A pair that cannot occur in a word (a continuation byte after plain ASCII, a plain byte
+        // after a lead byte of three or more, and so on) has no blocks. Stop here, before reading
+        // the gram table, which is kept unpacked once it is read.
+        if let [a, b] = *part {
+            if !pair_can_occur(a, b) {
+                return Vec::new();
+            }
+        }
         let lists = self.section(4 + 2 * table).unwrap_or_else(|e| self.file.stop(&e));
         let grams = self.grams(table);
         let list = |at: usize| {
@@ -581,12 +601,37 @@ impl InfixDict {
             let from = gram(&[a, b, 0]);
             let start = grams.keys.partition_point(|&key| key < from);
             let end = grams.keys.partition_point(|&key| key <= from | 0xff);
-            for at in start..end {
-                Self::unpack_block_list(list(at), &mut blocks, ticks)
-                    .unwrap_or_else(|e| self.file.stop(&e));
+            let most = self.block_count();
+            if start == end || most == 0 {
+                return blocks;
             }
-            ticks.sort(&mut blocks, u32::cmp);
-            blocks.dedup();
+            // Every list is in order, so their union is their blocks again, with repeats. A bit for
+            // each block collects it in order without sorting the repeats.
+            let mut bits = vec![0u32; most.div_ceil(32)];
+            for at in start..end {
+                let list = list(at);
+                ticks.tick_list(list.len() as u32);
+                let (mut cur, mut block) = (0usize, 0u32);
+                while cur < list.len() {
+                    block = block
+                        .checked_add(
+                            Self::read_varint_checked(list, &mut cur)
+                                .unwrap_or_else(|e| self.file.stop(&e)),
+                        )
+                        .filter(|&block| (block as usize) < most)
+                        .unwrap_or_else(|| {
+                            self.file.stop(&damaged("a block list is out of range"))
+                        });
+                    bits[block as usize / 32] |= 1 << (block % 32);
+                }
+            }
+            for (at, word) in bits.iter().enumerate() {
+                let mut word = *word;
+                while word != 0 {
+                    blocks.push(at as u32 * 32 + word.trailing_zeros());
+                    word &= word - 1;
+                }
+            }
             return blocks;
         }
         let of = |w: &[u8]| grams.keys.binary_search(&gram(w)).ok().map(list);
@@ -1180,5 +1225,32 @@ pub(crate) mod tests {
         ))
         .unwrap();
         assert_eq!(valid_infix.lookup(&long_word), Some(Spelling::new(7, super::HAS_ACCENTS)));
+    }
+
+    #[test]
+    fn a_pair_that_cannot_occur_has_no_blocks_and_reads_no_gram_table() {
+        let infix = open(&words(600, 11), "pair_stop");
+        let clock = Clock::new(Some(0), None);
+        let ticks = Ticks::new(&clock);
+        // A continuation byte after plain ASCII, a plain byte after a three-byte lead, and a byte
+        // that starts no character: none of these pairs occur in a word, so no gram table is read.
+        for part in [[0x61u8, 0x80], [0xe4, 0x61], [0xff, 0x61], [0x61, 0x00]] {
+            assert_eq!(infix.blocks_with(&part, false, &ticks).len(), 0, "{part:?}");
+            assert!(infix.grams[0].get().is_none(), "{part:?}");
+        }
+        // A pair that can occur does read the table.
+        let pair = infix
+            .blocks_with_prefix(&[])
+            .flat_map(|block| {
+                let mut pairs = Vec::new();
+                infix.for_each_in_block(block, 2..usize::MAX, |word, _| {
+                    pairs.push([word[0], word[1]]);
+                });
+                pairs
+            })
+            .find(|pair| super::pair_can_occur(pair[0], pair[1]))
+            .expect("a word of two bytes or more");
+        assert_ne!(infix.blocks_with(&pair, false, &ticks).len(), 0);
+        assert!(infix.grams[0].get().is_some());
     }
 }
