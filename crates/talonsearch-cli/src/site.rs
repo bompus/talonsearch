@@ -5679,6 +5679,7 @@ fn strip_inline_markdown_into<F: FnMut(&str)>(
                     i += 1;
                 }
                 _ => {
+                    i += 1;
                     if !has_backtick && !has_backslash {
                         i = memchr::memchr2(b'[', b']', &bytes[i..])
                             .map_or(bytes.len(), |off| i + off);
@@ -5686,7 +5687,6 @@ fn strip_inline_markdown_into<F: FnMut(&str)>(
                         i = memchr::memchr2(b'\\', b'`', &bytes[i..])
                             .map_or(bytes.len(), |off| i + off);
                     } else {
-                        i += 1;
                         while i < bytes.len() && !PASS1_SPECIAL[usize::from(bytes[i])] {
                             i += 1;
                         }
@@ -5866,11 +5866,11 @@ fn strip_inline_markdown_into<F: FnMut(&str)>(
                     }
                 }
                 _ => {
+                    i += 1;
                     if simple_delim_scan {
                         i = memchr::memchr3(b'*', b'_', b'~', &bytes[i..])
                             .map_or(bytes.len(), |off| i + off);
                     } else {
-                        i += 1;
                         while i < bytes.len() && !PASS2_SPECIAL[usize::from(bytes[i])] {
                             i += 1;
                         }
@@ -10149,6 +10149,20 @@ Visible
         );
         assert_eq!(strip_inline_markdown("と_斜体_と"), "と_斜体_と");
         assert_eq!(strip_inline_markdown("foo__bar and 2 * 3"), "foo__bar and 2 * 3");
+
+        // Trailing backslashes across every Pass-1 / Pass-2 trigger combination must terminate
+        // cleanly and preserve the literal trailing `\`.
+        assert_eq!(strip_inline_markdown(r"`x`\"), r"x\");
+        assert_eq!(strip_inline_markdown(r"[a](/u)\"), r"a\");
+        assert_eq!(strip_inline_markdown(r"[a](/u) `x`\"), r"a x\");
+        assert_eq!(strip_inline_markdown(r"**bold**\"), r"bold\");
+        assert_eq!(strip_inline_markdown(r"_em_\"), r"em\");
+        assert_eq!(strip_inline_markdown(r"~~strike~~\"), r"strike\");
+        assert_eq!(strip_inline_markdown(r"&amp;\"), r"&\");
+        assert_eq!(strip_inline_markdown(r"\"), r"\");
+        let md_trailing = extract_markdown("`x`\\\n\n<p>hi</p>\\\n", "/trail", "trail", true);
+        assert_eq!(md_trailing.len(), 1);
+        assert_eq!(md_trailing[0].body, r"x\ hi \");
     }
 
     #[test]
