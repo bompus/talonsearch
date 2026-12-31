@@ -726,27 +726,32 @@ impl RowReader {
 
     /// Finds this reader's columns in a row layout. `label` names the table or query in errors.
     pub fn layout(&self, label: &str, have: &[Column], ignore_case: bool) -> io::Result<RowLayout> {
-        let (layout, _) = self.places_inner(label, have, ignore_case, false)?;
+        let (layout, _) = self.places_inner(label, have, ignore_case, false, None)?;
         self.check_id(label, have[layout.id].kind)?;
         Ok(layout)
     }
 
     /// Like `layout`, but tolerates non-ID mapped, `soft_delete`, or `source.where` columns
     /// missing from `have` (for example, PostgreSQL generated columns or publication column lists).
-    /// Returns `(layout, has_missing_column)` so callers can defer to a full-row SQL fetch.
+    /// When `known_sql_cols` is provided (from the table's SQL catalog), an optional default mapped
+    /// column that exists in the SQL table but is absent from `have` also sets the returned
+    /// `has_missing_column` flag so callers defer to a full-row SQL fetch instead of silently
+    /// dropping it.
     pub fn layout_allowing_missing_filters(
         &self,
         label: &str,
         have: &[Column],
         ignore_case: bool,
+        known_sql_cols: Option<&[String]>,
     ) -> io::Result<(RowLayout, bool)> {
-        let (layout, missing_filter) = self.places_inner(label, have, ignore_case, true)?;
+        let (layout, missing_filter) =
+            self.places_inner(label, have, ignore_case, true, known_sql_cols)?;
         self.check_id(label, have[layout.id].kind)?;
         Ok((layout, missing_filter))
     }
 
     fn places(&self, label: &str, have: &[Column], ignore_case: bool) -> io::Result<RowLayout> {
-        self.places_inner(label, have, ignore_case, false).map(|(layout, _)| layout)
+        self.places_inner(label, have, ignore_case, false, None).map(|(layout, _)| layout)
     }
 
     fn places_inner(
@@ -755,6 +760,7 @@ impl RowReader {
         have: &[Column],
         ignore_case: bool,
         allow_missing_filters: bool,
+        known_sql_cols: Option<&[String]>,
     ) -> io::Result<(RowLayout, bool)> {
         // The first occurrence wins, including when two names differ only in case.
         let positions = (have.len() > 32).then(|| {
@@ -806,7 +812,19 @@ impl RowReader {
                     };
                     cols.push((i, Column { name: name.clone(), kind }));
                 }
-                None if *required && allow_missing_filters && name != id => {
+                None if allow_missing_filters
+                    && name != id
+                    && (*required
+                        || known_sql_cols.is_some_and(|known| {
+                            known.iter().any(|c| {
+                                if ignore_case {
+                                    c.eq_ignore_ascii_case(name)
+                                } else {
+                                    c == name
+                                }
+                            })
+                        })) =>
+                {
                     missing_filter = true;
                 }
                 None if *required => return Err(missing(name)),

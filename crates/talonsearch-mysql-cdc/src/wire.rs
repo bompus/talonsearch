@@ -5,9 +5,10 @@
 
 use crate::binlog::{MAX_COLUMNS, MYSQL_TYPE_BIT};
 use crate::{
-    is_supported_where_charset, mysql_kind, mysql_kind_by_name, unsupported_where_charset_error,
-    unsupported_where_column_type, unsupported_where_column_type_error, BinlogCheckpoint,
-    MysqlCdcProcessor,
+    is_supported_where_charset, is_virtual_generated_extra, mysql_kind, mysql_kind_by_name,
+    unsupported_where_charset_error, unsupported_where_column_type,
+    unsupported_where_column_type_error, unsupported_where_virtual_generated_error,
+    BinlogCheckpoint, MysqlCdcProcessor,
 };
 use ring::digest;
 use std::collections::{HashMap, HashSet};
@@ -992,7 +993,7 @@ fn introspect_table_columns(
         validate_sql_ident(&schema, "schema")?;
         validate_sql_ident(&table, "table")?;
         let sql = format!(
-            "SELECT COLUMN_NAME, COLUMN_TYPE, CHARACTER_SET_NAME FROM INFORMATION_SCHEMA.COLUMNS \
+            "SELECT COLUMN_NAME, COLUMN_TYPE, CHARACTER_SET_NAME, EXTRA FROM INFORMATION_SCHEMA.COLUMNS \
              WHERE TABLE_SCHEMA = '{schema}' AND TABLE_NAME = '{table}' \
              ORDER BY ORDINAL_POSITION"
         );
@@ -1003,12 +1004,18 @@ fn introspect_table_columns(
                 let mut unsigned = Vec::with_capacity(rows.len());
                 let mut labels = Vec::with_capacity(rows.len());
                 let mut charsets = Vec::new();
+                let mut virtual_cols = Vec::new();
                 let label = format!("{schema}.{table}");
                 let reader = processor.targets.table(&label).map(|(reader, _)| reader.clone());
                 for r in rows {
                     let cname = r.first().and_then(Clone::clone).unwrap_or_default();
                     let raw_type = r.get(1).and_then(|o| o.as_deref()).unwrap_or("");
                     let ctype_low = raw_type.to_ascii_lowercase();
+                    let extra = r.get(3).and_then(|o| o.as_deref()).unwrap_or("");
+                    let is_virtual = is_virtual_generated_extra(extra);
+                    if is_virtual {
+                        virtual_cols.push(cname.clone());
+                    }
                     let id = reader.as_ref().filter(|r| r.id_name().eq_ignore_ascii_case(&cname));
                     if id.is_some() && ctype_low.starts_with("binary") {
                         // The binlog leaves zero bytes at the end out, and a query does not.
@@ -1023,6 +1030,9 @@ fn introspect_table_columns(
                         reader.check_id(&label, mysql_kind_by_name(raw_type))?;
                     }
                     if let Some(pred) = reader.as_ref().and_then(|r| r.row_predicate()) {
+                        if is_virtual && pred.columns().any(|c| c.eq_ignore_ascii_case(&cname)) {
+                            return Err(unsupported_where_virtual_generated_error(&label, &cname));
+                        }
                         if pred.value_columns().any(|c| c.eq_ignore_ascii_case(&cname)) {
                             if let Some(reason) = unsupported_where_column_type(raw_type) {
                                 return Err(unsupported_where_column_type_error(
@@ -1048,6 +1058,7 @@ fn introspect_table_columns(
                 }
                 processor.set_table_metadata(&schema, &table, cols, types, unsigned, labels);
                 processor.set_charsets(&label, charsets);
+                processor.set_virtual_columns(&label, virtual_cols);
             }
         }
     }

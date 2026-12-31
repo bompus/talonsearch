@@ -23,6 +23,35 @@ fn in_order(tables: &[FollowedTable]) -> Vec<(String, String)> {
     tables.iter().map(|t| (t.schema.clone(), t.table.clone())).collect()
 }
 
+pub(crate) fn where_id_uniqueness_problem_for_table(
+    label: &str,
+    id_col: &str,
+    table_exists: bool,
+    has_single_col_unique: bool,
+    allow_absent: bool,
+) -> Option<String> {
+    if !table_exists && allow_absent {
+        return None;
+    }
+    where_id_uniqueness_problem(label, id_col, has_single_col_unique)
+}
+
+pub(crate) fn pg_where_id_uniqueness_sql(schema: &str, table: &str, id_col: &str) -> String {
+    format!(
+        "SELECT 1 FROM pg_class c \
+         JOIN pg_namespace n ON n.oid = c.relnamespace \
+         JOIN pg_index i ON i.indrelid = c.oid \
+         JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = i.indkey[0] AND NOT a.attisdropped \
+         WHERE n.nspname = {} AND c.relname = {} \
+           AND i.indisunique AND i.indisvalid AND i.indisready AND i.indimmediate \
+           AND i.indpred IS NULL AND i.indnkeyatts = 1 \
+           AND a.attname = {} LIMIT 1",
+        db::quote_literal(schema),
+        db::quote_literal(table),
+        db::quote_literal(id_col),
+    )
+}
+
 pub(crate) fn where_id_uniqueness_problem(
     label: &str,
     id_col: &str,
@@ -501,10 +530,10 @@ impl Database {
         Ok(missing)
     }
 
-    /// Queries `(attname, attnum, atttypid, atttypmod, enum_labels)` from `pg_attribute` (and
-    /// `pg_enum` for enum / domain-over-enum / enum-array columns) for the `where` columns of
-    /// `table_oid`, verifying every requested column exists, and returns their deterministic
-    /// 16-hex signature.
+    /// Queries `(attname, attnum, atttypid, atttypmod, enum_labels)` from `pg_attribute` /
+    /// `pg_enum` plus recursive `pg_class.relfilenode` values (target table and all physical
+    /// partitions via `pg_inherits`) for the `where` columns of `table_oid`, verifying every
+    /// requested column exists, and returns their deterministic 16-hex signature.
     pub(crate) fn pg_where_signature(
         &self,
         table_label: &str,
@@ -513,15 +542,26 @@ impl Database {
     ) -> io::Result<String> {
         let list: Vec<String> = where_cols.iter().map(|c| db::quote_literal(c)).collect();
         let sql = format!(
-            "SELECT a.attname, a.attnum::text, a.atttypid::text, a.atttypmod::text, \
+            "WITH RECURSIVE tree(oid) AS (\
+                SELECT {table_oid}::oid \
+                UNION ALL \
+                SELECT i.inhrelid FROM pg_inherits i JOIN tree t ON i.inhparent = t.oid\
+             ), \
+             files AS (\
+                SELECT COALESCE(string_agg(c.oid::text || '=' || c.relfilenode::text, ',' ORDER BY c.oid), '') AS nodes \
+                FROM pg_class c JOIN tree t ON t.oid = c.oid\
+             ) \
+             SELECT a.attname, a.attnum::text, a.atttypid::text, a.atttypmod::text, \
              COALESCE((SELECT string_agg(e.oid::text || '=' || e.enumlabel, ',' ORDER BY e.enumsortorder) \
-                       FROM pg_enum e WHERE e.enumtypid IN (a.atttypid, t.typbasetype, t.typelem)), '') \
-             FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid \
+                       FROM pg_enum e WHERE e.enumtypid IN (a.atttypid, t.typbasetype, t.typelem)), ''), \
+             files.nodes \
+             FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid CROSS JOIN files \
              WHERE a.attrelid = {table_oid} AND a.attnum > 0 AND NOT a.attisdropped \
              AND a.attname IN ({}) ORDER BY a.attname",
             list.join(", ")
         );
         let mut cols = Vec::with_capacity(where_cols.len());
+        let mut relfilenodes = String::new();
         for row in self.rows(&sql)? {
             let (Some(name), Some(attnum), Some(typid), Some(typmod)) = (
                 row.first().and_then(|v| v.as_deref()),
@@ -532,18 +572,31 @@ impl Database {
                 continue;
             };
             let enum_labels = row.get(4).and_then(|v| v.as_deref()).unwrap_or_default().to_owned();
+            if relfilenodes.is_empty() {
+                row.get(5)
+                    .and_then(|v| v.as_deref())
+                    .unwrap_or_default()
+                    .clone_into(&mut relfilenodes);
+            }
             cols.push((name.to_owned(), attnum, typid, typmod, enum_labels));
         }
-        db::pg_where_col_sig_checked(table_label, where_cols, &cols)
+        db::pg_where_col_sig_checked(table_label, where_cols, &cols, &relfilenodes)
     }
 
-    /// Checks that a table with `source.where` has a single-column `PRIMARY KEY` or `UNIQUE`
-    /// index on the document ID column so excluded rows can never share a document ID with
-    /// matching rows (for example, on a composite key `(id, locale)`).
+    /// Checks that a table with `source.where` has an immediate single-column `PRIMARY KEY` or
+    /// `UNIQUE` index on the document ID column so excluded rows can never share a document ID
+    /// with matching rows (for example, on a composite key `(id, locale)` or a deferred unique
+    /// constraint).
+    ///
+    /// When `allow_absent_mysql_table` is `true` (resuming a MySQL follower from an existing
+    /// binlog checkpoint), a table currently absent from `INFORMATION_SCHEMA.TABLES` (e.g.,
+    /// renamed away while offline) is allowed so the follower can consume the saved DDL event and
+    /// clear the moved-away index.
     pub(crate) fn non_unique_where_id(
         &self,
         src: &Source,
         id_col: &str,
+        allow_absent_mysql_table: bool,
     ) -> io::Result<Option<String>> {
         if src.where_.is_none() {
             return Ok(None);
@@ -553,20 +606,22 @@ impl Database {
         };
         let (schema, table) = self.table_parts(table_name)?;
         let label = format!("{schema}.{table}");
-        let sql = match self {
-            Self::Pg(_) => format!(
-                "SELECT 1 FROM pg_class c \
-                 JOIN pg_namespace n ON n.oid = c.relnamespace \
-                 JOIN pg_index i ON i.indrelid = c.oid \
-                 JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = i.indkey[0] AND NOT a.attisdropped \
-                 WHERE n.nspname = {} AND c.relname = {} \
-                   AND i.indisunique AND i.indisvalid AND i.indisready \
-                   AND i.indpred IS NULL AND i.indnkeyatts = 1 \
-                   AND a.attname = {} LIMIT 1",
+        if allow_absent_mysql_table && matches!(self, Self::Mysql(_)) {
+            let exists_sql = format!(
+                "SELECT 1 FROM INFORMATION_SCHEMA.TABLES \
+                 WHERE TABLE_SCHEMA = {} AND TABLE_NAME = {} LIMIT 1",
                 db::quote_literal(&schema),
                 db::quote_literal(&table),
-                db::quote_literal(id_col),
-            ),
+            );
+            let table_exists = !self.rows(&exists_sql)?.is_empty();
+            if !table_exists {
+                return Ok(where_id_uniqueness_problem_for_table(
+                    &label, id_col, false, false, true,
+                ));
+            }
+        }
+        let sql = match self {
+            Self::Pg(_) => pg_where_id_uniqueness_sql(&schema, &table, id_col),
             Self::Mysql(_) => format!(
                 "SELECT INDEX_NAME FROM INFORMATION_SCHEMA.STATISTICS \
                  WHERE TABLE_SCHEMA = {} AND TABLE_NAME = {} AND NON_UNIQUE = 0 \
@@ -581,7 +636,7 @@ impl Database {
             ),
         };
         let has_unique = !self.rows(&sql)?.is_empty();
-        Ok(where_id_uniqueness_problem(&label, id_col, has_unique))
+        Ok(where_id_uniqueness_problem_for_table(&label, id_col, true, has_unique, false))
     }
 
     /// Reads column names and kinds for a table or view from catalog metadata, so empty tables
@@ -637,22 +692,21 @@ impl Database {
         }
     }
 
-    /// On MySQL/MariaDB, `source.where` value predicates on live tables require UTF-8 or ASCII
-    /// character sets (`utf8mb4`, `utf8mb3`, `utf8`, or `ascii`) and cannot target
-    /// `BINARY`/`VARBINARY`/`BLOB` or `ZEROFILL` columns whose SQL text formatting differs from
-    /// binlog decoding.
+    /// On MySQL/MariaDB, live `source.where` predicates cannot target `VIRTUAL GENERATED` columns
+    /// (including `exists`), and value predicates require UTF-8 or ASCII character sets (`utf8mb4`,
+    /// `utf8mb3`, `utf8`, or `ascii`) and cannot target `BINARY`/`VARBINARY`/`BLOB`, `ZEROFILL`,
+    /// `FLOAT`/`DOUBLE`/`REAL`, or `YEAR` columns whose SQL text formatting can differ from binlog
+    /// decoding.
     pub(crate) fn unsupported_mysql_where_columns(&self, src: &Source) -> io::Result<Vec<String>> {
         let Self::Mysql(_) = self else { return Ok(Vec::new()) };
         let (Some(table_name), Some(pred)) = (&src.table, &src.where_) else {
             return Ok(Vec::new());
         };
+        let all_cols: Vec<&str> = pred.columns().collect();
         let value_cols: Vec<&str> = pred.value_columns().collect();
-        if value_cols.is_empty() {
-            return Ok(Vec::new());
-        }
         let (schema, table) = self.table_parts(table_name)?;
         let sql = format!(
-            "SELECT COLUMN_NAME, COLUMN_TYPE, CHARACTER_SET_NAME FROM INFORMATION_SCHEMA.COLUMNS \
+            "SELECT COLUMN_NAME, COLUMN_TYPE, CHARACTER_SET_NAME, EXTRA FROM INFORMATION_SCHEMA.COLUMNS \
              WHERE TABLE_SCHEMA = {} AND TABLE_NAME = {}",
             db::quote_literal(&schema),
             db::quote_literal(&table)
@@ -660,6 +714,17 @@ impl Database {
         let mut problems = Vec::new();
         for row in self.rows(&sql)? {
             let Some(col) = row.first().and_then(|v| v.as_deref()) else { continue };
+            if !all_cols.iter().any(|c| c.eq_ignore_ascii_case(col)) {
+                continue;
+            }
+            if let Some(extra) = row.get(3).and_then(|v| v.as_deref()) {
+                if talonsearch_mysql_cdc::is_virtual_generated_extra(extra) {
+                    problems.push(format!(
+                        "{schema}.{table}: `where.{col}` targets a MySQL VIRTUAL GENERATED column, whose values may be omitted from binlog row images; materialize it as STORED GENERATED or set `every` to poll instead"
+                    ));
+                    continue;
+                }
+            }
             if !value_cols.iter().any(|c| c.eq_ignore_ascii_case(col)) {
                 continue;
             }
@@ -696,7 +761,7 @@ impl Database {
         problems.extend(published.problems.iter().cloned());
         problems.extend(self.wrong_slot(src)?);
         problems.extend(self.unsupported_mysql_where_columns(src)?);
-        problems.extend(self.non_unique_where_id(src, mapper.id_name())?);
+        problems.extend(self.non_unique_where_id(src, mapper.id_name(), false)?);
         let tables: Vec<FollowedTable> = self
             .needs(src)?
             .into_iter()
@@ -1291,12 +1356,97 @@ mod tests {
 
         assert!(run_check(&[]).0.is_ok());
 
-        // Single-column uniqueness validation for `source.where` rejects composite keys.
+        // Single-column immediate uniqueness validation for `source.where` rejects composite keys
+        // and deferred constraints (`indimmediate`), and permits an absent/renamed MySQL table
+        // ONLY when resuming from a saved binlog checkpoint.
         assert!(where_id_uniqueness_problem("public.items", "id", true).is_none());
         let uniq_err = where_id_uniqueness_problem("public.items", "id", false).unwrap();
         assert!(
             uniq_err.contains("single-column PRIMARY KEY or UNIQUE index on `id`"),
             "{uniq_err}"
         );
+        let pg_uniq_sql = pg_where_id_uniqueness_sql("public", "items", "id");
+        assert!(pg_uniq_sql.contains("AND i.indimmediate"), "{pg_uniq_sql}");
+        assert!(pg_uniq_sql.contains("AND i.indnkeyatts = 1"), "{pg_uniq_sql}");
+        assert!(
+            where_id_uniqueness_problem_for_table("app.items", "id", false, false, true).is_none(),
+            "absent renamed-away MySQL table with resumable checkpoint must proceed so apply_ddl clears it"
+        );
+        assert!(
+            where_id_uniqueness_problem_for_table("app.items", "id", false, false, false).is_some(),
+            "absent table without resumable checkpoint must fail"
+        );
+        assert!(
+            where_id_uniqueness_problem_for_table("app.items", "id", true, false, true).is_some(),
+            "present table without unique doc ID must fail even when resuming"
+        );
+
+        // Polled (`every`) and manual `sync` (`read_docs`) also enforce `non_unique_where_id`
+        // before sampling or writing (using the same mock PostgreSQL extended-query server).
+        {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let seen_poll = Arc::new(Mutex::new(Vec::<String>::new()));
+            let seen_srv = Arc::clone(&seen_poll);
+            let server = std::thread::spawn(move || {
+                for mut s in listener.incoming().map(Result::unwrap) {
+                    let mut len_buf = [0u8; 4];
+                    if s.read_exact(&mut len_buf).is_err() {
+                        break;
+                    }
+                    s.read_exact(&mut vec![0u8; (u32::from_be_bytes(len_buf) as usize) - 4])
+                        .unwrap();
+                    s.write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I").unwrap();
+                    let (mut hdr, mut parsed_sql) = ([0u8; 5], String::new());
+                    while s.read_exact(&mut hdr).is_ok() {
+                        let len = u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+                        let mut body = vec![0u8; len.saturating_sub(4)];
+                        s.read_exact(&mut body).unwrap();
+                        match hdr[0] {
+                            b'X' => break,
+                            b'Q' => s.write_all(b"Z\0\0\0\x05I").unwrap(),
+                            b'P' => {
+                                let rest = body.strip_prefix(&[0]).unwrap_or(&body);
+                                let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
+                                parsed_sql = String::from_utf8_lossy(&rest[..end]).into_owned();
+                            }
+                            b'S' => {
+                                let sql = std::mem::take(&mut parsed_sql);
+                                if sql == "SELECT '__done__'" {
+                                    s.write_all(b"Z\0\0\0\x05I").unwrap();
+                                    return;
+                                }
+                                seen_srv.lock().unwrap().push(sql);
+                                // Return 0 rows for both `is_view` and `indisunique`: base table
+                                // without an immediate single-column unique index on `id`.
+                                s.write_all(
+                                    b"1\0\0\0\x042\0\0\0\x04n\0\0\0\x04C\0\0\0\rSELECT 0\0Z\0\0\0\x05I",
+                                )
+                                .unwrap();
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            });
+            let url = format!("postgres://repl@127.0.0.1:{port}/app?sslmode=disable");
+            let db = Database::connect_info(&url).unwrap();
+            let src: Source = serde_json::from_str(&format!(
+                r#"{{"url": "{url}", "table": "items", "every": "5m", "where": {{"published": true}}}}"#
+            ))
+            .unwrap();
+            let schema: talonsearch_core::IndexSchema =
+                serde_json::from_value(json!({ "fields": { "title": "title" } })).unwrap();
+            let mapper = Arc::new(DocMapper::new(&schema));
+            let err = db.read_docs(&src, &mapper, Some(5), |_| Ok(())).unwrap_err().to_string();
+            let _ = db.rows("SELECT '__done__'");
+            server.join().unwrap();
+            assert!(err.contains("single-column PRIMARY KEY or UNIQUE index on `id`"), "{err}");
+            let queries = seen_poll.lock().unwrap();
+            assert!(
+                queries.iter().any(|q| q.contains("AND i.indimmediate")),
+                "polled read_docs must run immediate single-column uniqueness check: {queries:?}"
+            );
+        }
     }
 }

@@ -98,6 +98,22 @@ pub fn unsupported_where_column_type(column_type: &str) -> Option<&'static str> 
     None
 }
 
+/// Returns `true` when MySQL/MariaDB `INFORMATION_SCHEMA.COLUMNS.EXTRA` marks a `VIRTUAL
+/// GENERATED` column (whose value may be omitted from binlog row images even under
+/// `binlog_row_image=FULL`).
+pub fn is_virtual_generated_extra(extra: &str) -> bool {
+    extra.to_ascii_lowercase().contains("virtual generated")
+}
+
+pub(crate) fn unsupported_where_virtual_generated_error(label: &str, col: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "{label}: `where.{col}` targets a MySQL VIRTUAL GENERATED column, whose values may be omitted from binlog row images; materialize it as STORED GENERATED or set `every` to poll instead"
+        ),
+    )
+}
+
 pub(crate) fn unsupported_where_charset_error(label: &str, col: &str, charset: &str) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
@@ -216,6 +232,8 @@ pub struct MysqlCdcProcessor {
     table_types: FxHashMap<String, Vec<(String, &'static [u8])>>,
     /// The character set of each text column of a table, by its name in small letters.
     charsets: FxHashMap<String, FxHashMap<String, String>>,
+    /// Lowercased `VIRTUAL GENERATED` column names per table (`schema.table`).
+    virtual_cols: FxHashMap<String, FxHashSet<String>>,
     /// Prepared XA transactions that change no followed table.
     prepared: FxHashSet<String>,
     /// Tables that were dropped since their columns were read.
@@ -268,6 +286,7 @@ impl MysqlCdcProcessor {
             table_columns: FxHashMap::default(),
             table_types: FxHashMap::default(),
             charsets: FxHashMap::default(),
+            virtual_cols: FxHashMap::default(),
             prepared: FxHashSet::default(),
             gone: FxHashSet::default(),
             resolved: FxHashMap::default(),
@@ -399,6 +418,17 @@ impl MysqlCdcProcessor {
             .map(|(col, cs)| (col.to_lowercase(), cs.to_ascii_lowercase()))
             .collect();
         self.charsets.insert(key.to_owned(), map);
+    }
+
+    pub(crate) fn set_virtual_columns(&mut self, key: &str, virtual_cols: Vec<String>) {
+        if virtual_cols.is_empty() {
+            self.virtual_cols.remove(key);
+        } else {
+            self.virtual_cols.insert(
+                key.to_owned(),
+                virtual_cols.into_iter().map(|c| c.to_ascii_lowercase()).collect(),
+            );
+        }
     }
 
     /// Goes on from this position, and saves it.
@@ -662,6 +692,7 @@ impl MysqlCdcProcessor {
         self.table_columns.remove(key);
         self.table_types.remove(key);
         self.charsets.remove(key);
+        self.virtual_cols.remove(key);
     }
 
     /// The binlog has no rows for what these statements do to a table.
@@ -849,6 +880,13 @@ impl MysqlCdcProcessor {
             return Ok(());
         };
         if let Some(pred) = reader.row_predicate() {
+            if let Some(vcols) = self.virtual_cols.get(&key) {
+                for col in pred.columns() {
+                    if vcols.contains(&col.to_ascii_lowercase()) {
+                        return Err(unsupported_where_virtual_generated_error(&key, col));
+                    }
+                }
+            }
             if let (Some(col_names), Some(col_types)) =
                 (self.table_columns.get(&key), self.table_types.get(&key))
             {
@@ -1649,13 +1687,15 @@ mod tests {
             .to_string();
         assert!(err.contains("latin1") && err.contains("UTF-8 or ASCII"), "{err}");
 
-        // UTF-8 (`utf8mb4`) passes, and any ALTER TABLE (charset, collation, MODIFY, CHANGE,
-        // DROP/ADD column) triggers READ_AGAIN for both value and `exists`-only predicates.
+        // UTF-8 (`utf8mb4`) passes, and any ALTER TABLE or DROP/CREATE INDEX triggers READ_AGAIN
+        // for both value and `exists`-only predicates.
         for ddl_sql in [
             "ALTER TABLE places CONVERT TO CHARACTER SET latin1",
             "ALTER TABLE places MODIFY label VARCHAR(32) COLLATE latin1_bin",
             "ALTER TABLE places CHANGE label label BINARY(4)",
             "ALTER TABLE places DROP COLUMN published, ADD COLUMN published TINYINT NOT NULL DEFAULT 0",
+            "DROP INDEX idx_places_id ON places",
+            "CREATE UNIQUE INDEX idx_places_id ON places (id)",
         ] {
             let mut proc_utf8 =
                 MysqlCdcProcessor::new_multi(vec![(map.clone(), Arc::clone(&engine))], None)
@@ -1755,11 +1795,38 @@ mod tests {
             assert!(err.contains(want), "{col_type}: {err}");
         }
 
-        // Exact numeric types remain allowed for value predicates.
+        // Exact numeric types and STORED GENERATED columns remain allowed; VIRTUAL GENERATED
+        // columns are rejected for BOTH value and `exists`-only predicates.
         assert_eq!(unsupported_where_column_type("int"), None);
         assert_eq!(unsupported_where_column_type("bigint unsigned"), None);
         assert_eq!(unsupported_where_column_type("decimal(12,2)"), None);
         assert_eq!(unsupported_where_column_type("numeric(20,6)"), None);
+        assert!(is_virtual_generated_extra("VIRTUAL GENERATED"));
+        assert!(!is_virtual_generated_extra("STORED GENERATED"));
+        assert!(!is_virtual_generated_extra(""));
+
+        for pred_json in [
+            serde_json::json!({"label": "active"}),
+            serde_json::json!({"label": {"exists": true}}),
+            serde_json::json!({"label": {"exists": false}}),
+        ] {
+            let vmap = TableMapping {
+                schema: "app".into(),
+                table: "places".into(),
+                soft_delete_col: None,
+                row_predicate: Some(RowPredicate::from_json(&pred_json).unwrap()),
+            };
+            let mut pv =
+                MysqlCdcProcessor::new_multi(vec![(vmap, Arc::clone(&engine))], None).unwrap();
+            pv.set_virtual_columns("app.places", vec!["label".into()]);
+            pv.apply_raw_event(&rotate_frame("mysql-bin.000001", 4, 0)).unwrap();
+            pv.apply_raw_event(&fde_crc32_frame()).unwrap();
+            let err = pv
+                .apply_raw_event(&table_map_frame(60, "app", "places", &cols, 200))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("VIRTUAL GENERATED"), "{pred_json}: {err}");
+        }
 
         // `exists`-only predicates remain allowed on non-UTF-8, BINARY, ZEROFILL, FLOAT/DOUBLE/REAL,
         // and YEAR columns, and ALTER TABLE DROP/ADD still triggers READ_AGAIN for them.
