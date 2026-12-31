@@ -3890,6 +3890,12 @@ impl MmapSegment {
         ((tenant, own.unwrap_or(place), ext_id), 0)
     }
 
+    /// Returns already-loaded roaring bitmaps without decompressing `roaring.bin` on cold segments.
+    #[inline]
+    pub(crate) fn roaring_if_loaded(&self) -> Option<&RoaringMaps> {
+        self.roaring_lazy.get()
+    }
+
     /// Whether precomputed `SortRuns` are already cached on this segment (giving O(log runs)
     /// customer lookup with zero extra allocation).
     #[inline]

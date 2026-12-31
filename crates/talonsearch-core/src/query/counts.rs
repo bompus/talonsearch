@@ -282,6 +282,11 @@ impl<'a> Gathered<'a> {
     }
 
     #[inline]
+    pub(super) fn max_matches(&self) -> u64 {
+        self.group_budget.map_or(u64::MAX, GroupBudget::remaining)
+    }
+
+    #[inline]
     pub(super) fn cap_limit(&self, fetch_limit: usize) -> usize {
         self.group_budget.map_or(fetch_limit, |b| fetch_limit.min(b.remaining_cap()))
     }

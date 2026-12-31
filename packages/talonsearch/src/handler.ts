@@ -585,15 +585,13 @@ export function createTalonHandler(
         if (!filterFields.has("facets")) {
           shared.facets = parseFacets(listParam(params.get("facets")), facetFields);
         }
-        if (!filterFields.has("group_by")) {
-          const rawGroupBy = params.get("group_by");
-          const rawGroupLimit = filterFields.has("group_limit") ? null : params.get("group_limit");
-          shared.group_by = parseGroupBy(
-            rawGroupBy === "" ? undefined : rawGroupBy,
-            rawGroupLimit === "" ? null : rawGroupLimit,
-            groupFields,
-          );
-        }
+        const rawGroupBy = filterFields.has("group_by") ? null : params.get("group_by");
+        const rawGroupLimit = filterFields.has("group_limit") ? null : params.get("group_limit");
+        shared.group_by = parseGroupBy(
+          rawGroupBy === null || rawGroupBy === "" ? undefined : rawGroupBy,
+          rawGroupLimit === "" ? null : rawGroupLimit,
+          groupFields,
+        );
         if (!filterFields.has("default_operator")) {
           shared.default_operator = parseDefaultOperator(params.get("default_operator"));
         }

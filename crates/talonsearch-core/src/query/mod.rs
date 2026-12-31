@@ -60,9 +60,8 @@ use crate::codec::{
 use crate::combined::simplified_with;
 use crate::dict::TermMeta;
 use crate::doc::{
-    DocInput, FacetCounts, FieldMask, FieldWeights, FilterSpec, GroupBy, GroupField, QueryKind,
-    ScoreExplain, SearchHit, SearchRequest, SearchResponse, SimilarWords, SortBy, TermExplain,
-    MAX_SEARCH_LIMIT,
+    DocInput, FacetCounts, FieldMask, FieldWeights, FilterSpec, GroupBy, QueryKind, ScoreExplain,
+    SearchHit, SearchRequest, SearchResponse, SimilarWords, SortBy, TermExplain, MAX_SEARCH_LIMIT,
 };
 use crate::keyed::{KeyedMap, KeyedSet, KeyedState};
 use crate::memtable::{bm25f_weighted_score, CanonicalKey, L0Counts, L0Exclude, L0Hit, L0Memtable};
@@ -335,7 +334,7 @@ fn run_segments_scored(
             .map(|(seg_idx, (seg, ts))| {
                 let live = can_share_threshold.then_some(&best);
                 let ticks = Ticks::new(clock);
-                let start = Cutoff { at_start: 0.0, live, ticks: &ticks };
+                let start = Cutoff { at_start: 0.0, live, ticks: &ticks, max_matches: u64::MAX };
                 let mut seg_hits = Vec::new();
                 let (seg_total, seg_facets) =
                     clock.thread(|| run_one(seg_idx, seg, ts, start, fetch_limit, &mut seg_hits));
@@ -370,7 +369,12 @@ fn run_segments_scored(
                 seg_idx,
                 seg,
                 ts,
-                Cutoff { at_start: 0.0, live: None, ticks: &ticks },
+                Cutoff {
+                    at_start: 0.0,
+                    live: None,
+                    ticks: &ticks,
+                    max_matches: budget.remaining(),
+                },
                 seg_limit,
                 all_hits,
             );
@@ -399,7 +403,7 @@ fn run_segments_scored(
             seg_idx,
             seg,
             ts,
-            Cutoff { at_start, live: None, ticks: &ticks },
+            Cutoff { at_start, live: None, ticks: &ticks, max_matches: u64::MAX },
             fetch_limit,
             all_hits,
         );
@@ -651,22 +655,7 @@ impl<'a> Part<'a> {
     /// when `after` is from a hit of another kind of search.
     fn check_filter(&self, req: &SearchRequest) -> io::Result<()> {
         let by_year = matches!(req.sort_by, SortBy::YearDesc | SortBy::YearAsc);
-        if req.filter.is_empty()
-            && !req.need_facets
-            && !by_year
-            && req.after.is_empty()
-            && req.group_by.is_none()
-        {
-            return Ok(());
-        }
-        let by_customer_group =
-            matches!(req.group_by.as_deref(), Some(GroupBy { field: GroupField::Customer(_), .. }));
-        if req.filter.is_empty()
-            && !req.need_facets
-            && !by_year
-            && req.after.is_empty()
-            && !by_customer_group
-        {
+        if req.filter.is_empty() && !req.need_facets && !by_year && req.after.is_empty() {
             return Ok(());
         }
         let has_index = matches!(req.after.last(), Some(After::Index(_)));
@@ -683,7 +672,7 @@ impl<'a> Part<'a> {
         }
         #[cfg(not(target_family = "wasm"))]
         self.segments.iter().try_for_each(|s| {
-            if req.need_facets || by_year || by_customer_group {
+            if req.need_facets || by_year {
                 s.check_roaring()?;
             }
             s.check_filter(&req.filter)
@@ -1602,6 +1591,7 @@ fn rank_budgeted(
                                 filter_range,
                                 ts,
                                 seg_limit,
+                                start.max_matches,
                                 start.ticks,
                                 facet_bm_out,
                             )
@@ -1777,6 +1767,7 @@ fn rank_budgeted(
 
             if !l0_empty && !flat_stems.is_empty() && !merged_facets.group_exceeded() {
                 let l0_limit = merged_facets.cap_limit(fetch_limit);
+                let l0_max = merged_facets.max_matches();
                 let mut l0_fc = merged_facets.for_memory();
                 let (l0_hits, l0_total) = if let Some(groups) = &groups {
                     l0.search_synonym_and(
@@ -1791,6 +1782,7 @@ fn rank_budgeted(
                         total_corpus_docs,
                         req.sort_by,
                         l0_limit,
+                        l0_max,
                         l0_fc.as_mut(),
                         typed_words.as_ref(),
                     )
@@ -1808,6 +1800,7 @@ fn rank_budgeted(
                         total_corpus_docs,
                         req.sort_by,
                         l0_limit,
+                        l0_max,
                         l0_fc.as_mut(),
                         typed_words.as_ref(),
                     )
@@ -1888,6 +1881,7 @@ fn rank_budgeted(
             );
             if !l0_empty && !merged_facets.group_exceeded() {
                 let l0_limit = merged_facets.cap_limit(fetch_limit);
+                let l0_max = merged_facets.max_matches();
                 let mut l0_fc = merged_facets.for_memory();
                 let (l0_hits, l0_total) = combined::search_memory(
                     l0,
@@ -1897,6 +1891,7 @@ fn rank_budgeted(
                     l0_exclude,
                     sort_by,
                     l0_limit,
+                    l0_max,
                     l0_fc.as_mut(),
                 );
                 total_hits += l0_total;
@@ -1978,6 +1973,7 @@ fn rank_budgeted(
 
                 if !l0_empty && !merged_facets.group_exceeded() {
                     let l0_limit = merged_facets.cap_limit(fetch_limit);
+                    let l0_max = merged_facets.max_matches();
                     let mut l0_fc = merged_facets.for_memory();
                     let (l0_hits, l0_total) = l0.search_phrase(
                         clock,
@@ -1991,6 +1987,7 @@ fn rank_budgeted(
                         total_corpus_docs,
                         req.sort_by,
                         l0_limit,
+                        l0_max,
                         l0_fc.as_mut(),
                     );
                     total_hits += l0_total;
@@ -2182,6 +2179,7 @@ fn rank_budgeted(
                         filter_range,
                         ts,
                         seg_limit,
+                        start.max_matches,
                         facet_bm_out,
                         start.ticks,
                     )
@@ -2189,6 +2187,7 @@ fn rank_budgeted(
             );
             if !l0_empty && !merged_facets.group_exceeded() {
                 let l0_limit = merged_facets.cap_limit(fetch_limit);
+                let l0_max = merged_facets.max_matches();
                 let mut l0_fc = merged_facets.for_memory();
                 let (l0_hits, l0_total) = l0.search_match_all(
                     clock,
@@ -2196,6 +2195,7 @@ fn rank_budgeted(
                     l0_exclude,
                     req.sort_by,
                     l0_limit,
+                    l0_max,
                     l0_fc.as_mut(),
                 );
                 total_hits += l0_total;
@@ -2883,7 +2883,7 @@ fn execute_single_term_fast(
             filter_range,
             active_ts,
             limit,
-            Cutoff { at_start: 0.0, live: None, ticks: &Ticks::new(clock) },
+            Cutoff { at_start: 0.0, live: None, ticks: &Ticks::new(clock), max_matches: u64::MAX },
             req.need_exact_total,
             false,
             req.need_facets.then_some(&mut matched_bitmap_for_facets),
@@ -3095,6 +3095,7 @@ fn execute_expanded_multi(
         expanded.filter(|e| !e.memory_stems.is_empty() && !merged_facets.group_exceeded())
     {
         let l0_limit = merged_facets.cap_limit(fetch_limit);
+        let l0_max = merged_facets.max_matches();
         let mut l0_fc = merged_facets.for_memory();
         let (l0_hits, l0_total) = l0.search_terms(
             clock,
@@ -3109,6 +3110,7 @@ fn execute_expanded_multi(
             total_corpus_docs,
             sort_by,
             l0_limit,
+            l0_max,
             l0_fc.as_mut(),
             None,
         );
@@ -3242,6 +3244,7 @@ fn execute_infix_and_multi(
                 filter_range,
                 ts,
                 seg_limit,
+                start.max_matches,
                 start.ticks,
                 facet_bm_out,
             )
@@ -3252,6 +3255,7 @@ fn execute_infix_and_multi(
         expanded.filter(|e| !e.memory_stems.is_empty() && !merged_facets.group_exceeded())
     {
         let l0_limit = merged_facets.cap_limit(fetch_limit);
+        let l0_max = merged_facets.max_matches();
         let mut l0_fc = merged_facets.for_memory();
         let (l0_hits, l0_total) = l0.search_synonym_and(
             clock,
@@ -3265,6 +3269,7 @@ fn execute_infix_and_multi(
             total_corpus_docs,
             sort_by,
             l0_limit,
+            l0_max,
             l0_fc.as_mut(),
             None,
         );

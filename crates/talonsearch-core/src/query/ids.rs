@@ -868,6 +868,7 @@ fn in_memory(
             1,
             order,
             all,
+            u64::MAX,
             None,
             None,
         )
@@ -876,9 +877,11 @@ fn in_memory(
     let hits: Vec<L0Hit> = match wanted {
         Wanted::Nothing => Vec::new(),
         Wanted::Planned(plan) => {
-            search_memory(l0, clock, plan, filter, excluded, order, all, None).0
+            search_memory(l0, clock, plan, filter, excluded, order, all, u64::MAX, None).0
         }
-        Wanted::Everything => l0.search_match_all(clock, filter, excluded, order, all, None).0,
+        Wanted::Everything => {
+            l0.search_match_all(clock, filter, excluded, order, all, u64::MAX, None).0
+        }
         Wanted::Phrase(stems, slop) => {
             let idfs = vec![1.0; stems.len()];
             l0.search_phrase(
@@ -893,6 +896,7 @@ fn in_memory(
                 1,
                 order,
                 all,
+                u64::MAX,
                 None,
             )
             .0
@@ -926,7 +930,7 @@ fn matching_docs(
     excluded: &[String],
 ) -> RoaringBitmap {
     let ticks = &Ticks::new(clock);
-    let open = Cutoff { at_start: 0.0, live: None, ticks };
+    let open = Cutoff { at_start: 0.0, live: None, ticks, max_matches: u64::MAX };
     let filter = resolve_filter_cached(seg, &req.filter, ticks);
     let (mut allowed, mut range, mut also_dead) = (None, None, None);
     match &filter {

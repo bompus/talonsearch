@@ -164,51 +164,68 @@ impl CustomerLookup {
         doc: u32,
         remaining_runs: &mut usize,
         ticks: &Ticks<'_>,
-    ) -> u32 {
+    ) -> io::Result<u32> {
         match self {
-            Self::One(t) => *t,
-            Self::Runs(runs) => Self::find_in_runs(runs, doc),
-            Self::Direct => seg.customer_of_internal_id(doc, ticks),
+            Self::One(t) => Ok(*t),
+            Self::Runs(runs) => Ok(Self::find_in_runs(runs, doc)),
+            Self::Direct => Ok(seg.customer_of_internal_id(doc, ticks)),
             Self::Sparse(hits) => {
                 *hits += 1;
                 if *hits >= BUILD_CUSTOMER_RUNS_AFTER {
+                    // Only load/validate `roaring.bin` once a segment proves dense.
+                    seg.check_roaring()?;
                     let tenants = &seg.roaring().tenants;
+                    if tenants.is_empty() {
+                        *self = Self::One(0);
+                        return Ok(0);
+                    }
+                    if tenants.len() == 1 {
+                        let (&t, _) = tenants.iter().next().unwrap();
+                        *self = Self::One(t);
+                        return Ok(t);
+                    }
                     if let Some(runs) = Self::try_build_runs(tenants, remaining_runs, ticks) {
                         let tenant = Self::find_in_runs(&runs, doc);
                         *self = Self::Runs(runs);
-                        return tenant;
+                        return Ok(tenant);
                     }
                     *self = Self::Direct;
                 }
-                seg.customer_of_internal_id(doc, ticks)
+                Ok(seg.customer_of_internal_id(doc, ticks))
             }
             Self::Unloaded => {
                 if seg.has_sort_runs() {
                     *self = Self::Direct;
-                    return seg.customer_of_internal_id(doc, ticks);
+                    return Ok(seg.customer_of_internal_id(doc, ticks));
                 }
-                let tenants = &seg.roaring().tenants;
+                // On cold segments (`roaring_lazy` not initialized), stay in `Sparse` and read the
+                // stored customer directly without loading or decompressing `roaring.bin`.
+                let Some(maps) = seg.roaring_if_loaded() else {
+                    *self = Self::Sparse(1);
+                    return Ok(seg.customer_of_internal_id(doc, ticks));
+                };
+                let tenants = &maps.tenants;
                 if tenants.is_empty() {
                     *self = Self::One(0);
-                    return 0;
+                    return Ok(0);
                 }
                 if tenants.len() == 1 {
                     let (&t, _) = tenants.iter().next().unwrap();
                     *self = Self::One(t);
-                    return t;
+                    return Ok(t);
                 }
                 if tenants.len() <= SMALL_CUSTOMER_SEG {
                     if let Some(runs) = Self::try_build_runs(tenants, remaining_runs, ticks) {
                         let tenant = Self::find_in_runs(&runs, doc);
                         *self = Self::Runs(runs);
-                        return tenant;
+                        return Ok(tenant);
                     }
                     *self = Self::Direct;
-                    return seg.customer_of_internal_id(doc, ticks);
+                    return Ok(seg.customer_of_internal_id(doc, ticks));
                 }
                 *self =
                     if tenants.len() > *remaining_runs { Self::Direct } else { Self::Sparse(1) };
-                seg.customer_of_internal_id(doc, ticks)
+                Ok(seg.customer_of_internal_id(doc, ticks))
             }
         }
     }
@@ -316,7 +333,7 @@ impl<'a> GroupResolver<'a> {
                     hit.internal_doc,
                     &mut self.remaining_customer_runs,
                     &self.ticks,
-                );
+                )?;
                 state.push_customer(part_idx, hit, tenant);
                 Ok(())
             }
@@ -1015,6 +1032,141 @@ mod tests {
         assert_eq!(small.total_hits, 16);
         assert_eq!(small.groups.as_deref().unwrap()[0].group_total, 20);
         assert!(super::LAST_CUSTOMER_RUNS.get() <= 16);
+
+        // Freshly reopened high-cardinality segments stay cold (`roaring_lazy` uninitialized) for
+        // both 0-match and sparse 1-hit/segment customer-grouped queries.
+        drop(eng);
+        let cold = TalonEngine::open(&dir.join("high")).unwrap();
+        assert!(cold.snap.load().segments().iter().all(|s| s.roaring_if_loaded().is_none()));
+
+        let zero_req =
+            parse(&cold, json!({ "q": "no_such_term_xyz", "group_by": "customer", "limit": 10 }));
+        assert_eq!(cold.search(&zero_req).unwrap().total_hits, 0);
+        assert!(
+            cold.snap.load().segments().iter().all(|s| s.roaring_if_loaded().is_none()),
+            "0-match customer-grouped query must not initialize roaring_lazy on cold segments"
+        );
+
+        let cold_sparse = cold.search(&sparse_req).unwrap();
+        assert_eq!(cold_sparse.total_hits, 1);
+        assert_eq!(cold_sparse.groups.as_deref().unwrap()[0].group_total, 4);
+        assert_eq!(super::LAST_CUSTOMER_RUNS.get(), 0);
+        assert!(
+            cold.snap.load().segments().iter().all(|s| s.roaring_if_loaded().is_none()),
+            "1-hit/segment customer-grouped query must not initialize roaring_lazy on cold segments"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn grouped_candidate_cap_stops_collectors_before_buffering_excess_matches() {
+        let dir = std::env::temp_dir().join(format!(
+            "talon_group_hw_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cap = MOST_GROUP_CANDIDATES as u64;
+        let parse = |eng: &TalonEngine, body: Value| {
+            serde_json::from_value::<SearchBody>(body)
+                .unwrap()
+                .into_search_request(eng.mapper())
+                .unwrap()
+        };
+
+        // 1. Sorted L0 match-all: cap - 1 and cap succeed; cap + 1 and 2 * cap fail with
+        // InvalidInput without pushing past `cap` entries into L0 slots or Page buffers.
+        let l0_eng = TalonEngine::create_empty(&dir.join("l0"), schema_cap()).unwrap();
+        let seed_range = |eng: &TalonEngine, start: u64, count: u64| {
+            let docs: Vec<Value> = (start..start + count)
+                .map(|id| {
+                    json!({
+                        "id": id,
+                        "page_url": format!("/g/{}", id % 10),
+                        "priority": id,
+                        "title": "alpha beta gamma",
+                        "body": "alpha beta gamma"
+                    })
+                })
+                .collect();
+            let raw = serde_json::to_vec(&docs).unwrap();
+            eng.upsert(eng.mapper().parse_docs(&raw).unwrap()).unwrap();
+        };
+        let l0_req = parse(
+            &l0_eng,
+            json!({
+                "query": { "kind": "match_all" },
+                "sort": ["priority"],
+                "group_by": "page_url",
+                "limit": 5
+            }),
+        );
+        seed_range(&l0_eng, 1, cap - 1);
+        assert_eq!(l0_eng.search(&l0_req).unwrap().total_hits, 10);
+
+        seed_range(&l0_eng, cap, 1);
+        assert_eq!(l0_eng.search(&l0_req).unwrap().total_hits, 10);
+
+        seed_range(&l0_eng, cap + 1, 1);
+        crate::memtable::reset_l0_high_water();
+        let err = l0_eng.search(&l0_req).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(is_search_too_large(&err), "{err}");
+        let (slots_hw, page_hw) = crate::memtable::l0_high_water();
+        assert!(slots_hw <= MOST_GROUP_CANDIDATES, "L0 slots buffered {slots_hw} > {cap}");
+        assert!(page_hw <= MOST_GROUP_CANDIDATES, "L0 page buffered {page_hw} > {cap}");
+
+        // Much larger input (2 * cap): high-water mark stays strictly <= cap.
+        seed_range(&l0_eng, cap + 2, cap);
+        crate::memtable::reset_l0_high_water();
+        let err = l0_eng.search(&l0_req).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(is_search_too_large(&err), "{err}");
+        let (slots_hw, page_hw) = crate::memtable::l0_high_water();
+        assert!(slots_hw <= MOST_GROUP_CANDIDATES, "L0 slots buffered {slots_hw} > {cap}");
+        assert!(page_hw <= MOST_GROUP_CANDIDATES, "L0 page buffered {page_hw} > {cap}");
+
+        // 2. Flushed 3-term proximity query (`search_and_boosted` `found` buffer): cap - 1 and cap
+        // succeed; cap + 1 and 2 * cap return InvalidInput without buffering beyond `cap` entries.
+        let prox_req_of = |eng: &TalonEngine| {
+            parse(
+                eng,
+                json!({
+                    "q": "alpha beta gamma",
+                    "default_operator": "and",
+                    "enable_proximity_boost": true,
+                    "group_by": "page_url",
+                    "limit": 5
+                }),
+            )
+        };
+        for (label, count, expect_ok) in [
+            ("cap_minus_1", cap - 1, true),
+            ("cap_exact", cap, true),
+            ("cap_plus_1", cap + 1, false),
+            ("double_cap", cap * 2, false),
+        ] {
+            let eng = TalonEngine::create_empty(&dir.join(label), schema_cap()).unwrap();
+            seed_range(&eng, 1, count);
+            eng.flush_l0(1).unwrap();
+            let req = prox_req_of(&eng);
+            crate::query::scorers::reset_prox_high_water();
+            let res = eng.search(&req);
+            if expect_ok {
+                assert_eq!(res.unwrap().total_hits, 10, "{label}");
+            } else {
+                let err = res.unwrap_err();
+                assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{label}");
+                assert!(is_search_too_large(&err), "{label}: {err}");
+                let hw = crate::query::scorers::prox_high_water();
+                assert!(
+                    hw <= MOST_GROUP_CANDIDATES,
+                    "{label}: proximity `found` buffered {hw} > {cap}"
+                );
+            }
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

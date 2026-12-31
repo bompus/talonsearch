@@ -530,7 +530,8 @@ pub(super) fn search(
     let fetch_limit = limit.saturating_add(offset);
     // Run grouped multi-index ranking sequentially against one shared `GroupBudget` so total
     // candidates materialized across all indexes cannot exceed `MOST_GROUP_CANDIDATES + 1`.
-    let found = in_each(parts, !is_grouped && parallel, |p| {
+    let ran_parallel = !is_grouped && parallel;
+    let found = in_each(parts, ran_parallel, |p| {
         let req_p = p.request_for(req);
         let recorder = req_p.profile.then(Recorder::new);
         let (mut ranked, to_count) = rank_and_match(
@@ -695,7 +696,7 @@ pub(super) fn search(
             segments_ms: searched - counted,
             memory_ms: 0.0,
             finish_ms: total - searched,
-            parallel: parallel || profiles.iter().any(|p| p.parallel),
+            parallel: ran_parallel || profiles.iter().any(|p| p.parallel),
             memory_docs: profiles.iter().map(|p| p.memory_docs).sum(),
             segments: profiles.into_iter().flat_map(|p| p.segments).collect(),
         })
@@ -750,5 +751,54 @@ mod tests {
         })
         .unwrap_err();
         assert!(is_search_timeout(&err), "{err}");
+    }
+
+    #[test]
+    fn grouped_multi_index_profile_reports_parallel_false_when_ranking_is_sequential() {
+        let base = std::env::temp_dir().join(format!(
+            "talon_many_prof_par_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let schema: IndexSchema = serde_json::from_value(serde_json::json!({
+            "fields": { "id": "id", "title": "title", "page_url": "filter" }
+        }))
+        .unwrap();
+        let eng_a = crate::TalonEngine::create_empty(&base.join("a"), schema.clone()).unwrap();
+        let eng_b = crate::TalonEngine::create_empty(&base.join("b"), schema).unwrap();
+        for (eng, id) in [(&eng_a, 1u64), (&eng_b, 2u64)] {
+            let raw = serde_json::to_vec(&serde_json::json!([
+                { "id": id, "title": "hello", "page_url": "/p" }
+            ]))
+            .unwrap();
+            eng.upsert(eng.mapper().parse_docs(&raw).unwrap()).unwrap();
+        }
+        let both = crate::SeveralIndexes::new(vec![("a", &eng_a), ("b", &eng_b)]).unwrap();
+        let parse = |body: serde_json::Value| {
+            serde_json::from_value::<crate::SearchBody>(body)
+                .unwrap()
+                .into_search_request(eng_a.mapper())
+                .unwrap()
+        };
+
+        let ungrouped = both
+            .search(&parse(serde_json::json!({
+                "query": { "kind": "match_all" },
+                "profile": true
+            })))
+            .unwrap();
+        assert!(ungrouped.profile.as_deref().unwrap().parallel);
+
+        let grouped = both
+            .search(&parse(serde_json::json!({
+                "query": { "kind": "match_all" },
+                "group_by": "page_url",
+                "profile": true
+            })))
+            .unwrap();
+        assert_eq!(grouped.total_hits, 1);
+        assert!(!grouped.profile.as_deref().unwrap().parallel);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

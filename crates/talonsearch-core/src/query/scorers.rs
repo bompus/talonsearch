@@ -23,6 +23,21 @@ use bitpacking::{BitPacker, BitPacker4x};
 use roaring::RoaringBitmap;
 use std::ops::Range;
 
+#[cfg(test)]
+thread_local! {
+    static PROX_FOUND_HIGH_WATER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_prox_high_water() {
+    PROX_FOUND_HIGH_WATER.set(0);
+}
+
+#[cfg(test)]
+pub(crate) fn prox_high_water() -> usize {
+    PROX_FOUND_HIGH_WATER.get()
+}
+
 #[expect(clippy::too_many_arguments, reason = "internal scorer with ACL pushdown and facets")]
 pub(super) fn search_l1_match_all(
     seg: &MmapSegment,
@@ -31,6 +46,7 @@ pub(super) fn search_l1_match_all(
     filter_range: Option<(u32, u32)>,
     tombstones: &SegmentTombstones,
     limit: usize,
+    max_matches: u64,
     facet_bm_out: Option<&mut Option<RoaringBitmap>>,
     ticks: &Ticks<'_>,
 ) -> (Vec<ScoredDoc>, u64) {
@@ -38,6 +54,12 @@ pub(super) fn search_l1_match_all(
     let Some(bm) = filter_bm else {
         let end = seg.meta.doc_count;
         let docs = filter_range.map_or(0..end, |(lo, hi)| lo..hi.saturating_add(1).min(end));
+        if max_matches != u64::MAX {
+            let live = live_in_range(seg, docs.clone(), tombstones);
+            if live > max_matches {
+                return (Vec::new(), live);
+            }
+        }
         if let Some(slot) = facet_bm_out {
             let mut matched = doc_range(docs.clone());
             if !tombstones.is_empty() {
@@ -52,11 +74,39 @@ pub(super) fn search_l1_match_all(
         matched -= tombstones.to_roaring().as_ref();
     }
     let total = matched.len();
+    if total > max_matches {
+        return (Vec::new(), total);
+    }
     let out = select_sorted_docs(seg, &matched, None, sort_by, limit, ticks);
     if let Some(slot) = facet_bm_out {
         *slot = Some(matched);
     }
     (out, total)
+}
+
+fn live_in_range(
+    seg: &MmapSegment,
+    Range { start: lo, end: hi_excl }: Range<u32>,
+    tombstones: &SegmentTombstones,
+) -> u64 {
+    let dead_in_range = if tombstones.is_empty() {
+        0u64
+    } else if lo == 0 && hi_excl == seg.meta.doc_count {
+        tombstones.len()
+    } else {
+        let mut dead = 0u64;
+        tombstones.for_each_sorted(|td| {
+            if td >= hi_excl {
+                return false;
+            }
+            if td >= lo {
+                dead += 1;
+            }
+            true
+        });
+        dead
+    };
+    u64::from(hi_excl.saturating_sub(lo)).saturating_sub(dead_in_range)
 }
 
 /// The first `limit` live docs of a range in an order other than by score, and how many there are.
@@ -630,11 +680,16 @@ pub(super) fn search_l1_terms_general(
                     // In query order, since the last bits of a sum depend on its order.
                     let total_sc = parts.iter().sum::<f32>();
                     total += 1;
+                    if total > start.max_matches {
+                        return (Vec::new(), total);
+                    }
                     if need_bm {
                         matched_bm.insert(target);
                     }
                     if boosted {
                         found.push((target, total_sc, flags));
+                        #[cfg(test)]
+                        PROX_FOUND_HIGH_WATER.set(PROX_FOUND_HIGH_WATER.get().max(found.len()));
                     } else if sort_by == SortBy::Relevance {
                         push_top_k(&mut heap, &mut threshold, limit, target, total_sc, None, true);
                     }
@@ -728,6 +783,9 @@ pub(super) fn search_l1_terms_general(
             }
             scores.drain(start.ticks, |d, sc| {
                 total += 1;
+                if total > start.max_matches {
+                    return;
+                }
                 if need_bm {
                     matched_bm.insert(d);
                 }
@@ -735,10 +793,16 @@ pub(super) fn search_l1_terms_general(
                     push_top_k(&mut heap, &mut threshold, limit, d, sc, None, false);
                 }
             });
+            if total > start.max_matches {
+                return (Vec::new(), total);
+            }
         } else if let [list] = &mut lists[..] {
             let all = need_cnt == 1;
             scan!(list, hi_bound, can_prune && all && heap.len() == limit, |d, sc, _| {
                 total += 1;
+                if total > start.max_matches {
+                    return;
+                }
                 if need_bm {
                     matched_bm.insert(d);
                 }
@@ -746,6 +810,9 @@ pub(super) fn search_l1_terms_general(
                     push_top_k(&mut heap, &mut threshold, limit, d, sc, None, all);
                 }
             });
+            if total > start.max_matches {
+                return (Vec::new(), total);
+            }
         } else {
             let mut window = ScoreWindow::default();
             while let Some(base) =
@@ -759,18 +826,26 @@ pub(super) fn search_l1_terms_general(
                     });
                 }
                 window.drain(|slot, sc, matched, flags| {
-                    let d = base + slot;
                     total += 1;
+                    if total > start.max_matches {
+                        return;
+                    }
+                    let d = base + slot;
                     if need_bm {
                         matched_bm.insert(d);
                     }
                     let all = matched as usize == need_cnt;
                     if boosted && all {
                         found.push((d, sc, u32::from(flags)));
+                        #[cfg(test)]
+                        PROX_FOUND_HIGH_WATER.set(PROX_FOUND_HIGH_WATER.get().max(found.len()));
                     } else if relevance {
                         push_top_k(&mut heap, &mut threshold, limit, d, sc, None, all);
                     }
                 });
+                if total > start.max_matches {
+                    return (Vec::new(), total);
+                }
             }
         }
     }
@@ -861,6 +936,7 @@ pub(super) fn search_l1_groups_and(
     filter_range: Option<(u32, u32)>,
     tombstones: &SegmentTombstones,
     limit: usize,
+    max_matches: u64,
     ticks: &Ticks<'_>,
     facet_bm_out: Option<&mut Option<RoaringBitmap>>,
 ) -> (Vec<ScoredDoc>, u64) {
@@ -898,8 +974,11 @@ pub(super) fn search_l1_groups_and(
     let mut total_hits = 0u64;
     let need_bm = sort_by != SortBy::Relevance || facet_bm_out.is_some();
     let mut facet_acc = need_bm.then(|| DocCollector::new(seg, expected));
-    let mut hit = |d: u32, sum: u128| {
+    let mut hit = |d: u32, sum: u128| -> bool {
         total_hits += 1;
+        if total_hits > max_matches {
+            return false;
+        }
         if let Some(ref mut fbm) = facet_acc {
             fbm.insert(d);
         }
@@ -907,6 +986,7 @@ pub(super) fn search_l1_groups_and(
             let score = from_whole_score(sum);
             push_top_k(&mut heap, &mut threshold, limit, d, score, None, true);
         }
+        true
     };
     let mut from = bounds.map_or(0, |(lo, _)| lo);
 
@@ -965,7 +1045,9 @@ pub(super) fn search_l1_groups_and(
             while bits != 0 {
                 let d = i as u32 * 64 + bits.trailing_zeros();
                 bits &= bits - 1;
-                hit(d, sums[d as usize]);
+                if !hit(d, sums[d as usize]) {
+                    return (Vec::new(), total_hits);
+                }
             }
         }
     } else {
@@ -1029,7 +1111,9 @@ pub(super) fn search_l1_groups_and(
         let mut slot = kept.first_from(0);
         while let Some(at) = slot {
             slot = kept.first_from(at + 1);
-            hit(base + at as u32, sums[at]);
+            if !hit(base + at as u32, sums[at]) {
+                return (Vec::new(), total_hits);
+            }
         }
         if last == hi_bound {
             break;
@@ -1065,6 +1149,7 @@ pub(super) fn search_l1_synonym_and(
     filter_range: Option<(u32, u32)>,
     tombstones: &SegmentTombstones,
     limit: usize,
+    max_matches: u64,
     ticks: &Ticks<'_>,
     facet_bm_out: Option<&mut Option<RoaringBitmap>>,
 ) -> (Vec<ScoredDoc>, u64) {
@@ -1094,6 +1179,7 @@ pub(super) fn search_l1_synonym_and(
         filter_range,
         tombstones,
         limit,
+        max_matches,
         ticks,
         facet_bm_out,
     )
@@ -1162,9 +1248,14 @@ fn search_and_boosted(
             continue;
         }
         seen += 1;
+        if seen > start.max_matches {
+            return (Vec::new(), seen);
+        }
         let threshold = start.now();
         if threshold <= 0.0 || Bonus::most(unit, score, flags) > threshold {
             found.push((doc, score, flags));
+            #[cfg(test)]
+            PROX_FOUND_HIGH_WATER.set(PROX_FOUND_HIGH_WATER.get().max(found.len()));
         }
     }
 
@@ -1378,6 +1469,7 @@ pub(super) fn search_l1_metas_scored(
                 filter_range,
                 tombstones,
                 limit,
+                base_start.max_matches,
                 start.ticks,
                 &mut facet_bm_out,
             )
@@ -3260,6 +3352,7 @@ pub(super) fn search_or_exact(
     filter_range: Option<(u32, u32)>,
     tombstones: &SegmentTombstones,
     limit: usize,
+    max_matches: u64,
     ticks: &Ticks<'_>,
     facet_bm_out: &mut Option<&mut Option<RoaringBitmap>>,
 ) -> (Vec<ScoredDoc>, u64) {
@@ -3330,6 +3423,9 @@ pub(super) fn search_or_exact(
         }
         all.drain(ticks, |d, score| {
             total_hits += 1;
+            if total_hits > max_matches {
+                return;
+            }
             if let Some(ref mut acc) = facet_acc {
                 acc.insert(d);
             }
@@ -3337,6 +3433,9 @@ pub(super) fn search_or_exact(
                 push_top_k(&mut heap, &mut threshold, limit, d, score, None, false);
             }
         });
+        if total_hits > max_matches {
+            return (Vec::new(), total_hits);
+        }
         if let (Some(slot), Some(bm)) = (facet_bm_out.as_deref_mut(), facet_acc) {
             *slot = Some(bm.into_bitmap());
         }
@@ -3356,6 +3455,9 @@ pub(super) fn search_or_exact(
         }
         window.drain(|slot, score, matched, _| {
             total_hits += 1;
+            if total_hits > max_matches {
+                return;
+            }
             if let Some(ref mut acc) = facet_acc {
                 acc.insert(base + slot);
             }
@@ -3365,6 +3467,9 @@ pub(super) fn search_or_exact(
                 push_top_k(&mut heap, &mut threshold, limit, d, score, None, all);
             }
         });
+        if total_hits > max_matches {
+            return (Vec::new(), total_hits);
+        }
     }
 
     if let (Some(slot), Some(bm)) = (facet_bm_out.as_deref_mut(), facet_acc) {
@@ -3695,6 +3800,9 @@ pub(super) fn search_and(
             if field_ok {
                 let score = parts.iter().sum::<f32>();
                 total_hits += 1;
+                if total_hits > start.max_matches {
+                    return (Vec::new(), total_hits);
+                }
                 if let Some(ref mut fbm) = facet_acc {
                     fbm.insert(target);
                 }

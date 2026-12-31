@@ -649,11 +649,16 @@ impl GroupBudget {
         self.seen.load(Relaxed) > self.most
     }
 
+    /// Remaining candidate matches still allowed before overflowing (`0` when at or over the cap).
+    #[inline]
+    pub(crate) fn remaining(&self) -> u64 {
+        self.most.saturating_sub(self.seen.load(Relaxed))
+    }
+
     /// Remaining candidate slots before overflowing (plus 1 sentinel so callers detect overflow).
     #[inline]
     pub(crate) fn remaining_cap(&self) -> usize {
-        let seen = self.seen.load(Relaxed);
-        self.most.saturating_sub(seen).saturating_add(1).min(usize::MAX as u64) as usize
+        self.remaining().saturating_add(1).min(usize::MAX as u64) as usize
     }
 
     /// Records `count` matched candidates and returns `true` once the shared cap is exceeded.
