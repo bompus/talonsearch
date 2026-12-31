@@ -1349,13 +1349,35 @@ fn has_ignore_attr(attrs: &str) -> bool {
     ignored
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum NestedContainer {
+    Template = 0,
+    Ul = 1,
+    Ol = 2,
+    Menu = 3,
+    Dl = 4,
+    Table = 5,
+    Select = 6,
+    Datalist = 7,
+    Ruby = 8,
+}
+
+impl NestedContainer {
+    const COUNT: usize = 9;
+}
+
 struct SkipState {
     tag: String,
     depth: usize,
-    /// Stack of `(container_tag, saved_depth)` for nested containers opened inside the skipped
+    /// Stack of `(container_kind, saved_depth)` for nested containers opened inside the skipped
     /// element so closing a nested container unwinds any unclosed inner elements back to the
     /// exact depth active when that container opened.
-    container_depths: Vec<(&'static str, usize)>,
+    container_depths: Vec<(NestedContainer, usize)>,
+    /// Active count per [`NestedContainer`] currently on `container_depths`, so unmatched end
+    /// tags skip scanning `container_depths` in O(1) and matched end tags truncate every entry
+    /// scanned past (strictly O(1) amortized).
+    container_counts: [usize; NestedContainer::COUNT],
     /// Stack of non-void elements opened inside a skipped `<p>` so their end tags (e.g.
     /// `</button>` inside `<p hidden><button>...</button>More</figure>`) do not trigger an
     /// ancestor end-tag implied close of `<p>`.
@@ -1404,14 +1426,21 @@ impl SkipTag {
         // closes or prematurely trigger sibling/parent implied closures of the outer element.
         if let Some(container) = nested_container_tag(&state.tag, &tag.name) {
             if tag.is_end {
-                if let Some(idx) = state.container_depths.iter().rposition(|&(c, _)| c == container)
-                {
-                    state.depth = state.container_depths[idx].1;
-                    state.container_depths.truncate(idx);
-                    return true;
+                if state.container_counts[container as usize] > 0 {
+                    if let Some(idx) =
+                        state.container_depths.iter().rposition(|&(c, _)| c == container)
+                    {
+                        state.depth = state.container_depths[idx].1;
+                        for &(removed, _) in &state.container_depths[idx..] {
+                            state.container_counts[removed as usize] -= 1;
+                        }
+                        state.container_depths.truncate(idx);
+                        return true;
+                    }
                 }
             } else if !tag.self_closing && !is_void_tag(&tag.name) {
                 state.container_depths.push((container, state.depth));
+                state.container_counts[container as usize] += 1;
                 return true;
             }
         }
@@ -1470,34 +1499,35 @@ impl SkipTag {
                 tag: tag.name.clone(),
                 depth: 1,
                 container_depths: Vec::new(),
+                container_counts: [0; NestedContainer::COUNT],
                 open_in_p: Vec::new(),
             });
         }
     }
 }
 
-fn nested_container_tag(skipped: &str, tag: &str) -> Option<&'static str> {
+fn nested_container_tag(skipped: &str, tag: &str) -> Option<NestedContainer> {
     if tag == "template" && skipped != "template" {
-        return Some("template");
+        return Some(NestedContainer::Template);
     }
     match skipped {
         "li" => match tag {
-            "ul" => Some("ul"),
-            "ol" => Some("ol"),
-            "menu" => Some("menu"),
+            "ul" => Some(NestedContainer::Ul),
+            "ol" => Some(NestedContainer::Ol),
+            "menu" => Some(NestedContainer::Menu),
             _ => None,
         },
-        "dt" | "dd" if tag == "dl" => Some("dl"),
+        "dt" | "dd" if tag == "dl" => Some(NestedContainer::Dl),
         "colgroup" | "thead" | "tbody" | "tfoot" | "tr" | "td" | "th" if tag == "table" => {
-            Some("table")
+            Some(NestedContainer::Table)
         }
         "option" => match tag {
-            "select" => Some("select"),
-            "datalist" => Some("datalist"),
+            "select" => Some(NestedContainer::Select),
+            "datalist" => Some(NestedContainer::Datalist),
             _ => None,
         },
-        "optgroup" if tag == "select" => Some("select"),
-        "rt" | "rp" if tag == "ruby" => Some("ruby"),
+        "optgroup" if tag == "select" => Some(NestedContainer::Select),
+        "rt" | "rp" if tag == "ruby" => Some(NestedContainer::Ruby),
         _ => None,
     }
 }
@@ -9062,5 +9092,57 @@ Visible
         assert_eq!(docs.len(), 1);
         assert_eq!(docs[0].body, "<span");
         assert_eq!(docs[0].code, "run");
+    }
+
+    #[test]
+    fn unmatched_container_end_tags_in_skipped_subtree_are_linear_in_html_and_markdown() {
+        let count = 100_000usize;
+        let mut inner = String::with_capacity(count * 9 + 64);
+        inner.push_str("<li data-pagefind-ignore>");
+        for _ in 0..count {
+            inner.push_str("<ul>");
+        }
+        for _ in 0..count {
+            inner.push_str("</ol>");
+        }
+        inner.push_str("draft</li>");
+
+        let html = format!("<main><p>Visible HTML</p><ul>{inner}</ul></main>");
+        let started_html = Instant::now();
+        let docs_html = extract_html(&html, "/skip-linear.html", "skip", true);
+        assert_eq!(docs_html.len(), 1);
+        assert_eq!(docs_html[0].body, "Visible HTML");
+        assert!(
+            started_html.elapsed() < Duration::from_secs(2),
+            "100k nested <ul> + 100k </ol> in HTML took {:?}",
+            started_html.elapsed()
+        );
+
+        let md = format!("Visible MD\n\n<ul>{inner}</ul>\n");
+        let started_md = Instant::now();
+        let docs_md = extract_markdown(&md, "/skip-linear", "skip", true);
+        assert_eq!(docs_md.len(), 1);
+        assert_eq!(docs_md[0].body, "Visible MD");
+        assert!(
+            started_md.elapsed() < Duration::from_secs(2),
+            "100k nested <ul> + 100k </ol> in Markdown took {:?}",
+            started_md.elapsed()
+        );
+
+        // Matching an outer `<ol>` unwinds all inner `<ul>` entries and updates per-kind counts
+        // so subsequent unmatched `</ul>` tags stay O(1) and the sibling `<li>` is indexed.
+        let mut unwind = String::with_capacity(count * 4 + 128);
+        unwind.push_str("<main><ul><li data-pagefind-ignore><ol>");
+        for _ in 0..count {
+            unwind.push_str("<ul>");
+        }
+        unwind.push_str("draft</ol>");
+        for _ in 0..1000 {
+            unwind.push_str("</ul>");
+        }
+        unwind.push_str("<li>After Unwind</li></ul></main>");
+        let docs_unwind = extract_html(&unwind, "/skip-unwind.html", "skip", true);
+        assert_eq!(docs_unwind.len(), 1);
+        assert_eq!(docs_unwind[0].body, "After Unwind");
     }
 }
