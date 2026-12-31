@@ -352,12 +352,6 @@ impl MatchingIds {
                 for i in order {
                     ticks.look();
                     let (seg_idx, internal_doc) = chunk[i];
-                    #[cfg(target_family = "wasm")]
-                    let key = {
-                        let _ = (segments, seg_idx);
-                        l0.key_at(internal_doc)
-                    };
-                    #[cfg(not(target_family = "wasm"))]
                     let key = if seg_idx == usize::MAX {
                         l0.key_at(internal_doc)
                     } else {
