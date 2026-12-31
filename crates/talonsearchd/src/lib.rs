@@ -1700,7 +1700,7 @@ struct SyncPin {
 fn generate_http_sync_token() -> std::io::Result<String> {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut bytes = [0u8; 16];
-    getrandom::fill(&mut bytes)
+    getrandom::getrandom(&mut bytes)
         .map_err(|e| std::io::Error::other(format!("failed to generate sync token: {e}")))?;
     let mut out = String::with_capacity(32);
     for b in bytes {
