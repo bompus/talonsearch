@@ -331,8 +331,10 @@ fn intersect_sorted<T: Ord>(dst: &mut Option<Vec<T>>, mut src: Vec<T>) -> bool {
     !existing.is_empty()
 }
 
-/// `false` when no document passes both.
+/// `false` when no document passes both. Always merges every constraint (including customer scope)
+/// so callers can still run `check_customer_filter` on empty or disjoint intersections.
 fn merge_filter_spec(dst: &mut FilterSpec, src: FilterSpec) -> bool {
+    let mut non_empty = true;
     dst.own.extend(src.own);
     if let Some(src_ids) = src.id_filter {
         let dst_ids = dst.id_filter_mut();
@@ -349,18 +351,17 @@ fn merge_filter_spec(dst: &mut FilterSpec, src: FilterSpec) -> bool {
             dst_ex.dedup();
         }
         if let Some(ids) = src_ids.ids {
-            if !intersect_sorted(&mut dst_ids.ids, ids) {
-                return false;
-            }
+            non_empty &= intersect_sorted(&mut dst_ids.ids, ids);
         }
         if let Some(keys) = src_ids.id_keys {
-            if !intersect_sorted(&mut dst_ids.id_keys, keys) {
-                return false;
-            }
+            non_empty &= intersect_sorted(&mut dst_ids.id_keys, keys);
         }
     }
     let customer = src.tenant_id.map(|customer| vec![customer]);
-    src.tenant_ids.or(customer).is_none_or(|only| narrow_customers(dst, only))
+    if let Some(only) = src.tenant_ids.or(customer) {
+        non_empty &= narrow_customers(dst, only);
+    }
+    non_empty
 }
 
 enum PendingWrite {
@@ -1072,6 +1073,7 @@ unsafe extern "C" fn x_filter(
         let mut query = String::new();
         let mut rowid_lookup: Option<u64> = None;
         let mut filter = FilterSpec::default();
+        let mut empty = false;
         let mut allow_typos = false;
         let mut typed_words_first = None;
         let mut pushed_limit: Option<usize> = None;
@@ -1086,15 +1088,14 @@ unsafe extern "C" fn x_filter(
             if tag == TAG_FILTER_JSON {
                 let val = *argv.add(i);
                 if is_null_val(a, val) {
-                    return SQLITE_OK;
+                    empty = true;
+                    continue;
                 }
                 let raw = val_to_string(a, val);
                 if !raw.is_empty() {
                     match read_filter_json(vt.engine.mapper(), &raw) {
                         Ok(parsed) => {
-                            if !merge_filter_spec(&mut filter, parsed) {
-                                return SQLITE_OK;
-                            }
+                            empty |= !merge_filter_spec(&mut filter, parsed);
                         }
                         Err(e) => {
                             set_vtab_err(a, &raw mut vt.base, &e);
@@ -1123,16 +1124,21 @@ unsafe extern "C" fn x_filter(
                 if matches!(tag, TAG_SORT_BY | TAG_ALLOW_TYPOS | TAG_TYPED_WORDS_FIRST) {
                     continue;
                 }
-                return SQLITE_OK;
+                empty = true;
+                continue;
             }
             match tag {
                 TAG_ROWID => {
-                    let Some(id) = whole_number(a, val) else { return SQLITE_OK };
+                    let Some(id) = whole_number(a, val) else {
+                        empty = true;
+                        continue;
+                    };
                     let id = id as u64;
                     if rowid_lookup.is_some_and(|prev| prev != id) {
-                        return SQLITE_OK;
+                        empty = true;
+                    } else {
+                        rowid_lookup = Some(id);
                     }
-                    rowid_lookup = Some(id);
                 }
                 TAG_QUERY => query = val_to_string(a, val),
                 TAG_QUERY_IN => {
@@ -1154,7 +1160,7 @@ unsafe extern "C" fn x_filter(
                     let customer = whole_number(a, val).and_then(|n| u32::try_from(n).ok());
                     if let Some(customer) = customer {
                         if !narrow_customers(&mut filter, vec![customer]) {
-                            return SQLITE_OK;
+                            empty = true;
                         }
                     }
                 }
@@ -1196,7 +1202,7 @@ unsafe extern "C" fn x_filter(
             set_vtab_err(a, cur.base.pVtab, &e.to_string());
             return SQLITE_ERROR;
         }
-        if pushed_limit == Some(0) {
+        if empty || pushed_limit == Some(0) {
             return SQLITE_OK;
         }
 
@@ -1850,6 +1856,53 @@ mod tests {
         assert_eq!(dst.id_filter.as_deref().and_then(|f| f.exclude_ids.as_deref()), Some(&[2][..]));
         let disjoint = read_filter_json(&mapper, r#"{"id": [99]}"#).unwrap();
         assert!(!merge_filter_spec(&mut dst, disjoint));
+    }
+
+    #[test]
+    fn merge_filter_spec_keeps_customer_scope_on_empty_or_disjoint_id_filters() {
+        let schema: IndexSchema = serde_json::from_str(
+            r#"{"fields": {"id": "id", "title": "title", "shop": "customer"}, "require_customer_filter": true}"#,
+        )
+        .unwrap();
+        let mapper = DocMapper::new(&schema);
+
+        // Empty `id: []` with a customer still merges `tenant_ids` so `check_customer_filter` passes.
+        let mut dst = FilterSpec::default();
+        let empty_with_shop = read_filter_json(&mapper, r#"{"id": [], "shop": 7}"#).unwrap();
+        assert!(!merge_filter_spec(&mut dst, empty_with_shop));
+        assert_eq!(dst.tenant_ids, Some(vec![7]));
+        assert!(schema.check_customer_filter(&dst).is_ok());
+
+        // Empty `id: []` without a customer leaves customer unset so `check_customer_filter` rejects it.
+        let mut dst_unscoped = FilterSpec::default();
+        let empty_no_shop = read_filter_json(&mapper, r#"{"id": []}"#).unwrap();
+        assert!(!merge_filter_spec(&mut dst_unscoped, empty_no_shop));
+        assert!(schema.check_customer_filter(&dst_unscoped).is_err());
+
+        // Disjoint primary IDs without a customer still fail `check_customer_filter`.
+        let mut dst_disjoint_unscoped = FilterSpec::default();
+        assert!(merge_filter_spec(
+            &mut dst_disjoint_unscoped,
+            read_filter_json(&mapper, r#"{"id": [1]}"#).unwrap(),
+        ));
+        assert!(!merge_filter_spec(
+            &mut dst_disjoint_unscoped,
+            read_filter_json(&mapper, r#"{"id": [2]}"#).unwrap(),
+        ));
+        assert!(schema.check_customer_filter(&dst_disjoint_unscoped).is_err());
+
+        // Disjoint primary IDs with a customer on the second JSON filter still merge that customer.
+        let mut dst_disjoint = FilterSpec::default();
+        assert!(merge_filter_spec(
+            &mut dst_disjoint,
+            read_filter_json(&mapper, r#"{"id": [1]}"#).unwrap(),
+        ));
+        assert!(!merge_filter_spec(
+            &mut dst_disjoint,
+            read_filter_json(&mapper, r#"{"id": [2], "shop": 7}"#).unwrap(),
+        ));
+        assert_eq!(dst_disjoint.tenant_ids, Some(vec![7]));
+        assert!(schema.check_customer_filter(&dst_disjoint).is_ok());
     }
 
     #[test]

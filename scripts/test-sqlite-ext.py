@@ -1355,6 +1355,8 @@ def main() -> int:
             "SELECT rowid FROM strict WHERE strict MATCH 'mug' AND rowid = 999",
             "SELECT rowid FROM strict WHERE strict MATCH 'mug'",
             "SELECT rowid FROM strict LIMIT 1",
+            """SELECT rowid FROM strict WHERE filter = '{"id": []}'""",
+            """SELECT rowid FROM strict WHERE filter = '{"id": [1]}' AND rowid = 2""",
         ):
             try:
                 con4.execute(bad_sql).fetchall()
@@ -1362,6 +1364,29 @@ def main() -> int:
                 assert "require_customer_filter" in str(e) and "`shop`" in str(e), (bad_sql, e)
             else:
                 raise AssertionError(f"unscoped query should fail: {bad_sql}")
+
+        # Empty primary-ID filters must still validate trailing constraints.
+        for bad_switch_sql in (
+            """SELECT rowid FROM strict WHERE filter = '{"id": []}' AND allow_typos = 99""",
+            """SELECT rowid FROM strict WHERE filter = '{"id": [], "shop": 7}' AND allow_typos = 99""",
+        ):
+            try:
+                con4.execute(bad_switch_sql).fetchall()
+            except sqlite3.Error as e:
+                assert "allow_typos" in str(e), (bad_switch_sql, e)
+            else:
+                raise AssertionError(f"invalid allow_typos should fail: {bad_switch_sql}")
+
+        # Supplying customer scope alongside empty/disjoint primary-ID filters succeeds with 0 rows.
+        for empty_scoped_sql in (
+            """SELECT rowid FROM strict WHERE filter = '{"id": []}' AND shop = 7""",
+            """SELECT rowid FROM strict WHERE filter = '{"id": [], "shop": 7}'""",
+            """SELECT rowid FROM strict WHERE filter = '{"id": [1]}' AND rowid = 2 AND shop = 7""",
+        ):
+            assert con4.execute(empty_scoped_sql).fetchall() == [], empty_scoped_sql
+        assert con4.execute(
+            """SELECT rowid FROM strict WHERE filter = '{"id": [1]}' AND rowid = 1 AND shop = 7"""
+        ).fetchall() == [(1,)]
 
         assert con4.execute("SELECT rowid FROM strict WHERE rowid = 1 AND shop = 7").fetchall() == [(1,)]
         assert con4.execute("SELECT rowid FROM strict WHERE rowid = 1 AND shop = 8").fetchall() == []
