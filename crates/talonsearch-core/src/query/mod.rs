@@ -794,18 +794,21 @@ pub(crate) fn execute_spelled(
     let demoted = (req.allow_typos || req.suggest_spelling)
         .then(|| demote_dead_prefer_exact_prefixes(parts, schema, req))
         .flatten();
-    let req = demoted.as_ref().unwrap_or(req);
-    let simpler = prepare_request(req, schema, typed::is_on(schema, req));
-    let req = simpler.as_ref().unwrap_or(req);
-    let search = |req: &SearchRequest| search_parts(parts, schema, req, keys, unclamped);
+    let req_ref = demoted.as_ref().unwrap_or(req);
+    let prepared = prepare_request(req_ref, schema, typed::is_on(schema, req_ref))?;
+    let (req, exec_schema) = match prepared.as_deref() {
+        Some(p) => (&p.req, p.schema_without_synonyms.as_ref().unwrap_or(schema)),
+        None => (req_ref, schema),
+    };
+    let search = |req: &SearchRequest| search_parts(parts, exec_schema, req, keys, unclamped);
     let explained = |req: &SearchRequest, found: SearchResponse| {
         if let Some(part) = parts.first() {
             part.clock.takes_strict(|| found.built_in_facet_bytes());
         }
         let nothing = req.explain && found.total_hits == 0;
         // Without the text IDs, which are in the stored documents.
-        let count = |r| Ok(search_parts(parts, schema, &r, false, false)?.total_hits);
-        let why = nothing.then(|| no_hits::explain(schema, req, count)).transpose()?;
+        let count = |r| Ok(search_parts(parts, exec_schema, &r, false, false)?.total_hits);
+        let why = nothing.then(|| no_hits::explain(exec_schema, req, count)).transpose()?;
         Ok(SearchResponse { no_hits: why.map(Box::new), ..found })
     };
     if !req.allow_typos && !req.suggest_spelling {

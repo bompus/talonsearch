@@ -162,13 +162,6 @@ impl Synonyms {
         self.groups_with(word).any(|other| other != word)
     }
 
-    /// Whether `word`, which is in lowercase, shares a synonym group with a multi-bigram CJK
-    /// compound.
-    pub(crate) fn has_cjk_compound_synonym(&self, word: &str) -> bool {
-        self.has_cjk_compounds()
-            && self.groups_with(word).any(|other| other != word && is_cjk_compound(other))
-    }
-
     /// `word`, which is in lowercase, followed by its distinct synonyms in search form.
     pub(crate) fn words(&self, word: &str) -> Vec<String> {
         let others = self.groups_with(word).filter(|other| *other != word);

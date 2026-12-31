@@ -9,7 +9,7 @@ use super::filter::resolve_filter_cached;
 use super::{has_work_for_threads, Part};
 use crate::analyzer::{
     cjk_cluster_len, for_each_token_span, irregular_singulars, is_cjk, is_cjk_start,
-    is_irregular_plural, lowercase, with_lower, words, words_grouped_cjk, Analyzer,
+    is_irregular_plural, lowercase, push_indexed, with_lower, words, words_grouped_cjk, Analyzer,
 };
 use crate::clock::{Clock, Ticks, LONG};
 use crate::dict::{TermMeta, TermStringCache};
@@ -766,13 +766,24 @@ pub(crate) fn complete<'a>(
     }
 }
 
-/// Extracts contiguous CJK completions starting with `typed` (strictly longer than `typed`)
-/// from a single text field.
+/// Maximum raw UTF-8 byte length of a single CJK completion suffix returned by `complete_cjk`,
+/// keeping per-position candidate recovery bounded in time and memory on long unbroken runs.
+const CJK_MAX_COMPLETION_BYTES: usize = 128;
+/// Maximum distinct folded CJK completion candidates tracked in one `complete_cjk` call.
+const CJK_MAX_CANDIDATES: usize = MOST_NAMED;
+/// Maximum distinct accent/shown spelling variants kept per folded CJK completion candidate.
+const CJK_MAX_FORMS_PER_CAND: usize = 8;
+
+/// Extracts contiguous CJK completions starting with `typed` (strictly longer than `typed`, up to
+/// `CJK_MAX_COMPLETION_BYTES`) from a single text field using reusable scratch buffers.
+#[expect(clippy::too_many_arguments, reason = "reusable scratch buffers for bounded CJK recovery")]
 fn read_cjk_completions(
     text: &str,
     typed: &str,
     typed_first_cluster: &str,
     ticks: &Ticks<'_>,
+    matched_folded: &mut String,
+    cand_folded: &mut String,
     seen_in_doc: &mut KeyedSet<String>,
     found: &mut KeyedMap<String, (u32, KeyedMap<String, u32>)>,
 ) {
@@ -812,30 +823,54 @@ fn read_cjk_completions(
         }
         let mut pos = 0usize;
         while pos < run.len() {
+            ticks.tick(1);
             let c1_len = cjk_cluster_len(&run[pos..]);
+            if run.len() - pos > CJK_MAX_COMPLETION_BYTES {
+                pos += c1_len;
+                continue;
+            }
             let first_matches = with_lower(&run[pos..pos + c1_len], |f| f == typed_first_cluster);
             if first_matches {
                 let mut matched_raw = c1_len;
-                let mut matched_folded = typed_first_cluster.to_owned();
+                matched_folded.clear();
+                matched_folded.push_str(typed_first_cluster);
                 while matched_folded.len() < typed.len() && pos + matched_raw < run.len() {
                     let clen = cjk_cluster_len(&run[pos + matched_raw..]);
                     with_lower(&run[pos + matched_raw..pos + matched_raw + clen], |f| {
                         matched_folded.push_str(f);
                     });
                     matched_raw += clen;
-                    if !typed.starts_with(&matched_folded) {
+                    if !typed.starts_with(matched_folded.as_str()) {
                         break;
                     }
                 }
-                if matched_folded == typed && pos + matched_raw < run.len() {
+                if matched_folded.as_str() == typed && pos + matched_raw < run.len() {
+                    ticks.look();
                     let cand_raw = &run[pos..];
-                    let cand_folded = lowercase(cand_raw);
+                    cand_folded.clear();
+                    for ch in cand_raw.chars() {
+                        push_indexed(cand_folded, ch);
+                    }
                     if cand_folded.len() > typed.len() {
-                        let entry = found.entry(cand_folded.clone()).or_default();
-                        if seen_in_doc.insert(cand_folded) {
+                        let key = cand_folded.as_str();
+                        let entry = if let Some(existing) = found.get_mut(key) {
+                            existing
+                        } else if found.len() < CJK_MAX_CANDIDATES {
+                            found.entry(key.to_owned()).or_default()
+                        } else {
+                            pos += c1_len;
+                            continue;
+                        };
+                        if !seen_in_doc.contains(key) {
+                            seen_in_doc.insert(key.to_owned());
                             entry.0 += 1;
                         }
-                        *entry.1.entry(shown(cand_raw)).or_default() += 1;
+                        let shown_form = shown(cand_raw);
+                        if let Some(count) = entry.1.get_mut(shown_form.as_str()) {
+                            *count += 1;
+                        } else if entry.1.len() < CJK_MAX_FORMS_PER_CAND {
+                            entry.1.insert(shown_form, 1);
+                        }
                     }
                 }
             }
@@ -845,8 +880,9 @@ fn read_cjk_completions(
 }
 
 /// Bigram-backed autocomplete for 2+ cluster CJK prefixes (e.g. `한국` -> `한국어`, `東京タ` ->
-/// `東京タワー`). Finds candidate documents matching all bigrams of `written` under `filter` and
-/// recovers the complete contiguous CJK spelling from those documents' fields.
+/// `東京タワー`). Streams candidate documents matching all bigrams of `written` under `filter`
+/// across L0 and segments until `STEPS` documents have contributed strictly-longer completions,
+/// so exact-only documents never crowd out longer spellings in later documents or segments.
 #[cold]
 #[inline(never)]
 #[expect(clippy::too_many_arguments, reason = "internal CJK completion helper")]
@@ -868,15 +904,34 @@ fn complete_cjk(
         return Ok(Vec::new());
     }
     let ticks = Ticks::new(clock);
-    let mut places: Vec<Place> = Vec::new();
+    let typed_first_cluster = &typed[..cjk_cluster_len(typed)];
+    let mut found: KeyedMap<String, (u32, KeyedMap<String, u32>)> = KeyedMap::default();
+    let mut seen_in_doc: KeyedSet<String> = KeyedSet::default();
+    let mut matched_folded = String::with_capacity(typed.len());
+    let mut cand_folded = String::with_capacity(CJK_MAX_COMPLETION_BYTES);
+    let mut helpful_docs = 0usize;
 
-    for (p_idx, part) in parts.iter().enumerate() {
-        if places.len() >= STEPS {
-            break;
+    let mut visit_doc = |doc: &DocInput| -> bool {
+        seen_in_doc.clear();
+        for text in [&doc.title, &doc.heading, &doc.code, &doc.body] {
+            read_cjk_completions(
+                text,
+                typed,
+                typed_first_cluster,
+                &ticks,
+                &mut matched_folded,
+                &mut cand_folded,
+                &mut seen_in_doc,
+                &mut found,
+            );
         }
+        !seen_in_doc.is_empty()
+    };
+
+    'parts: for part in parts {
         for l0_part in part.l0.read().iter() {
-            if places.len() >= STEPS {
-                break;
+            if helpful_docs >= STEPS {
+                break 'parts;
             }
             let mut lists: Vec<&[crate::memtable::L0Posting]> = Vec::with_capacity(bigrams.len());
             let mut all_present = true;
@@ -901,17 +956,20 @@ fn complete_cjk(
                 }
                 if lists[1..].iter().all(|l| l.binary_search_by_key(&d, |p| p.local_idx()).is_ok())
                 {
-                    places.push((p_idx, MEMORY, l0_part.base + d));
-                    if places.len() >= STEPS {
-                        break;
+                    ticks.look();
+                    if let Some(doc) = part.l0.doc_at(l0_part.base + d) {
+                        helpful_docs += usize::from(visit_doc(&doc));
+                        if helpful_docs >= STEPS {
+                            break 'parts;
+                        }
                     }
                 }
             }
         }
         #[cfg(not(target_family = "wasm"))]
-        for (s_idx, (seg, deleted)) in part.segments.iter().zip(part.tombstones).enumerate() {
-            if places.len() >= STEPS {
-                break;
+        for (seg, deleted) in part.segments.iter().zip(part.tombstones) {
+            if helpful_docs >= STEPS {
+                break 'parts;
             }
             let mut metas: Vec<TermMeta> = Vec::with_capacity(bigrams.len());
             let mut all_present = true;
@@ -937,66 +995,39 @@ fn complete_cjk(
                 .map(|m| PostingCursor::new(&seg.postings, ScoredMeta::with_global_idf(0, m, 1.0)))
                 .collect();
             let mut next_doc = 0u32;
-            'docs: while places.len() < STEPS {
+            'docs: while helpful_docs < STEPS {
                 ticks.tick(1);
-                let doc = cursors[0].advance_to(bp, next_doc);
-                if doc == u32::MAX {
+                let doc_id = cursors[0].advance_to(bp, next_doc);
+                if doc_id == u32::MAX {
                     break;
                 }
-                if !allowed_docs.contains(doc) {
-                    let Some(next_allowed) = allowed_docs.range(doc..).next() else {
+                if !allowed_docs.contains(doc_id) {
+                    let Some(next_allowed) = allowed_docs.range(doc_id..).next() else {
                         break;
                     };
                     next_doc = next_allowed;
                     continue;
                 }
                 for c in &mut cursors[1..] {
-                    let d = c.advance_to(bp, doc);
+                    let d = c.advance_to(bp, doc_id);
                     if d == u32::MAX {
                         break 'docs;
                     }
-                    if d > doc {
+                    if d > doc_id {
                         next_doc = d;
                         continue 'docs;
                     }
                 }
-                places.push((p_idx, s_idx, doc));
-                next_doc = doc.saturating_add(1);
+                ticks.look();
+                let doc = seg.get_doc_by_internal_id(doc_id)?;
+                helpful_docs += usize::from(visit_doc(&doc));
+                next_doc = doc_id.saturating_add(1);
             }
         }
     }
 
-    if places.is_empty() {
+    if found.is_empty() {
         return Ok(Vec::new());
-    }
-
-    let typed_first_cluster = &typed[..cjk_cluster_len(typed)];
-    let mut found: KeyedMap<String, (u32, KeyedMap<String, u32>)> = KeyedMap::default();
-    let mut seen_in_doc: KeyedSet<String> = KeyedSet::default();
-    for (p_idx, seg_idx, doc_id) in places {
-        ticks.look();
-        #[cfg(target_family = "wasm")]
-        let doc = {
-            let _ = seg_idx;
-            parts[p_idx].l0.doc_at(doc_id)
-        };
-        #[cfg(not(target_family = "wasm"))]
-        let doc = match parts[p_idx].segments.get(seg_idx) {
-            Some(seg) => Some(seg.get_doc_by_internal_id(doc_id)?),
-            None => parts[p_idx].l0.doc_at(doc_id),
-        };
-        let Some(doc) = doc else { continue };
-        seen_in_doc.clear();
-        for text in [&doc.title, &doc.heading, &doc.code, &doc.body] {
-            read_cjk_completions(
-                text,
-                typed,
-                typed_first_cluster,
-                &ticks,
-                &mut seen_in_doc,
-                &mut found,
-            );
-        }
     }
 
     let mut ranked: Vec<(u32, u8, u32, String)> = found
@@ -1071,6 +1102,38 @@ mod tests {
         assert_eq!(exact[0].0, "aabest");
         assert!((exact[0].1 - 2.0).abs() < f64::EPSILON);
         assert_eq!(exact[0].2.len(), 2);
+        drop(engine);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn cjk_complete_is_bounded_on_repetitive_run_and_stops_on_expired_clock() {
+        let dir = std::env::temp_dir().join(format!("talon_cjk_bound_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let engine = crate::TalonEngine::create_empty(&dir, IndexSchema::default()).unwrap();
+        let body = "哈".repeat(20_000);
+        engine.upsert_batch_live(vec![DocInput { id: 1, body, ..DocInput::default() }]).unwrap();
+        let snap = engine.snap.load();
+
+        // Bounded fast execution on a 20,000-copy repetitive CJK run with limit = 1.
+        let started = std::time::Instant::now();
+        let clock = Clock::new(Some(0), None);
+        let part = Part::new(None, &snap.segments, &snap.tombstones, &snap.l0, &clock);
+        let got = complete(&[part], engine.schema(), "哈哈", &FilterSpec::default(), 1).unwrap();
+        assert_eq!(got, ["哈哈哈"]);
+        assert!(started.elapsed().as_secs() < 5, "took {:?}", started.elapsed());
+
+        // An already-expired clock aborts CJK recovery with a search timeout error.
+        let expired = crate::clock::Deadline::after(1);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let stopped = crate::whole(|| {
+            let clock = Clock::new(None, Some(&expired));
+            let part = Part::new(None, &snap.segments, &snap.tombstones, &snap.l0, &clock);
+            complete(&[part], engine.schema(), "哈哈", &FilterSpec::default(), 1)
+        });
+        assert!(stopped.is_err(), "expected timeout on expired clock, got {stopped:?}");
+        assert!(crate::is_search_timeout(&stopped.unwrap_err()));
+
         drop(engine);
         std::fs::remove_dir_all(&dir).unwrap();
     }
