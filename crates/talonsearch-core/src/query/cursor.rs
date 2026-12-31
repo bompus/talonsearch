@@ -1138,42 +1138,83 @@ impl SharedBest {
 const FEW_DOCS: u64 = if cfg!(test) { 1 } else { 16_384 };
 
 /// The score a doc has to beat, from outside the segment being searched.
+///
+/// Packs the grouped cap / bounded-reader state into the 4-byte padding next to `at_start` so
+/// `Cutoff` stays 24 bytes (3 machine words) on all ungrouped hot paths.
 #[derive(Clone, Copy)]
 pub(super) struct Cutoff<'a> {
     pub at_start: f32,
-    /// Keep wide-list readers bounded (`GROUPED_READER_BATCH`) without charging matches against
-    /// a candidate cap (used by grouped searches and their disjunctive facet sibling pass).
-    pub bounded_readers: bool,
+    /// `UNBOUNDED`: ungrouped (uncapped, unbounded readers).
+    /// `BOUNDED_UNCAPPED`: bounded wide-list readers only (grouped disjunctive facets; uncapped).
+    /// `0..BOUNDED_UNCAPPED`: grouped candidate cap (bounded readers + max matches in segment).
+    pub(super) cap: u32,
     pub live: Option<&'a SharedBest>,
     /// Every loop of a scorer asks for the score to beat, or ticks itself.
     pub ticks: &'a Ticks<'a>,
-    /// Maximum matches a grouped search may collect in this segment before stopping (`u64::MAX`
-    /// when ungrouped).
-    pub max_matches: u64,
 }
 
-impl Cutoff<'_> {
+impl<'a> Cutoff<'a> {
+    const UNBOUNDED: u32 = u32::MAX;
+    const BOUNDED_UNCAPPED: u32 = u32::MAX - 1;
+
+    /// Ungrouped cutoff (uncapped, unbounded readers).
+    #[inline]
+    pub(super) const fn new(
+        at_start: f32,
+        live: Option<&'a SharedBest>,
+        ticks: &'a Ticks<'a>,
+    ) -> Self {
+        Self { at_start, cap: Self::UNBOUNDED, live, ticks }
+    }
+
+    /// Cutoff with optional `bounded_readers` and no candidate cap (used by ungrouped serial
+    /// searches and grouped disjunctive facet sibling passes).
+    #[inline]
+    pub(super) const fn with_bounded(
+        at_start: f32,
+        bounded_readers: bool,
+        ticks: &'a Ticks<'a>,
+    ) -> Self {
+        let cap = if bounded_readers { Self::BOUNDED_UNCAPPED } else { Self::UNBOUNDED };
+        Self { at_start, cap, live: None, ticks }
+    }
+
+    /// Grouped cutoff enforcing both bounded readers and a maximum match count of `max_matches`.
+    #[inline]
+    pub(super) const fn capped(ticks: &'a Ticks<'a>, max_matches: u64) -> Self {
+        let cap = if max_matches >= Self::BOUNDED_UNCAPPED as u64 {
+            Self::BOUNDED_UNCAPPED - 1
+        } else {
+            max_matches as u32
+        };
+        Self { at_start: 0.0, cap, live: None, ticks }
+    }
+
+    /// Maximum matches a grouped search may collect in this segment (`u64::MAX` when uncapped).
+    #[inline]
+    pub(super) const fn max_matches(self) -> u64 {
+        if self.cap >= Self::BOUNDED_UNCAPPED {
+            u64::MAX
+        } else {
+            self.cap as u64
+        }
+    }
+
+    /// Whether wide-list posting readers must stay within `GROUPED_READER_BATCH`.
+    #[inline]
+    pub(super) const fn bounded_readers(self) -> bool {
+        self.cap != Self::UNBOUNDED
+    }
+
     /// With no score to beat.
     pub(super) const fn open(self) -> Self {
-        Self {
-            at_start: 0.0,
-            bounded_readers: self.bounded_readers,
-            live: None,
-            ticks: self.ticks,
-            max_matches: self.max_matches,
-        }
+        Self { at_start: 0.0, cap: self.cap, live: None, ticks: self.ticks }
     }
 
     /// The same cutoff for a segment with at most this many docs to look at.
     pub(super) fn for_docs(self, docs: u64) -> Self {
         if docs < FEW_DOCS {
-            Self {
-                at_start: self.score(),
-                bounded_readers: self.bounded_readers,
-                live: None,
-                ticks: self.ticks,
-                max_matches: self.max_matches,
-            }
+            Self { at_start: self.score(), cap: self.cap, live: None, ticks: self.ticks }
         } else {
             self
         }

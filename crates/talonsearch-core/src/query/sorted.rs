@@ -225,6 +225,8 @@ pub(super) fn page(
 /// Streams all matched hits in `req.sort` order directly into `group_by` collapsing, batching
 /// equal-sort-key tie chunks so relevance tie-breaking runs in one pass per batch rather than once
 /// per tie, and refusing queries exceeding `MOST_GROUP_CANDIDATES` before allocating sort buffers.
+#[cold]
+#[inline(never)]
 pub(super) fn collapse_in_order(
     parts: &[Part<'_>],
     found: &[Matched],
@@ -399,6 +401,7 @@ impl PartialEq for Head<'_> {
 
 impl Eq for Head<'_> {}
 
+#[inline]
 fn pop_head<'a>(
     order: Order<'a>,
     list: usize,
@@ -407,6 +410,7 @@ fn pop_head<'a>(
     hits.next().map(|(hit, values)| Head { order, list, index: *index, hit, values })
 }
 
+#[inline]
 fn build_lists<'a>(
     parts: &'a [Part<'a>],
     found: &[Matched],
@@ -526,6 +530,8 @@ fn apply_permutation<T>(slice: &mut [T], order: &mut [(u64, u64)], ticks: &Ticks
 
 /// Orders all equal-sort-key tie ranges inside `pending` by relevance in a single `by_relevance`
 /// pass, then reorders each tied slice in place in O(N log N) time with clock ticks.
+#[cold]
+#[inline(never)]
 fn order_tie_batches(
     pending: &mut [(usize, InternalHit)],
     tie_ranges: &[std::ops::Range<usize>],

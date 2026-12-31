@@ -1826,6 +1826,104 @@ impl L0Memtable {
         facets_out: Option<&mut L0Counts>,
         typed: Option<&TypedWords>,
     ) -> (Vec<L0Hit>, u64) {
+        if max_matches == u64::MAX {
+            self.search_terms_inner::<false>(
+                clock,
+                stems,
+                term_idfs,
+                require_all,
+                field_mask,
+                filter,
+                exclude,
+                field_weights,
+                enable_proximity_boost,
+                total_corpus_docs,
+                sort_by,
+                limit,
+                u64::MAX,
+                facets_out,
+                typed,
+            )
+        } else {
+            self.search_terms_capped(
+                clock,
+                stems,
+                term_idfs,
+                require_all,
+                field_mask,
+                filter,
+                exclude,
+                field_weights,
+                enable_proximity_boost,
+                total_corpus_docs,
+                sort_by,
+                limit,
+                max_matches,
+                facets_out,
+                typed,
+            )
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[expect(clippy::too_many_arguments, reason = "grouped capped L0 term scorer")]
+    fn search_terms_capped(
+        &self,
+        clock: &Clock,
+        stems: &[String],
+        term_idfs: Option<&[f32]>,
+        require_all: bool,
+        field_mask: FieldMask,
+        filter: &FilterSpec,
+        exclude: L0Exclude<'_>,
+        field_weights: Option<FieldWeights>,
+        enable_proximity_boost: bool,
+        total_corpus_docs: u32,
+        sort_by: SortBy,
+        limit: usize,
+        max_matches: u64,
+        facets_out: Option<&mut L0Counts>,
+        typed: Option<&TypedWords>,
+    ) -> (Vec<L0Hit>, u64) {
+        self.search_terms_inner::<true>(
+            clock,
+            stems,
+            term_idfs,
+            require_all,
+            field_mask,
+            filter,
+            exclude,
+            field_weights,
+            enable_proximity_boost,
+            total_corpus_docs,
+            sort_by,
+            limit,
+            max_matches,
+            facets_out,
+            typed,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "specialized L0 term scorer")]
+    fn search_terms_inner<const CAPPED: bool>(
+        &self,
+        clock: &Clock,
+        stems: &[String],
+        term_idfs: Option<&[f32]>,
+        require_all: bool,
+        field_mask: FieldMask,
+        filter: &FilterSpec,
+        exclude: L0Exclude<'_>,
+        field_weights: Option<FieldWeights>,
+        enable_proximity_boost: bool,
+        total_corpus_docs: u32,
+        sort_by: SortBy,
+        limit: usize,
+        max_matches: u64,
+        facets_out: Option<&mut L0Counts>,
+        typed: Option<&TypedWords>,
+    ) -> (Vec<L0Hit>, u64) {
         if self.is_empty() || stems.is_empty() {
             return (Vec::new(), 0);
         }
@@ -1835,7 +1933,7 @@ impl L0Memtable {
         let (mut page, mut total) = (Page::new(sort_by, limit, &ticks), 0u64);
         let mut facets = facets_out.as_deref().map(FacetCounter::new);
         for part in parts.iter() {
-            if total > max_matches {
+            if CAPPED && total > max_matches {
                 break;
             }
             let wanted = Wanted::new(part, &ticks, filter, exclude, field_mask, field_weights);
@@ -1867,7 +1965,7 @@ impl L0Memtable {
                     return true;
                 }
                 total += 1;
-                if total > max_matches {
+                if CAPPED && total > max_matches {
                     return false;
                 }
                 let doc = &part.docs[place as usize].doc;
@@ -1902,7 +2000,7 @@ impl L0Memtable {
             if let [(list, idf)] = lists[..] {
                 for &p in list {
                     if let Some(score) = wanted.score(p, idf) {
-                        if !hit(p.local_idx(), score, 1) {
+                        if !hit(p.local_idx(), score, 1) && CAPPED {
                             return (Vec::new(), total);
                         }
                     }
@@ -1918,7 +2016,7 @@ impl L0Memtable {
                 // Keeps the order of the words, because the last bits of a sum depend on it.
                 crate::sort::stable_by(&mut found, |a, b| a.0.cmp(&b.0));
                 for of_doc in found.chunk_by(|a, b| a.0 == b.0) {
-                    if !hit(of_doc[0].0, of_doc.iter().map(|f| f.1).sum(), of_doc.len()) {
+                    if !hit(of_doc[0].0, of_doc.iter().map(|f| f.1).sum(), of_doc.len()) && CAPPED {
                         return (Vec::new(), total);
                     }
                 }
@@ -1936,18 +2034,24 @@ impl L0Memtable {
                         }
                     }
                 }
-                let mut exceeded = false;
-                window.drain(|slot, score, matched, _| {
-                    if !exceeded && !hit(base + slot, score, matched as usize) {
-                        exceeded = true;
+                if CAPPED {
+                    let mut exceeded = false;
+                    window.drain(|slot, score, matched, _| {
+                        if !exceeded && !hit(base + slot, score, matched as usize) {
+                            exceeded = true;
+                        }
+                    });
+                    if exceeded {
+                        return (Vec::new(), total);
                     }
-                });
-                if exceeded {
-                    return (Vec::new(), total);
+                } else {
+                    window.drain(|slot, score, matched, _| {
+                        let _ = hit(base + slot, score, matched as usize);
+                    });
                 }
             }
         }
-        if total > max_matches {
+        if CAPPED && total > max_matches {
             return (Vec::new(), total);
         }
         if let (Some(out), Some(facets)) = (facets_out, facets) {

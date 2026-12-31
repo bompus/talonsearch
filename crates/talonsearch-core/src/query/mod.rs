@@ -342,13 +342,7 @@ fn run_segments_scored(
             .map(|(seg_idx, (seg, ts))| {
                 let live = can_share_threshold.then_some(&best);
                 let ticks = Ticks::new(clock);
-                let start = Cutoff {
-                    at_start: 0.0,
-                    bounded_readers: false,
-                    live,
-                    ticks: &ticks,
-                    max_matches: u64::MAX,
-                };
+                let start = Cutoff::new(0.0, live, &ticks);
                 let mut seg_hits = Vec::new();
                 let (seg_total, seg_facets) =
                     clock.thread(|| run_one(seg_idx, seg, ts, start, fetch_limit, &mut seg_hits));
@@ -372,39 +366,18 @@ fn run_segments_scored(
     }
 
     if let Some(budget) = merged_facets.group_budget {
-        let ticks = Ticks::new(clock);
-        for (seg_idx, (seg, ts)) in segments.iter().zip(tombstones).enumerate() {
-            if budget.exceeded() {
-                break;
-            }
-            let seg_limit = fetch_limit.min(budget.remaining_cap());
-            let before = all_hits.len();
-            let (seg_total, seg_facets) = run_one(
-                seg_idx,
-                seg,
-                ts,
-                Cutoff {
-                    at_start: 0.0,
-                    bounded_readers: true,
-                    live: None,
-                    ticks: &ticks,
-                    max_matches: budget.remaining(),
-                },
-                seg_limit,
-                all_hits,
-            );
-            *total_hits += seg_total;
-            if budget.add(seg_total) {
-                all_hits.truncate(before);
-                break;
-            }
-            if let Some(found) = seg_facets {
-                merged_facets.add_segment(seg_idx, *found, clock);
-            }
-        }
-        if let Some(r) = recorder {
-            r.segments_end();
-        }
+        run_segments_budgeted(
+            segments,
+            tombstones,
+            clock,
+            fetch_limit,
+            budget,
+            all_hits,
+            total_hits,
+            merged_facets,
+            recorder,
+            &run_one,
+        );
         return;
     }
 
@@ -418,7 +391,7 @@ fn run_segments_scored(
             seg_idx,
             seg,
             ts,
-            Cutoff { at_start, bounded_readers, live: None, ticks: &ticks, max_matches: u64::MAX },
+            Cutoff::with_bounded(at_start, bounded_readers, &ticks),
             fetch_limit,
             all_hits,
         );
@@ -426,6 +399,57 @@ fn run_segments_scored(
         // After the last segment, nobody asks for it.
         if can_share_threshold && seg_idx + 1 < segments.len() {
             running_thr.push_hits(&all_hits[before..]);
+        }
+        if let Some(found) = seg_facets {
+            merged_facets.add_segment(seg_idx, *found, clock);
+        }
+    }
+    if let Some(r) = recorder {
+        r.segments_end();
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[expect(clippy::too_many_arguments, reason = "grouped serial budgeted segment loop")]
+fn run_segments_budgeted<'a>(
+    segments: &'a [Arc<MmapSegment>],
+    tombstones: &'a [SegmentTombstones],
+    clock: &Clock,
+    fetch_limit: usize,
+    budget: &GroupBudget,
+    all_hits: &mut Vec<InternalHit>,
+    total_hits: &mut u64,
+    merged_facets: &mut Gathered<'_>,
+    recorder: Option<&Recorder>,
+    run_one: &impl Fn(
+        usize,
+        &MmapSegment,
+        &SegmentTombstones,
+        Cutoff<'_>,
+        usize,
+        &mut Vec<InternalHit>,
+    ) -> (u64, Option<Box<FoundIn>>),
+) {
+    let ticks = Ticks::new(clock);
+    for (seg_idx, (seg, ts)) in segments.iter().zip(tombstones).enumerate() {
+        if budget.exceeded() {
+            break;
+        }
+        let seg_limit = fetch_limit.min(budget.remaining_cap());
+        let before = all_hits.len();
+        let (seg_total, seg_facets) = run_one(
+            seg_idx,
+            seg,
+            ts,
+            Cutoff::capped(&ticks, budget.remaining()),
+            seg_limit,
+            all_hits,
+        );
+        *total_hits += seg_total;
+        if budget.add(seg_total) {
+            all_hits.truncate(before);
+            break;
         }
         if let Some(found) = seg_facets {
             merged_facets.add_segment(seg_idx, *found, clock);
@@ -1609,8 +1633,8 @@ fn rank_budgeted(
                                 filter_range,
                                 ts,
                                 seg_limit,
-                                start.max_matches,
-                                start.bounded_readers,
+                                start.max_matches(),
+                                start.bounded_readers(),
                                 start.ticks,
                                 facet_bm_out,
                             )
@@ -2195,7 +2219,7 @@ fn rank_budgeted(
                         filter_range,
                         ts,
                         seg_limit,
-                        start.max_matches,
+                        start.max_matches(),
                         facet_bm_out,
                         start.ticks,
                     )
@@ -2894,13 +2918,7 @@ fn execute_single_term_fast(
             filter_range,
             active_ts,
             limit,
-            Cutoff {
-                at_start: 0.0,
-                bounded_readers: false,
-                live: None,
-                ticks: &ticks,
-                max_matches: u64::MAX,
-            },
+            Cutoff::new(0.0, None, &ticks),
             req.need_exact_total,
             &mut facet_out,
             &[],
@@ -3260,8 +3278,8 @@ fn execute_infix_and_multi(
                 filter_range,
                 ts,
                 seg_limit,
-                start.max_matches,
-                start.bounded_readers,
+                start.max_matches(),
+                start.bounded_readers(),
                 start.ticks,
                 facet_bm_out,
             )

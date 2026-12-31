@@ -1331,7 +1331,8 @@ pub(super) fn search_segment(
     let mut reader = Reader::new(start.ticks, shared.lists);
     let by_score = sort_by == SortBy::Relevance;
     let collect = facet_bm_out.is_some() || !by_score;
-    let mut matched = collect.then(|| DocCollector::new(seg, start.max_matches));
+    let max_matches = start.max_matches();
+    let mut matched = collect.then(|| DocCollector::new(seg, max_matches));
     let mut heap = TopK::new(limit);
     let (threshold, mut total) = (Cell::new(0.0f32), 0);
     let gone = !tombstones.is_empty();
@@ -1359,7 +1360,7 @@ pub(super) fn search_segment(
                 return ControlFlow::Continue(());
             }
             total += 1;
-            if total > start.max_matches {
+            if total > max_matches {
                 return ControlFlow::Break(());
             }
             if let Some(matched) = &mut matched {
@@ -1375,7 +1376,7 @@ pub(super) fn search_segment(
             ControlFlow::Continue(())
         },
     );
-    if total > start.max_matches {
+    if total > max_matches {
         return (Vec::new(), total);
     }
     let matched = matched.map(DocCollector::into_bitmap);
@@ -1477,16 +1478,7 @@ pub(super) fn left_out(
                 return RoaringBitmap::new();
             }
             let ticks = &Ticks::new(clock);
-            let (start, mut left) = (
-                Cutoff {
-                    at_start: 0.0,
-                    bounded_readers: false,
-                    live: None,
-                    ticks,
-                    max_matches: u64::MAX,
-                },
-                None,
-            );
+            let (start, mut left) = (Cutoff::new(0.0, None, ticks), None);
             let all = SegmentTombstones::default();
             search_segment(
                 seg,

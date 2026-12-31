@@ -434,7 +434,7 @@ fn run_phrase_pass<const TITLE_ONLY: bool, const SKIP_ALL_TITLE: bool>(
                         };
                         if let Some((in_title, first_body_pos)) = matched {
                             *total_hits += 1;
-                            if *total_hits > start.max_matches {
+                            if *total_hits > start.max_matches() {
                                 break;
                             }
                             if let Some(ref mut acc) = facet_acc {
@@ -655,7 +655,7 @@ pub(super) fn search_l1_phrase_scored(
     } else {
         run_phrase_both(&mut pos_caches_heap, &mut pos_scratch_heap);
     }
-    if total_hits > start.max_matches {
+    if total_hits > start.max_matches() {
         return (Vec::new(), total_hits);
     }
 
