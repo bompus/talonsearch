@@ -471,12 +471,54 @@ pub(crate) fn is_cjk_compound(text: &str) -> bool {
     !text.is_ascii() && text.chars().any(is_cjk) && words_with_cont(text).nth(1).is_some()
 }
 
+/// Number of indexed tokens `text` expands to when it is a multi-bigram CJK compound, or `1`
+/// otherwise. Used by `check_size` so structured CJK compounds obey the same word/phrase limits
+/// as their pre-tokenized equivalents.
+#[inline]
+pub(crate) fn cjk_expanded_len(text: &str) -> usize {
+    if is_cjk_compound(text) {
+        words_with_cont(text).count()
+    } else {
+        1
+    }
+}
+
+/// The contiguous words of `text` as written (splitting at whitespace and punctuation while
+/// keeping contiguous alphanumeric+CJK tokens such as `"東京都"` or `"Rust検索"` intact until
+/// query normalization so configured synonyms can match before script-boundary splitting).
+pub(crate) fn words_contiguous(text: &str) -> impl Iterator<Item = &str> {
+    let mut rest = text;
+    std::iter::from_fn(move || {
+        let bytes = rest.as_bytes();
+        let start = bytes.iter().position(|b| b.is_ascii_alphanumeric() || !b.is_ascii())?;
+        let len = bytes[start..].iter().position(|b| !b.is_ascii_alphanumeric());
+        let end = len.map_or(bytes.len(), |len| start + len);
+        if bytes.get(end).is_none_or(u8::is_ascii) {
+            let word = &rest[start..end];
+            let tail = if word.is_empty() { 0 } else { possessive_tail_len(&rest[end..]) };
+            rest = &rest[end + tail..];
+            return (!word.is_empty()).then_some(word);
+        }
+        let s = rest[start..].trim_start_matches(|c: char| !c.is_alphanumeric());
+        if s.is_empty() {
+            rest = "";
+            return None;
+        }
+        let word_end = fold::word_len(s);
+        let word = &s[..word_end];
+        let tail = if word.is_empty() { 0 } else { possessive_tail_len(&s[word_end..]) };
+        rest = &s[word_end + tail..];
+        (!word.is_empty()).then_some(word)
+    })
+}
+
 /// The words to search for when `text` is typed outside a phrase. A Persian verb with a half-space, as in
 /// `می‌روم`, comes without its prefix, by which it would find every other verb. Texts keep the prefix as
-/// a word, because as many people write a space there. Contiguous CJK runs stay grouped so synonyms
-/// and contiguous compound matching preserve run boundaries until query normalization.
+/// a word, because as many people write a space there. Contiguous alphanumeric+CJK tokens stay grouped
+/// so synonyms (including mixed-script compounds like `Rust検索`) and exclusions preserve run boundaries
+/// until query normalization.
 pub(crate) fn typed_words(text: &str) -> impl Iterator<Item = &str> {
-    words_grouped_cjk(text).filter(|word| {
+    words_contiguous(text).filter(|word| {
         let after = &text[word.as_ptr().addr() - text.as_ptr().addr() + word.len()..];
         !(matches!(*word, "می" | "نمی" | "مي" | "نمي") && fold::starts_with_joined_word(after))
     })

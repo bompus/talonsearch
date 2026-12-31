@@ -126,7 +126,7 @@ fn with_near(
     schema: &IndexSchema,
     req: SearchRequest,
     clock: &Clock,
-) -> io::Result<(SearchRequest, Found)> {
+) -> io::Result<(SearchRequest, Found, Option<IndexSchema>)> {
     typed::check(schema, &req)?;
     let part = [all_of(snap, clock)];
     let req = if req.allow_typos {
@@ -134,12 +134,16 @@ fn with_near(
     } else {
         req
     };
-    let req = prepare_request(&req, schema, typed::is_on(schema, &req)).unwrap_or(req);
+    let (req, schema_without_synonyms) =
+        match prepare_request(&req, schema, typed::is_on(schema, &req))? {
+            Some(p) => (p.req, p.schema_without_synonyms),
+            None => (req, None),
+        };
     if !req.allow_typos {
-        return Ok((req, Found::default()));
+        return Ok((req, Found::default(), schema_without_synonyms));
     }
     let mut near = near::find(&part, schema, &req)?;
-    Ok((near.apart.take().unwrap_or(req), near))
+    Ok((near.apart.take().unwrap_or(req), near, schema_without_synonyms))
 }
 
 impl HitPages {
@@ -150,7 +154,7 @@ impl HitPages {
         limit: Option<usize>,
     ) -> io::Result<(Vec<SearchHit>, Option<Self>)> {
         schema.check_customer_filter(&req.filter)?;
-        let (snap, hydrate, priv_schema) = match state.private {
+        let (snap, hydrate, mut priv_schema) = match state.private {
             PrivateState::Ready(ps, pschema) if req.include_private => {
                 (ps, Some(state.primary), Some(pschema))
             }
@@ -162,9 +166,15 @@ impl HitPages {
         if limit == Some(0) {
             return Ok((Vec::new(), None));
         }
-        let eff_schema = priv_schema.as_ref().unwrap_or(schema);
         let clock = req.clock();
-        let (mut req, near) = with_near(&snap, eff_schema, req, &clock)?;
+        let (mut req, near, schema_without_synonyms) = {
+            let eff = priv_schema.as_ref().unwrap_or(schema);
+            with_near(&snap, eff, req, &clock)?
+        };
+        if let Some(no_syn) = schema_without_synonyms {
+            priv_schema = Some(no_syn);
+        }
+        let eff_schema = priv_schema.as_ref().unwrap_or(schema);
         let largest = if req.include_docs && req.only_doc.is_none() { PAGE } else { LARGE_PAGE };
         req.limit = limit.map_or(FIRST_PAGE, |l| l.clamp(1, largest));
         let by_relevance = req.sort.is_empty() && req.sort_by == SortBy::Relevance;
@@ -240,7 +250,7 @@ impl HitPages {
         descending: bool,
     ) -> io::Result<(Vec<SearchHit>, Option<Self>)> {
         schema.check_customer_filter(&req.filter)?;
-        let (snap, hydrate, priv_schema) = match state.private {
+        let (snap, hydrate, mut priv_schema) = match state.private {
             PrivateState::Ready(ps, pschema) if req.include_private => {
                 (ps, Some(state.primary), Some(pschema))
             }
@@ -249,9 +259,14 @@ impl HitPages {
             }
             _ => (state.primary, None, None),
         };
-        let eff_schema = priv_schema.as_ref().unwrap_or(schema);
         let clock = req.clock();
-        let (req, near) = with_near(&snap, eff_schema, req, &clock)?;
+        let (req, near, schema_without_synonyms) = {
+            let eff = priv_schema.as_ref().unwrap_or(schema);
+            with_near(&snap, eff, req, &clock)?
+        };
+        if let Some(no_syn) = schema_without_synonyms {
+            priv_schema = Some(no_syn);
+        }
         let mut pages = Self {
             snap,
             hydrate,

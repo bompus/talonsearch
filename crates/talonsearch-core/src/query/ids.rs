@@ -121,15 +121,20 @@ impl MatchingIds {
             .then(|| super::demote_dead_prefer_exact_prefixes(&part, schema, req))
             .flatten();
         let req_ref = demoted.as_ref().unwrap_or(req);
-        let req = prepare_request(req_ref, schema, super::typed::is_on(schema, req_ref))
-            .map_or(Cow::Borrowed(req_ref), Cow::Owned);
+        let prepared = prepare_request(req_ref, schema, super::typed::is_on(schema, req_ref))?;
+        let (req, exec_schema) = match prepared.as_deref() {
+            Some(p) => {
+                (Cow::Borrowed(&p.req), p.schema_without_synonyms.as_ref().unwrap_or(schema))
+            }
+            None => (Cow::Borrowed(req_ref), schema),
+        };
         let near::Found { near, similar, apart } =
             if req.allow_typos { near::find(&part, schema, &req)? } else { near::Found::default() };
         let req = apart.map_or(req, Cow::Owned);
-        let analyzer = Analyzer::new(schema.language);
+        let analyzer = Analyzer::new(exec_schema.language);
         let excluded: Vec<String> =
             req.exclude_terms.iter().map(|t| analyzer.stem_owned(t)).collect();
-        let wanted = Wanted::of(&req, schema, segments, l0, clock, &near);
+        let wanted = Wanted::of(&req, exec_schema, segments, l0, clock, &near);
         let memory = in_memory(&wanted, &req, l0, clock, &excluded, texts);
 
         let search = |(i, (seg, dead)): (usize, (&Arc<MmapSegment>, &SegmentTombstones))| {

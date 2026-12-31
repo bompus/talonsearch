@@ -5,7 +5,7 @@
 
 use crate::analyzer::{
     as_typed, cjk_cluster_len, is_cjk_compound, is_cjk_start, lowercase, possessive_tail_len,
-    typed_words, words, words_with_cont,
+    typed_words, words_contiguous, words_with_cont,
 };
 use crate::combined::{combine, too_deep, Lists};
 use crate::doc::{FieldMask, QueryKind, MAX_QUERY_BYTES, MAX_QUERY_WORDS};
@@ -139,7 +139,7 @@ struct Piece<'q> {
 }
 
 fn is_word(text: &str) -> bool {
-    !text.is_empty() && word_len(text) == text.len() && words(text).nth(1).is_none()
+    !text.is_empty() && word_len(text) == text.len() && words_contiguous(text).nth(1).is_none()
 }
 
 const fn mask_of([title, code, body, heading]: [bool; 4]) -> FieldMask {
