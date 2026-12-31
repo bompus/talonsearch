@@ -191,7 +191,13 @@ fn said(
 enum BackingOwner {
     Mmap(Mmap),
     Empty,
-    Bytes(#[expect(dead_code, reason = "keeps the slice backing alive for ptr/len")] Arc<[u8]>),
+    Bytes(
+        #[cfg_attr(
+            not(test),
+            expect(dead_code, reason = "keeps the Vec backing alive for ptr/len")
+        )]
+        Arc<Vec<u8>>,
+    ),
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -212,20 +218,20 @@ struct Backing {
 #[cfg(not(target_family = "wasm"))]
 #[expect(
     unsafe_code,
-    reason = "Backing is immutable after construction and owns a Send + Sync Mmap or Arc<[u8]>"
+    reason = "Backing is immutable after construction and owns a Send + Sync Mmap or Arc<Vec<u8>>"
 )]
 unsafe impl Send for Backing {}
 
 #[cfg(not(target_family = "wasm"))]
 #[expect(
     unsafe_code,
-    reason = "Backing is immutable after construction and owns a Send + Sync Mmap or Arc<[u8]>"
+    reason = "Backing is immutable after construction and owns a Send + Sync Mmap or Arc<Vec<u8>>"
 )]
 unsafe impl Sync for Backing {}
 
 #[cfg(target_family = "wasm")]
 struct Backing {
-    data: Arc<[u8]>,
+    data: Arc<Vec<u8>>,
     range: Range<usize>,
 }
 
@@ -248,7 +254,7 @@ impl Backing {
     }
 
     #[cfg(not(target_family = "wasm"))]
-    fn bytes(data: Arc<[u8]>, range: Range<usize>) -> Self {
+    fn bytes(data: Arc<Vec<u8>>, range: Range<usize>) -> Self {
         let slice = &data[range];
         let ptr = slice.as_ptr();
         let len = slice.len();
@@ -256,9 +262,25 @@ impl Backing {
     }
 
     #[cfg(target_family = "wasm")]
-    fn bytes(data: Arc<[u8]>, range: Range<usize>) -> Self {
+    fn bytes(data: Arc<Vec<u8>>, range: Range<usize>) -> Self {
         let _ = &data[range.clone()];
         Self { data, range }
+    }
+
+    #[cfg(test)]
+    fn backing_as_ptr(&self) -> Option<*const u8> {
+        #[cfg(not(target_family = "wasm"))]
+        {
+            if let BackingOwner::Bytes(data) = &self.owner {
+                Some(data.as_ptr())
+            } else {
+                None
+            }
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            Some(self.data.as_ptr())
+        }
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -272,7 +294,7 @@ impl Backing {
         {
             #[expect(
                 unsafe_code,
-                reason = "ptr/len point into the immutable Mmap or Arc<[u8]> held by self.owner"
+                reason = "ptr/len point into the immutable Mmap or Arc<Vec<u8>> held by self.owner"
             )]
             unsafe {
                 std::slice::from_raw_parts(self.ptr, self.len)
@@ -581,13 +603,18 @@ impl fmt::Debug for Checked {
 impl Checked {
     /// A file backed directly by a verified slice of an immutable in-memory buffer (e.g. a bundle).
     pub(crate) fn from_bytes(
-        data: Arc<[u8]>,
+        data: Arc<Vec<u8>>,
         range: Range<usize>,
         segment: String,
         name: &'static str,
         damaged: Arc<OnceLock<Damaged>>,
     ) -> Self {
         Self { mmap: Backing::bytes(data, range), sums: None, segment, name, damaged, broken: None }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn backing_as_ptr(&self) -> Option<*const u8> {
+        self.mmap.backing_as_ptr()
     }
 
     /// A file without checksums.
@@ -701,29 +728,83 @@ impl Checked {
         self.bytes()
     }
 
-    /// Copies the file's current bytes and freshly verifies the copied bytes against the whole-file
-    /// length and XXH64 checksum recorded in `sums.bin`, ignoring cached piece bits and covering
-    /// full `docstore.bin` payloads (including `OneByOne` blocks).
+    /// Verifies the file's current bytes against the whole-file length and XXH64 checksum recorded
+    /// in `sums.bin`, ignoring cached piece bits and covering full `docstore.bin` payloads
+    /// (including `OneByOne` blocks), and returns `(byte_len, crc32)` without copying the file.
     ///
     /// Immutable in-memory bundle slices (`Checked::from_bytes`) already passed per-entry CRC-32
-    /// verification on load and cannot be mutated externally, so their bytes are returned directly.
+    /// verification on load and cannot be mutated externally.
     #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn copy_verified(&self) -> Result<Vec<u8>, Damaged> {
+    pub(crate) fn verify_and_crc32(&self) -> Result<(u64, u32), Damaged> {
         if let Some(why) = &self.broken {
             return Err(why.clone());
         }
+        let bytes = self.bytes();
         if self.mmap.is_immutable_bytes() {
-            return Ok(self.bytes().to_vec());
+            return Ok((bytes.len() as u64, crc32fast::hash(bytes)));
         }
         let Some(sums) = &self.sums else {
             return Err(self.why("it has no recorded checksum"));
         };
-        let copy = self.bytes().to_vec();
-        let actual_sum = whole_sum(copy.chunks(BLOCK).map(xxh64));
-        if (copy.len() as u64, actual_sum) != (sums.whole_len, sums.whole_sum) {
+        if bytes.len() as u64 != sums.whole_len {
             return Err(self.why("it is not as it was written"));
         }
-        Ok(copy)
+        let mut crc = crc32fast::Hasher::new();
+        let mut blocks = Vec::with_capacity(bytes.len().div_ceil(BLOCK));
+        for chunk in bytes.chunks(BLOCK) {
+            crc.update(chunk);
+            blocks.push(xxh64(chunk));
+        }
+        if whole_sum(blocks.into_iter()) != sums.whole_sum {
+            return Err(self.why("it is not as it was written"));
+        }
+        Ok((bytes.len() as u64, crc.finalize()))
+    }
+
+    /// Streams the file's bytes into `out` in bounded `BLOCK`-sized chunks, freezing each chunk
+    /// into `block_buf` before hashing and writing so concurrent mutations to an underlying mmap
+    /// fail verification cleanly rather than corrupting the output bundle.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn stream_verified(
+        &self,
+        expected_len: u64,
+        expected_crc: u32,
+        block_buf: &mut Vec<u8>,
+        out: &mut impl io::Write,
+    ) -> io::Result<()> {
+        if let Some(why) = &self.broken {
+            return Err(why.clone().into());
+        }
+        let bytes = self.bytes();
+        if self.mmap.is_immutable_bytes() {
+            if bytes.len() as u64 != expected_len || crc32fast::hash(bytes) != expected_crc {
+                return Err(self.why("it is not as it was written").into());
+            }
+            return out.write_all(bytes);
+        }
+        let Some(sums) = &self.sums else {
+            return Err(self.why("it has no recorded checksum").into());
+        };
+        let mut crc = crc32fast::Hasher::new();
+        let mut blocks = Vec::with_capacity(bytes.len().div_ceil(BLOCK));
+        let mut written = 0u64;
+        for chunk in bytes.chunks(BLOCK) {
+            block_buf.clear();
+            block_buf.extend_from_slice(chunk);
+            crc.update(block_buf);
+            blocks.push(xxh64(block_buf));
+            out.write_all(block_buf)?;
+            written = written
+                .checked_add(block_buf.len() as u64)
+                .ok_or_else(|| io::Error::other("bundle payload size overflow"))?;
+        }
+        if written != expected_len
+            || crc.finalize() != expected_crc
+            || (written, whole_sum(blocks.into_iter())) != (sums.whole_len, sums.whole_sum)
+        {
+            return Err(self.why("it is not as it was written").into());
+        }
+        Ok(())
     }
 
     /// Whether the `nth` block of `docstore.bin` is as it was written. `bytes` are what its checksum is of.

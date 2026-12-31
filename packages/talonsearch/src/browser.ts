@@ -377,15 +377,19 @@ class DirectBackend implements IndexBackend {
           const begun = runChecked(`{"op":"sync_begin","filter":${question.filter}}`);
           const id = JSON.stringify(begun.sync_id);
           try {
-            for (const docs of batches) {
+            for (let i = 0; i < batches.length; i++) {
+              const docs = batches[i];
+              batches[i] = "";
               runChecked(`{"op":"sync_put","sync_id":${id},"docs":${docs}}`);
             }
+            batches.length = 0;
             const committed = runChecked(
               `{"op":"sync_commit","sync_id":${id},"allow_empty":${question.allowEmpty}}`,
             );
             this.#tidy();
             return committed.answer as T;
           } catch (e) {
+            batches.length = 0;
             if (!(e instanceof EngineStopped)) {
               engine.run(encoder.encode(`{"op":"sync_abort","sync_id":${id}}`));
             }

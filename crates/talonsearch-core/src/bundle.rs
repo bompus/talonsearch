@@ -31,13 +31,15 @@ use std::sync::{Arc, Weak};
 #[cfg(not(target_family = "wasm"))]
 use crate::analyzer::WORD_RULES;
 #[cfg(not(target_family = "wasm"))]
+use crate::checked::Checked;
+#[cfg(not(target_family = "wasm"))]
 use crate::segment::{build_empty_segment, build_segment_from_docs_with_older_dict};
 #[cfg(not(target_family = "wasm"))]
 use crate::{default_threads, freeze, DocInput, StoredDocs};
 #[cfg(not(target_family = "wasm"))]
 use std::fs;
 #[cfg(not(target_family = "wasm"))]
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, Read, Seek, Write};
 #[cfg(not(target_family = "wasm"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -48,6 +50,8 @@ pub const BUNDLE_VERSION: u32 = 1;
 const BUNDLE_FLAGS: u32 = 0;
 const HEADER_BYTES: usize = 24;
 const MAX_TOC_BYTES: usize = 16 * 1024 * 1024;
+#[cfg(not(target_family = "wasm"))]
+const STREAM_BUF_BYTES: usize = 64 * 1024;
 
 /// Summary returned when writing a bundle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -211,10 +215,48 @@ impl Drop for TempDir {
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn write_segment_files(
+pub(crate) enum BundleSource<'a> {
+    Checked(&'a Checked),
+    Bytes(&'static str, Vec<u8>),
+    File(&'static str, fs::File),
+}
+
+#[cfg(not(target_family = "wasm"))]
+struct HashingWriter<'a, W: Write> {
+    inner: &'a mut W,
+    hasher: crc32fast::Hasher,
+    written: u64,
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl<'a, W: Write> HashingWriter<'a, W> {
+    fn new(inner: &'a mut W) -> Self {
+        Self { inner, hasher: crc32fast::Hasher::new(), written: 0 }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+impl<W: Write> Write for HashingWriter<'_, W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.hasher.update(&buf[..n]);
+        self.written = self
+            .written
+            .checked_add(n as u64)
+            .ok_or_else(|| io::Error::other("bundle payload size overflow"))?;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn write_bundle_sources(
     schema: &IndexSchema,
     id_key: Option<IdKey>,
-    files: Vec<(&'static str, Vec<u8>)>,
+    mut sources: Vec<BundleSource<'_>>,
     documents: usize,
     out: &mut impl Write,
 ) -> io::Result<BundleStats> {
@@ -222,20 +264,42 @@ fn write_segment_files(
     if schema.fields.has_text_ids() && id_key.is_none() {
         return Err(invalid_data("index with `text_id` is missing its `id_key`"));
     }
-    let mut entries = Vec::with_capacity(files.len());
+    let mut entries = Vec::with_capacity(sources.len());
     let mut offset = 0u64;
-    for (name, bytes) in &files {
-        let len = bytes.len() as u64;
-        entries.push(BundleEntry {
-            name: (*name).to_owned(),
-            offset,
-            len,
-            crc32: crc32fast::hash(bytes),
-        });
+    let mut scan_buf: Vec<u8> = Vec::new();
+    for source in &mut sources {
+        let (name, len, crc32) = match source {
+            BundleSource::Checked(file) => {
+                let (len, crc32) = file.verify_and_crc32()?;
+                (file.name(), len, crc32)
+            }
+            BundleSource::Bytes(name, bytes) => (*name, bytes.len() as u64, crc32fast::hash(bytes)),
+            BundleSource::File(name, file) => {
+                if scan_buf.is_empty() {
+                    scan_buf.resize(STREAM_BUF_BYTES, 0);
+                }
+                let mut hasher = crc32fast::Hasher::new();
+                let mut len = 0u64;
+                loop {
+                    let n = file.read(&mut scan_buf)?;
+                    if n == 0 {
+                        break;
+                    }
+                    hasher.update(&scan_buf[..n]);
+                    len = len
+                        .checked_add(n as u64)
+                        .ok_or_else(|| io::Error::other("bundle payload size overflow"))?;
+                }
+                (*name, len, hasher.finalize())
+            }
+        };
+        entries.push(BundleEntry { name: name.to_owned(), offset, len, crc32 });
         offset = offset
             .checked_add(len)
             .ok_or_else(|| io::Error::other("bundle payload size overflow"))?;
     }
+    drop(scan_buf);
+
     let toc = BundleToc {
         schema: schema.clone(),
         id_key: schema.fields.has_text_ids().then_some(id_key).flatten(),
@@ -257,9 +321,32 @@ fn write_segment_files(
 
     out.write_all(&header)?;
     out.write_all(&toc_bytes)?;
-    for (_, bytes) in &files {
-        out.write_all(bytes)?;
+
+    let mut block_buf = Vec::new();
+    for (source, entry) in sources.into_iter().zip(&toc.entries) {
+        match source {
+            BundleSource::Checked(file) => {
+                file.stream_verified(entry.len, entry.crc32, &mut block_buf, out)?;
+            }
+            BundleSource::Bytes(_, bytes) => {
+                out.write_all(&bytes)?;
+            }
+            BundleSource::File(name, mut file) => {
+                file.rewind()?;
+                let mut hw = HashingWriter::new(out);
+                let copied = io::copy(&mut file.take(entry.len.saturating_add(1)), &mut hw)?;
+                if copied != entry.len
+                    || hw.written != entry.len
+                    || hw.hasher.finalize() != entry.crc32
+                {
+                    return Err(invalid_data(format!(
+                        "bundle source file `{name}` changed while writing bundle"
+                    )));
+                }
+            }
+        }
     }
+
     let total = (HEADER_BYTES as u64)
         .checked_add(u64::from(toc_len))
         .and_then(|n| n.checked_add(offset))
@@ -268,21 +355,50 @@ fn write_segment_files(
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn build_single_segment_files(
+fn write_segment_dir(
     schema: &IndexSchema,
     id_key: Option<IdKey>,
-    docs: &[DocInput],
+    seg_dir: &Path,
+    documents: usize,
+    out: &mut impl Write,
+) -> io::Result<BundleStats> {
+    let mut sources = Vec::with_capacity(SEGMENT_FILES.len());
+    for &name in SEGMENT_FILES {
+        if name == "sums.bin" {
+            continue;
+        }
+        let path = seg_dir.join(name);
+        match fs::File::open(&path) {
+            Ok(file) => sources.push(BundleSource::File(name, file)),
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    write_bundle_sources(schema, id_key, sources, documents, out)
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn write_single_segment_bundle(
+    schema: &IndexSchema,
+    id_key: Option<IdKey>,
+    docs: Vec<DocInput>,
     threads: usize,
-) -> io::Result<Vec<(&'static str, Vec<u8>)>> {
+    out: &mut impl Write,
+) -> io::Result<BundleStats> {
+    reject_private(schema, None, Some(false))?;
+    if schema.fields.has_text_ids() && id_key.is_none() {
+        return Err(invalid_data("index with `text_id` is missing its `id_key`"));
+    }
     let temp = TempDir::create()?;
     let seg_dir = temp.0.join("seg");
+    let doc_count = docs.len();
     if docs.is_empty() {
         build_empty_segment(&seg_dir, schema)?;
     } else {
         let numbers: Option<Vec<u64>> =
             id_key.map(|key| docs.iter().map(|doc| key.number_of(&doc.key)).collect());
         build_segment_from_docs_with_older_dict(
-            docs,
+            &docs,
             numbers.as_deref(),
             &seg_dir,
             schema,
@@ -290,19 +406,8 @@ fn build_single_segment_files(
             None,
         )?;
     }
-    let mut files = Vec::with_capacity(SEGMENT_FILES.len());
-    for &name in SEGMENT_FILES {
-        if name == "sums.bin" {
-            continue;
-        }
-        let path = seg_dir.join(name);
-        match fs::read(&path) {
-            Ok(bytes) => files.push((name, bytes)),
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(files)
+    drop(docs);
+    write_segment_dir(schema, id_key, &seg_dir, doc_count, out)
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -361,8 +466,7 @@ pub fn write_bundle_from_dir(index_dir: &Path, out: &mut impl Write) -> io::Resu
             docs.push(doc?);
             Ok(())
         })?;
-        let files = build_single_segment_files(&schema, bundle_key, &docs, default_threads())?;
-        write_segment_files(&schema, bundle_key, files, docs.len(), out)
+        write_single_segment_bundle(&schema, bundle_key, docs, default_threads(), out)
     })
 }
 
@@ -496,20 +600,18 @@ impl EngineCore {
                 && snap.segments[0].has_sums()
                 && !snap.segments[0].has_docstore_dict()
             {
-                let files = snap.segments[0].verified_bundle_files()?;
-                return write_segment_files(
+                let sources = snap.segments[0].verified_bundle_sources()?;
+                return write_bundle_sources(
                     &self.schema,
                     None,
-                    files,
+                    sources,
                     snap.meta.doc_count as usize,
                     out,
                 );
             }
             let bundle_key = fresh_bundle_key(&self.schema, self.mapper.id_key());
             let docs = collect_live_docs(&snap)?;
-            let files =
-                build_single_segment_files(&self.schema, bundle_key, &docs, default_threads())?;
-            write_segment_files(&self.schema, bundle_key, files, docs.len(), out)
+            write_single_segment_bundle(&self.schema, bundle_key, docs, default_threads(), out)
         })
     }
 
@@ -622,7 +724,7 @@ impl TalonEngine {
             return Err(invalid_data("bundle has unexpected trailing bytes"));
         }
 
-        let data: Arc<[u8]> = Arc::from(bytes);
+        let data = Arc::new(bytes);
         let (segments, tombstones, meta) = crate::checked::whole(|| {
             let seg = Arc::new(MmapSegment::open_from_bytes("bundle".to_owned(), data, &ranges)?);
             let segments = vec![seg];
@@ -672,10 +774,182 @@ impl TalonEngine {
 
 #[cfg(all(test, not(target_family = "wasm")))]
 mod tests {
+    use super::{write_segment_dir, HEADER_BYTES};
+    use crate::segment::build_segment_from_docs;
     use crate::{DocInput, IndexSchema, TalonEngine};
     use std::fs;
-    use std::io::ErrorKind;
+    use std::io::{self, ErrorKind, Seek, SeekFrom, Write};
     use std::sync::{Arc, Barrier};
+
+    #[test]
+    fn from_bundle_reuses_input_vec_without_copying() {
+        let dir =
+            std::env::temp_dir().join(format!("talon_bundle_zero_copy_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let eng = TalonEngine::create_empty(&dir, IndexSchema::default()).unwrap();
+        eng.upsert_batch_live(vec![
+            DocInput {
+                id: 1,
+                title: "Zero copy lantern".into(),
+                body: "Direct Arc<Vec<u8>> backing".into(),
+                ..DocInput::default()
+            },
+            DocInput {
+                id: 2,
+                title: "Camp kettle".into(),
+                body: "No second allocation".into(),
+                ..DocInput::default()
+            },
+        ])
+        .unwrap();
+        let mut bytes = Vec::new();
+        eng.write_bundle(&mut bytes).unwrap();
+        drop(eng);
+        let _ = fs::remove_dir_all(&dir);
+
+        let toc_len = u32::from_le_bytes(bytes[16..20].try_into().unwrap()) as usize;
+        let payload_start = HEADER_BYTES + toc_len;
+        let orig_ptr = bytes.as_ptr();
+
+        let loaded = TalonEngine::from_bundle(bytes).unwrap();
+        let snap = loaded.core.snap.load();
+        assert_eq!(snap.segments[0].postings.backing_as_ptr(), Some(orig_ptr));
+        assert_eq!(
+            snap.segments[0].postings.raw().as_ptr() as usize,
+            orig_ptr as usize + payload_start
+        );
+        assert_eq!(loaded.search_parsed("lantern", 10).unwrap().hits[0].id, 1);
+    }
+
+    #[test]
+    fn streaming_write_segment_dir_rejects_concurrent_truncation_extension_and_mutation() {
+        struct MutateAfterHeader<F: FnOnce()> {
+            buf: Vec<u8>,
+            writes: usize,
+            hook: Option<F>,
+        }
+
+        impl<F: FnOnce()> Write for MutateAfterHeader<F> {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                self.buf.extend_from_slice(data);
+                self.writes += 1;
+                // Write 1 is the 24-byte header, write 2 is the TOC; trigger right before Pass 2.
+                if self.writes == 2 {
+                    if let Some(hook) = self.hook.take() {
+                        hook();
+                    }
+                }
+                Ok(data.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("talon_bundle_stream_mut_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let seg_dir = dir.join("seg");
+        let schema = IndexSchema::default();
+        let docs = vec![
+            DocInput {
+                id: 1,
+                title: "Enamel kettle".into(),
+                body: "Streaming bundle verification".into(),
+                ..DocInput::default()
+            },
+            DocInput {
+                id: 2,
+                title: "Camp lantern".into(),
+                body: "Detects mid-stream changes".into(),
+                ..DocInput::default()
+            },
+        ];
+        build_segment_from_docs(&docs, &seg_dir, &schema, 1).unwrap();
+
+        // Clean streaming write produces a valid bundle that opens and searches cleanly.
+        let mut clean = Vec::new();
+        let stats = write_segment_dir(&schema, None, &seg_dir, docs.len(), &mut clean).unwrap();
+        assert_eq!(stats.documents, 2);
+        assert_eq!(stats.bytes as usize, clean.len());
+        let opened = TalonEngine::from_bundle(clean).unwrap();
+        assert_eq!(opened.search_parsed("kettle", 10).unwrap().hits[0].id, 1);
+
+        let postings_path = seg_dir.join("postings.bin");
+        let orig_postings = fs::read(&postings_path).unwrap();
+        assert_ne!(orig_postings.len(), 0);
+
+        // 1. In-place byte flip between Pass 1 and Pass 2 -> CRC-32 mismatch.
+        let p = postings_path.clone();
+        let orig = orig_postings.clone();
+        let mut w = MutateAfterHeader {
+            buf: Vec::new(),
+            writes: 0,
+            hook: Some(move || {
+                let mut f = fs::OpenOptions::new().read(true).write(true).open(&p).unwrap();
+                f.seek(SeekFrom::Start(0)).unwrap();
+                f.write_all(&[orig[0] ^ 0x01]).unwrap();
+            }),
+        };
+        let err = write_segment_dir(&schema, None, &seg_dir, docs.len(), &mut w).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData, "{err}");
+        fs::write(&postings_path, &orig_postings).unwrap();
+
+        // 2. In-place truncation between Pass 1 and Pass 2 -> byte-count mismatch.
+        let p = postings_path.clone();
+        let new_len = orig_postings.len() as u64 - 1;
+        let mut w = MutateAfterHeader {
+            buf: Vec::new(),
+            writes: 0,
+            hook: Some(move || {
+                let f = fs::OpenOptions::new().write(true).open(&p).unwrap();
+                f.set_len(new_len).unwrap();
+            }),
+        };
+        let err = write_segment_dir(&schema, None, &seg_dir, docs.len(), &mut w).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData, "{err}");
+        fs::write(&postings_path, &orig_postings).unwrap();
+
+        // 3. In-place extension between Pass 1 and Pass 2 -> byte-count mismatch.
+        let p = postings_path.clone();
+        let mut w = MutateAfterHeader {
+            buf: Vec::new(),
+            writes: 0,
+            hook: Some(move || {
+                let mut f = fs::OpenOptions::new().append(true).open(&p).unwrap();
+                f.write_all(&[0xaa]).unwrap();
+            }),
+        };
+        let err = write_segment_dir(&schema, None, &seg_dir, docs.len(), &mut w).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData, "{err}");
+
+        // 4. Fast-path mmap mutation between Pass 1 and Pass 2 -> damaged error.
+        let fast_dir = dir.join("fast_idx");
+        let fast_eng = TalonEngine::create_empty(&fast_dir, IndexSchema::default()).unwrap();
+        fast_eng.upsert_batch_live(docs).unwrap();
+        fast_eng.compact(1).unwrap();
+        let fast_postings = fs::read_dir(&fast_dir)
+            .unwrap()
+            .map(|e| e.unwrap().path().join("postings.bin"))
+            .find(|p| p.is_file())
+            .unwrap();
+        let fast_orig = fs::read(&fast_postings).unwrap();
+        let mut w = MutateAfterHeader {
+            buf: Vec::new(),
+            writes: 0,
+            hook: Some(move || {
+                let mut f =
+                    fs::OpenOptions::new().read(true).write(true).open(&fast_postings).unwrap();
+                f.seek(SeekFrom::Start(0)).unwrap();
+                f.write_all(&[fast_orig[0] ^ 0x01]).unwrap();
+            }),
+        };
+        let err = fast_eng.write_bundle(&mut w).unwrap_err();
+        assert!(crate::is_damaged(&err), "expected damaged error, got: {err}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn concurrent_bundle_file_writers_never_clobber_each_other() {

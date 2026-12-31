@@ -17,19 +17,16 @@
 use rustc_hash::FxHashSet;
 use serde_json::json;
 use std::cell::{Cell, RefCell};
-#[cfg(target_family = "wasm")]
 use std::sync::Arc;
-use talonsearch_core::{command, pack_json, spelling_hint, IndexSchema, TalonEngine};
-#[cfg(target_family = "wasm")]
-use talonsearch_core::{DocInput, Mapped};
+use talonsearch_core::{
+    command, pack_json, spelling_hint, DocInput, IndexSchema, Mapped, TalonEngine,
+};
 
 /// About how much text of documents a command of `changes` has.
-#[cfg(target_family = "wasm")]
 const CHANGES_BYTES: usize = 1 << 20;
 /// A larger question gives its memory back.
 const KEPT_BYTES: usize = 1 << 20;
 
-#[cfg(target_family = "wasm")]
 type Docs = Vec<Arc<DocInput>>;
 
 /// What the index had before a write.
@@ -41,9 +38,9 @@ struct Noted {
 }
 
 /// What a write changed and `changes` has not given yet.
-#[cfg(target_family = "wasm")]
 struct Changed {
     docs: Docs,
+    cursor: usize,
     deleted: Docs,
 }
 
@@ -62,6 +59,16 @@ thread_local! {
 pub extern "C" fn room(bytes: usize) -> *mut u8 {
     QUESTION.with_borrow_mut(|question| {
         question.clear();
+        if question.capacity() < bytes {
+            if bytes > KEPT_BYTES {
+                // Allocate exact capacity for large payloads (such as `.tsb` bundles) so `Vec`'s
+                // amortized doubling never over-allocates unshrinkable `wasm32` linear memory.
+                *question = Vec::new();
+                question.reserve_exact(bytes);
+            } else {
+                question.reserve(bytes);
+            }
+        }
         question.resize(bytes, 0);
         question.as_mut_ptr()
     })
@@ -221,7 +228,7 @@ pub extern "C" fn changes() -> *const u8 {
                         let live: FxHashSet<u64> = live.iter().map(|d| d.id).collect();
                         deleted.retain(|d| !live.contains(&d.id));
                     }
-                    Changed { docs, deleted }
+                    Changed { docs, cursor: 0, deleted }
                 });
                 let next = next_changes(index, left);
                 if next.is_empty() {
@@ -234,30 +241,30 @@ pub extern "C" fn changes() -> *const u8 {
     })
 }
 
-/// A command with the next of these documents, which it takes from `left`.
-#[cfg(target_family = "wasm")]
+/// A command with the next of these documents, advancing `left.cursor` in O(1) per document.
 fn next_changes(index: &TalonEngine, left: &mut Changed) -> Vec<u8> {
     if !left.deleted.is_empty() {
         let id = |d: Arc<DocInput>| if d.key.is_empty() { json!(d.id) } else { json!(d.key) };
-        let ids: Vec<_> = left.deleted.drain(..).map(id).collect();
+        let ids: Vec<_> = std::mem::take(&mut left.deleted).into_iter().map(id).collect();
         return json!({ "op": "delete", "ids": ids }).to_string().into_bytes();
     }
+    if left.cursor >= left.docs.len() {
+        left.docs = Vec::new();
+        left.cursor = 0;
+        return Vec::new();
+    }
     let mut out = br#"{"op":"upsert","docs":["#.to_vec();
-    let start = out.len();
-    let mut taken = 0;
-    for doc in &left.docs {
-        if out.len() >= CHANGES_BYTES {
-            break;
-        }
+    while left.cursor < left.docs.len() && out.len() < CHANGES_BYTES {
+        let doc = &left.docs[left.cursor];
         let doc = Mapped { mapper: Arc::clone(index.mapper()), inner: &**doc };
         // Into memory, and the engine has read these values from JSON.
         let _ = serde_json::to_writer(&mut out, &doc);
         out.push(b',');
-        taken += 1;
+        left.cursor += 1;
     }
-    left.docs.drain(..taken);
-    if out.len() == start {
-        return Vec::new();
+    if left.cursor >= left.docs.len() {
+        left.docs = Vec::new();
+        left.cursor = 0;
     }
     out.pop();
     out.extend_from_slice(b"]}");
@@ -631,5 +638,71 @@ mod tests {
         assert_eq!(got["ok"], json!(true), "{got}");
         assert_eq!(got["doc"]["slug"], json!("docs/intro"), "{got}");
         INDEX.set(None);
+    }
+
+    #[test]
+    fn next_changes_paginates_multi_chunk_streams_and_frees_state() {
+        let eng = new_index(IndexSchema::default()).unwrap();
+        let payload = "x".repeat(4096);
+        // ~600 docs * ~4.1 KiB JSON > 2.4 MiB -> guaranteed >= 3 chunks at CHANGES_BYTES (1 MiB).
+        let docs: Docs = (1..=600)
+            .map(|id| {
+                Arc::new(DocInput {
+                    id,
+                    title: format!("Doc {id}"),
+                    body: payload.clone(),
+                    ..DocInput::default()
+                })
+            })
+            .collect();
+        let deleted: Docs = vec![
+            Arc::new(DocInput { id: 9001, ..DocInput::default() }),
+            Arc::new(DocInput { id: 9002, key: "slug/removed".into(), ..DocInput::default() }),
+        ];
+
+        let mut left = Changed { docs, cursor: 0, deleted };
+
+        // First chunk drains deletions and releases the `deleted` buffer.
+        let first = next_changes(&eng, &mut left);
+        let first_json: Value = serde_json::from_slice(&first).unwrap();
+        assert_eq!(first_json, json!({ "op": "delete", "ids": [9001, "slug/removed"] }));
+        assert_eq!(left.deleted.len(), 0);
+        assert_eq!(left.deleted.capacity(), 0);
+
+        // Subsequent chunks advance the cursor without shifting `left.docs`.
+        let mut seen_ids = Vec::new();
+        let mut upsert_chunks = 0;
+        loop {
+            let chunk = next_changes(&eng, &mut left);
+            if chunk.is_empty() {
+                break;
+            }
+            upsert_chunks += 1;
+            let parsed: Value = serde_json::from_slice(&chunk).unwrap();
+            assert_eq!(parsed["op"], json!("upsert"));
+            let batch = parsed["docs"].as_array().unwrap();
+            assert_ne!(batch.len(), 0);
+            for doc in batch {
+                seen_ids.push(doc["id"].as_u64().unwrap());
+            }
+        }
+        assert!(upsert_chunks >= 3, "expected >= 3 upsert chunks, got {upsert_chunks}");
+        assert_eq!(seen_ids, (1..=600).collect::<Vec<u64>>());
+        assert_eq!(left.docs.len(), 0);
+        assert_eq!(left.docs.capacity(), 0);
+        assert_eq!(left.cursor, 0);
+        assert_eq!(next_changes(&eng, &mut left), [] as [u8; 0]);
+    }
+
+    #[test]
+    fn room_allocates_exact_capacity_for_large_payloads() {
+        let _ = room(64);
+        let target = KEPT_BYTES + 12_345;
+        let _ = room(target);
+        QUESTION.with_borrow(|q| {
+            assert_eq!(q.len(), target);
+            assert_eq!(q.capacity(), target);
+        });
+        QUESTION.with_borrow_mut(|q| *q = Vec::new());
     }
 }

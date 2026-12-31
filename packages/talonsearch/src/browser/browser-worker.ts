@@ -348,17 +348,24 @@ class Index {
         checked(answer);
         return answer;
       };
-      const begun = checked(run(`{"op":"sync_begin","filter":${filter}}`));
-      const id = JSON.stringify(begun.sync_id);
+      let id: string | undefined;
       try {
-        for (const docs of batches) {
+        const begun = checked(run(`{"op":"sync_begin","filter":${filter}}`));
+        id = JSON.stringify(begun.sync_id);
+        for (let i = 0; i < batches.length; i++) {
+          const docs = batches[i];
+          batches[i] = "";
           run(`{"op":"sync_put","sync_id":${id},"docs":${docs}}`);
         }
+        batches.length = 0;
         const answer = run(`{"op":"sync_commit","sync_id":${id},"allow_empty":${allowEmpty}}`);
         return { answer, changes: this.#docs ? engine.changes() : [] };
       } catch (e) {
+        batches.length = 0;
         if (!(e instanceof EngineStopped)) {
-          engine.run(encoder.encode(`{"op":"sync_abort","sync_id":${id}}`));
+          if (id !== undefined) {
+            engine.run(encoder.encode(`{"op":"sync_abort","sync_id":${id}}`));
+          }
           engine.clearChanges();
         }
         throw e;

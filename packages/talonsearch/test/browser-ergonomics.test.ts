@@ -697,17 +697,14 @@ describe("main-thread mode (worker: false) with DirectBackend", () => {
 
     // 2. Worker mode (real browser-worker.ts): EMPTY_WASM -> code: "engine_stopped".
     const g = globalThis as Record<string, unknown>;
-    const hadOnMessage = Object.hasOwn(g, "onmessage");
-    const prevOnMessage = g["onmessage"];
     const hadPostMessage = Object.hasOwn(g, "postMessage");
     const prevPostMessage = g["postMessage"];
     try {
-      const workerModulePath = "../src/browser/browser-worker.ts";
-      await import(workerModulePath);
+      const workerOnMessage = await getWorkerOnMessage();
       const sendToWorker = (asked: Asked): Promise<Told> =>
         new Promise((resolve) => {
           g["postMessage"] = (told: Told) => resolve(told);
-          (g["onmessage"] as (ev: { data: Asked }) => void)({ data: asked });
+          workerOnMessage({ data: asked });
         });
 
       const badWasmReply = await sendToWorker({
@@ -743,11 +740,6 @@ describe("main-thread mode (worker: false) with DirectBackend", () => {
         error: "unknown field type `titel`",
       });
     } finally {
-      if (hadOnMessage) {
-        g["onmessage"] = prevOnMessage;
-      } else {
-        delete g["onmessage"];
-      }
       if (hadPostMessage) {
         g["postMessage"] = prevPostMessage;
       } else {
@@ -779,4 +771,96 @@ describe("main-thread mode (worker: false) with DirectBackend", () => {
     expect(instances()).toBe(2);
     resilient.close();
   });
+
+  test("runs multi-batch sync cleanly in worker mode", async () => {
+    const mod = new WebAssembly.Module(EMPTY_WASM);
+    const { commands } = installFakeWasmEngine();
+
+    // Multi-batch sync in worker mode (real browser-worker.ts).
+    const g = globalThis as Record<string, unknown>;
+    const hadPostMessage = Object.hasOwn(g, "postMessage");
+    const prevPostMessage = g["postMessage"];
+    try {
+      const workerOnMessage = await getWorkerOnMessage();
+      const sendToWorker = (asked: Asked): Promise<Told> =>
+        new Promise((resolve) => {
+          g["postMessage"] = (told: Told) => resolve(told);
+          workerOnMessage({ data: asked });
+        });
+
+      expect(
+        await sendToWorker({
+          id: 10,
+          op: "open",
+          name: undefined,
+          schema: undefined,
+          wasmModule: mod,
+        }),
+      ).toEqual({ id: 10, ok: true, value: undefined });
+
+      // Send two batches to sync 1 and commit.
+      expect(
+        await sendToWorker({
+          id: 11,
+          op: "sync_docs",
+          sync: 1,
+          docs: '[{"id":1,"title":"Batch one"}]',
+        }),
+      ).toEqual({ id: 11, ok: true, value: undefined });
+      expect(
+        await sendToWorker({
+          id: 12,
+          op: "sync_docs",
+          sync: 1,
+          docs: '[{"id":2,"title":"Batch two"}]',
+        }),
+      ).toEqual({ id: 12, ok: true, value: undefined });
+      const syncReply = await sendToWorker({
+        id: 13,
+        op: "sync",
+        sync: 1,
+        filter: "{}",
+        allowEmpty: false,
+      });
+      expect(syncReply.ok).toBe(true);
+      if (syncReply.ok) {
+        expect(JSON.parse(syncReply.value as string)).toEqual({
+          ok: true,
+          sync: { written: 2, unchanged: 0, deleted: 0 },
+        });
+      }
+      const putCommands = commands.filter((c) => c.includes('"sync_put"'));
+      expect(putCommands).toHaveLength(2);
+      expect(putCommands[0]).toContain("Batch one");
+      expect(putCommands[1]).toContain("Batch two");
+    } finally {
+      if (hadPostMessage) {
+        g["postMessage"] = prevPostMessage;
+      } else {
+        delete g["postMessage"];
+      }
+    }
+  });
 });
+
+let cachedWorkerOnMessage: ((ev: { data: Asked }) => void) | undefined;
+async function getWorkerOnMessage(): Promise<(ev: { data: Asked }) => void> {
+  if (cachedWorkerOnMessage) {
+    return cachedWorkerOnMessage;
+  }
+  const g = globalThis as Record<string, unknown>;
+  const hadOnMessage = Object.hasOwn(g, "onmessage");
+  const prevOnMessage = g["onmessage"];
+  try {
+    const workerModulePath = "../src/browser/browser-worker.ts";
+    await import(workerModulePath);
+    cachedWorkerOnMessage = g["onmessage"] as (ev: { data: Asked }) => void;
+    return cachedWorkerOnMessage;
+  } finally {
+    if (hadOnMessage) {
+      g["onmessage"] = prevOnMessage;
+    } else {
+      delete g["onmessage"];
+    }
+  }
+}

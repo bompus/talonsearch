@@ -3757,7 +3757,7 @@ impl MmapSegment {
     /// Works identically on native targets and `wasm32` with zero disk I/O or `mmap`.
     pub(crate) fn open_from_bytes(
         name: String,
-        data: Arc<[u8]>,
+        data: Arc<Vec<u8>>,
         entries: &FxHashMap<String, Range<usize>>,
     ) -> io::Result<Self> {
         let damaged: Arc<OnceLock<Damaged>> = Arc::default();
@@ -3904,12 +3904,14 @@ impl MmapSegment {
         }
     }
 
-    /// Reads every verified file of this segment for direct bundling without re-indexing.
-    /// Copies each file's bytes and freshly verifies them against the whole-file checksums
-    /// recorded in `sums.bin` (bypassing cached piece bits and covering full `docstore.bin`
-    /// payloads, including `OneByOne` blocks).
+    /// Returns every segment file in bundle order for direct streaming bundle export without
+    /// re-indexing or buffering all segment files simultaneously in RAM.
     #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn verified_bundle_files(&self) -> io::Result<Vec<(&'static str, Vec<u8>)>> {
+    pub(crate) fn verified_bundle_sources(
+        &self,
+    ) -> io::Result<Vec<crate::bundle::BundleSource<'_>>> {
+        use crate::bundle::BundleSource;
+
         if let Some(why) = self.damaged.get() {
             return Err(why.clone().into());
         }
@@ -3927,27 +3929,23 @@ impl MmapSegment {
         }
         self.stored.check_found()?;
         let mut files = Vec::with_capacity(SEGMENT_FILES.len());
-        let push = |out: &mut Vec<(&'static str, Vec<u8>)>, file: &Checked| -> io::Result<()> {
-            out.push((file.name(), file.copy_verified()?));
-            Ok(())
-        };
-        push(&mut files, &self.postings)?;
-        push(&mut files, &self.positions)?;
-        push(&mut files, &self.title_postings)?;
-        push(&mut files, &self.title_positions)?;
-        push(&mut files, &self.stored.docstore)?;
-        push(&mut files, &self.stored.docstore_idx.file)?;
-        push(&mut files, &self.stored.docids)?;
-        push(&mut files, &self.roaring_file)?;
+        files.push(BundleSource::Checked(&self.postings));
+        files.push(BundleSource::Checked(&self.positions));
+        files.push(BundleSource::Checked(&self.title_postings));
+        files.push(BundleSource::Checked(&self.title_positions));
+        files.push(BundleSource::Checked(&self.stored.docstore));
+        files.push(BundleSource::Checked(&self.stored.docstore_idx.file));
+        files.push(BundleSource::Checked(&self.stored.docids));
+        files.push(BundleSource::Checked(&self.roaring_file));
         let dict = self.dict.as_ref().map_err(|why| io::Error::from(why.clone()))?;
-        push(&mut files, dict.file())?;
+        files.push(BundleSource::Checked(dict.file()));
         let infix = self.infix.as_ref().map_err(|why| io::Error::from(why.clone()))?;
-        push(&mut files, infix.file())?;
+        files.push(BundleSource::Checked(infix.file()));
         let meta_bytes = serde_json::to_vec(&self.stored.meta).map_err(io::Error::other)?;
-        files.push(("meta.json", meta_bytes));
+        files.push(BundleSource::Bytes("meta.json", meta_bytes));
         if let Some(own) = self.own.as_deref() {
             let own = own.as_ref().map_err(|why| io::Error::from(why.clone()))?;
-            push(&mut files, own.file())?;
+            files.push(BundleSource::Checked(own.file()));
         }
         Ok(files)
     }

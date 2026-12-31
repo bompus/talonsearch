@@ -1100,7 +1100,7 @@ pub(crate) mod tests {
 
         let len = rebuilt.len();
         let infix = InfixDict::open(Checked::from_bytes(
-            std::sync::Arc::from(rebuilt),
+            std::sync::Arc::new(rebuilt),
             0..len,
             "bundle".to_owned(),
             "infix.zst",
@@ -1151,7 +1151,7 @@ pub(crate) mod tests {
 
         let len = rebuilt.len();
         let infix = InfixDict::open(Checked::from_bytes(
-            std::sync::Arc::from(rebuilt),
+            std::sync::Arc::new(rebuilt),
             0..len,
             "bundle".to_owned(),
             "infix.zst",
@@ -1172,7 +1172,7 @@ pub(crate) mod tests {
         let valid_raw = bytes_of(&valid_long);
         let valid_len = valid_raw.len();
         let valid_infix = InfixDict::open(Checked::from_bytes(
-            std::sync::Arc::from(valid_raw),
+            std::sync::Arc::new(valid_raw),
             0..valid_len,
             "bundle".to_owned(),
             "infix.zst",
