@@ -799,6 +799,11 @@ pub struct TermDict {
 }
 
 impl TermDict {
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) const fn file(&self) -> &Checked {
+        &self.file
+    }
+
     pub(crate) fn open(file: Checked) -> io::Result<Self> {
         let mmap = file.raw();
         if mmap.len() < TERM_DICT_HDR {

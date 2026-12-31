@@ -19,6 +19,7 @@ export type Question =
       wasmUrl?: string;
       wasmModule?: WebAssembly.Module;
     }
+  | { op: "open_bundle"; bytes: ArrayBuffer }
   /** A command that changes nothing. */
   | { op: "read"; command: string }
   | { op: "ids"; request: string }
@@ -51,6 +52,7 @@ interface Answer {
 const FEW = 1000;
 
 const encoder = new TextEncoder();
+const decoder = new TextDecoder();
 
 function failure(code: string, message: string, cause?: unknown): Error {
   return Object.assign(new Error(message, { cause }), { code });
@@ -64,11 +66,41 @@ function checked(answer: string): Answer {
   return parsed;
 }
 
+const BUNDLE_MAGIC = "TSBUNDLE";
+const BUNDLE_HEADER_BYTES = 24;
+const MAX_BUNDLE_TOC_BYTES = 16 * 1024 * 1024;
+
+/** Reads the bundle's JSON TOC header before loading WASM so English/`none` bundles pick `talonsearch-en.wasm`. */
+function bundleNeedsAllStemmers(bytes: Uint8Array): boolean {
+  if (bytes.byteLength < BUNDLE_HEADER_BYTES) {
+    return false;
+  }
+  for (let i = 0; i < BUNDLE_MAGIC.length; i++) {
+    if (bytes[i] !== BUNDLE_MAGIC.charCodeAt(i)) {
+      return false;
+    }
+  }
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const tocLen = view.getUint32(16, true);
+  if (tocLen > MAX_BUNDLE_TOC_BYTES || BUNDLE_HEADER_BYTES + tocLen > bytes.byteLength) {
+    return false;
+  }
+  try {
+    const toc = JSON.parse(
+      decoder.decode(bytes.subarray(BUNDLE_HEADER_BYTES, BUNDLE_HEADER_BYTES + tocLen)),
+    ) as { schema?: { language?: unknown } };
+    const lang = toc.schema?.language;
+    return typeof lang === "string" && lang !== "english" && lang !== "none";
+  } catch {
+    return false;
+  }
+}
 class Index {
   #module: WebAssembly.Module;
   #allStemmers: boolean;
   readonly #customModule: boolean;
   readonly #name: string | undefined;
+  readonly #readOnly: boolean;
   #schema: string;
   #docs: KeptDocs | undefined;
   /** Tells the other tabs that there are new entries. */
@@ -90,11 +122,13 @@ class Index {
     customModule: boolean,
     name: string | undefined,
     schema: string,
+    readOnly = false,
   ) {
     this.#module = module;
     this.#allStemmers = allStemmers;
     this.#customModule = customModule;
     this.#name = name;
+    this.#readOnly = readOnly;
     this.#schema = schema;
   }
 
@@ -117,6 +151,17 @@ class Index {
     if (name !== undefined) {
       await index.#openKept(name, schema);
     }
+    return index;
+  }
+
+  static async openBundle(buffer: ArrayBuffer): Promise<Index> {
+    const bytes = new Uint8Array(buffer);
+    const allStemmers = bundleNeedsAllStemmers(bytes);
+    const module = await loadEngine(allStemmers).catch((e: unknown) => {
+      throw failure("engine_stopped", `the search engine did not start: ${String(e)}`, e);
+    });
+    const index = new Index(module, allStemmers, false, undefined, "", true);
+    index.#engine = WasmEngine.fromBundle(module, bytes);
     return index;
   }
 
@@ -233,7 +278,16 @@ class Index {
     }
   }
 
+  #assertWritable(): void {
+    if (this.#readOnly) {
+      throw failure("read_only", "bundle index is read-only");
+    }
+  }
+
   write(command: string): Promise<string> {
+    if (this.#readOnly) {
+      return Promise.reject(failure("read_only", "bundle index is read-only"));
+    }
     const bytes = encoder.encode(command);
     return this.#write((engine) => {
       const answer = engine.run(bytes);
@@ -243,6 +297,9 @@ class Index {
   }
 
   update(command: string): Promise<string> {
+    if (this.#readOnly) {
+      return Promise.reject(failure("read_only", "bundle index is read-only"));
+    }
     const bytes = encoder.encode(command);
     return this.#write((engine) => {
       if (this.#docs) {
@@ -262,6 +319,7 @@ class Index {
   }
 
   addToSync(sync: number, docs: string): void {
+    this.#assertWritable();
     const batches = this.#syncs.get(sync);
     if (batches) {
       batches.push(docs);
@@ -275,6 +333,10 @@ class Index {
   }
 
   sync(sync: number, filter: string, allowEmpty: boolean): Promise<string> {
+    if (this.#readOnly) {
+      this.#syncs.delete(sync);
+      return Promise.reject(failure("read_only", "bundle index is read-only"));
+    }
     const batches = this.#syncs.get(sync) ?? [];
     this.#syncs.delete(sync);
     return this.#write((engine) => {
@@ -306,6 +368,7 @@ class Index {
 
   persist(): Promise<void> {
     return this.#inTurn(async () => {
+      this.#assertWritable();
       const docs = this.#docs;
       if (!docs) {
         throw new Error("this index is only in memory; `openOrCreate` keeps one");
@@ -687,6 +750,11 @@ let opened: Promise<Index> | undefined;
 async function answer(asked: Asked): Promise<unknown> {
   if (asked.op === "open") {
     opened = Index.open(asked.name, asked.schema, asked.wasmUrl, asked.wasmModule);
+    await opened;
+    return undefined;
+  }
+  if (asked.op === "open_bundle") {
+    opened = Index.openBundle(asked.bytes);
     await opened;
     return undefined;
   }

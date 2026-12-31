@@ -456,7 +456,7 @@ impl Planner<'_> {
                     }
                 }
             }
-            metas.sort_unstable_by_key(|m| m.tid);
+            crate::sort::unstable_by(&mut metas, |a, b| a.tid.cmp(&b.tid));
             segments.push(metas);
         }
 

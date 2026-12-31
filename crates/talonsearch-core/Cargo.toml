@@ -34,6 +34,9 @@ serde_json = { workspace = true, features = ["raw_value"] }
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 zstd.workspace = true
 
+[target.'cfg(target_family = "wasm")'.dependencies]
+ruzstd.workspace = true
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 

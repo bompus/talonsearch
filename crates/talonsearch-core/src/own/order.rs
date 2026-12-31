@@ -311,7 +311,7 @@ impl<'a> Order<'a> {
             let block = best[i].1;
             (first + block, bounds(block).1 < best[8].0)
         });
-        blocks.sort_unstable();
+        crate::sort::unstable(&mut blocks);
         Some(Leading::Blocks(blocks))
     }
 

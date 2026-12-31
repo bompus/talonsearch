@@ -55,6 +55,7 @@ interface FfiResponse {
   schema?: IndexSchema;
   meta?: SegmentMeta;
   documents?: number;
+  bytes?: number;
   l0_docs?: number;
   segment_count?: number;
   writer_health?: WriterHealth;
@@ -647,6 +648,12 @@ export class TalonNativeIndexBase<
       throw new Error("compact returned no metadata");
     }
     return r.meta;
+  }
+
+  /** Writes a single-file read-only browser bundle (`.tsb`) to `filePath`. */
+  writeBundle(filePath: string): { documents: number; bytes: number } {
+    const r = this.exec({ op: "write_bundle", path: filePath });
+    return { documents: r.documents ?? 0, bytes: r.bytes ?? 0 };
   }
 
   stats(): NativeStatsResponse {

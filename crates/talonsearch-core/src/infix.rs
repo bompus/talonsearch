@@ -140,6 +140,11 @@ fn kept<'a, T>(
 }
 
 impl InfixDict {
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) const fn file(&self) -> &Checked {
+        &self.file
+    }
+
     pub(crate) fn open(file: Checked) -> io::Result<Self> {
         let mmap = file.raw();
         let number = |at: usize| {
@@ -193,29 +198,75 @@ impl InfixDict {
     }
 
     fn keys(&self) -> &BlockKeys {
-        #[cfg(target_family = "wasm")]
-        {
-            unreachable!("disk infix index is unavailable in wasm")
+        let read = || {
+            let blocks = self.block_count();
+            let raw = unpack_part(self.section(1)?)?;
+            if raw.len() != blocks * 10 {
+                return Err(damaged("the list of its blocks has a wrong length"));
+            }
+            let (first, lengths) = raw.split_at(blocks * 8);
+            let (shortest, longest) = lengths.split_at(blocks);
+            let first = first.as_chunks().0.iter().map(|b| u64::from_be_bytes(*b));
+            Ok(BlockKeys {
+                first: first.collect(),
+                shortest: shortest.to_vec(),
+                longest: longest.to_vec(),
+            })
+        };
+        kept(&self.file, &self.keys, read)
+    }
+
+    fn decode_part_bytes(raw: &[u8], count: usize) -> io::Result<Part> {
+        let mut cur = 0;
+        let mut block_ends = vec![0u32];
+        for _ in 0..count.div_ceil(FC_BLOCK) {
+            if cur >= raw.len() {
+                return Err(damaged("a part is truncated"));
+            }
+            let next = block_ends[block_ends.len() - 1]
+                .checked_add(read_varint(raw, &mut cur))
+                .ok_or_else(|| damaged("the word offsets overflow"))?;
+            block_ends.push(next);
         }
-        #[cfg(not(target_family = "wasm"))]
-        {
-            let read = || {
-                let blocks = self.block_count();
-                let raw = zstd::bulk::decompress(self.section(1)?, blocks * 10)?;
-                if raw.len() != blocks * 10 {
-                    return Err(damaged("the list of its blocks has a wrong length"));
-                }
-                let (first, lengths) = raw.split_at(blocks * 8);
-                let (shortest, longest) = lengths.split_at(blocks);
-                let first = first.as_chunks().0.iter().map(|b| u64::from_be_bytes(*b));
-                Ok(BlockKeys {
-                    first: first.collect(),
-                    shortest: shortest.to_vec(),
-                    longest: longest.to_vec(),
-                })
-            };
-            kept(&self.file, &self.keys, read)
+        let words_end = cur
+            .checked_add(block_ends[block_ends.len() - 1] as usize)
+            .ok_or_else(|| damaged("a part is truncated"))?;
+        if words_end > raw.len() {
+            return Err(damaged("a part is truncated"));
         }
+        let words = raw[cur..words_end].to_vec();
+        cur = words_end;
+        let mut before = 0i32;
+        let mut of_words = Vec::with_capacity(count);
+        for _ in 0..count {
+            if cur >= raw.len() {
+                return Err(damaged("a part is truncated"));
+            }
+            let n = read_varint(raw, &mut cur);
+            before = before.wrapping_add((n >> 1) as i32 ^ -((n & 1) as i32));
+            of_words.push(Spelling(before as u32));
+        }
+        let forms = raw[cur..].to_vec();
+        if !forms.is_empty() && forms.len() != count {
+            return Err(damaged("a part has a wrong length"));
+        }
+        let words = FrontCodedStrings::try_from_raw(count as u32, block_ends, words)?;
+        Ok(Part { words, of_words, forms })
+    }
+
+    #[cfg(target_family = "wasm")]
+    fn read_part_wasm(&self, at: usize) -> io::Result<Part> {
+        let ends = self.section(0)?;
+        let end = |at: usize| u32::from_le_bytes(ends[at * 4..at * 4 + 4].try_into().unwrap());
+        let start = if at == 0 { 0 } else { end(at - 1) as usize };
+        let end = end(at) as usize;
+        if start > end || end > self.sections[2].len() {
+            return Err(damaged("a part is missing"));
+        }
+        let packed = self.file.try_slice(self.sections[2].start + start, end - start)?;
+        let count = (self.count - at * PART_BLOCKS * FC_BLOCK).min(PART_BLOCKS * FC_BLOCK);
+        let raw = unpack_part(packed)?;
+        Self::decode_part_bytes(&raw, count)
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -245,34 +296,14 @@ impl InfixDict {
             check_long_part(packed, size, count)?;
         }
         let raw = unpacker.decompress(packed, size as usize)?;
-        let mut cur = 0;
-        let mut block_ends = vec![0];
-        for _ in 0..count.div_ceil(FC_BLOCK) {
-            block_ends.push(block_ends[block_ends.len() - 1] + read_varint(&raw, &mut cur));
-        }
-        let words_end = cur + block_ends[block_ends.len() - 1] as usize;
-        let words = raw[cur..words_end].to_vec();
-        cur = words_end;
-        let mut before = 0i32;
-        let mut spelling = || {
-            let n = read_varint(&raw, &mut cur);
-            before = before.wrapping_add((n >> 1) as i32 ^ -((n & 1) as i32));
-            Spelling(before as u32)
-        };
-        let of_words = (0..count).map(|_| spelling()).collect();
-        let forms = raw[cur..].to_vec();
-        if !forms.is_empty() && forms.len() != count {
-            return Err(damaged("a part has a wrong length"));
-        }
-        let words = FrontCodedStrings::try_from_raw(count as u32, block_ends, words)?;
-        Ok(Part { words, of_words, forms })
+        Self::decode_part_bytes(&raw, count)
     }
 
     fn part(&self, at: usize) -> &Part {
         #[cfg(target_family = "wasm")]
         {
-            let _ = at;
-            unreachable!("disk infix index is unavailable in wasm")
+            let read = || self.read_part_wasm(at).map(Box::new);
+            kept(&self.file, &self.parts[at], read).as_ref()
         }
         #[cfg(not(target_family = "wasm"))]
         {
@@ -499,7 +530,9 @@ impl InfixDict {
             return blocks;
         };
         // Three letters that come again have the same list, which is read once.
-        found.sort_unstable_by_key(|list| (list.len(), list.as_ptr()));
+        crate::sort::unstable_by(&mut found, |a, b| {
+            (a.len(), a.as_ptr()).cmp(&(b.len(), b.as_ptr()))
+        });
         found.dedup_by_key(|list| list.as_ptr());
         unpack(found[0], &mut blocks);
         for list in &found[1..] {

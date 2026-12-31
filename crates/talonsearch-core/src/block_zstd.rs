@@ -27,46 +27,140 @@ pub(crate) use bun::{fill_with as fill, make_room, unpack, Buffer, PackDict, Pac
 pub(crate) use c::{fill, make_room, unpack, Buffer, PackDict, Packer, UnpackDict};
 
 #[cfg(target_family = "wasm")]
-mod wasm_stub {
+mod wasm {
+    use parking_lot::Mutex;
+    use ruzstd::decoding::{BlockDecodingStrategy, Dictionary, FrameDecoder};
+    use std::cell::RefCell;
+    use std::io::{self, ErrorKind, Read as _};
     use std::marker::PhantomData;
+
+    /// Cap single-frame window size in WASM to prevent malformed frames from exhausting linear memory.
+    const MAX_WASM_WINDOW: u64 = 16 * 1024 * 1024;
 
     pub(crate) struct PackDict;
     impl PackDict {
         pub(crate) fn new(_bytes: &[u8]) -> Self {
-            unreachable!("zstd is unavailable in wasm")
+            unreachable!("zstd compression is unavailable in wasm")
         }
     }
 
     pub(crate) struct Packer<'a>(PhantomData<&'a PackDict>);
     impl<'a> Packer<'a> {
         pub(crate) fn new(_dict: Option<&'a PackDict>) -> Self {
-            unreachable!("zstd is unavailable in wasm")
+            unreachable!("zstd compression is unavailable in wasm")
         }
         pub(crate) fn pack(&mut self, _raw: &[u8], _out: &mut Vec<u8>) -> bool {
-            unreachable!("zstd is unavailable in wasm")
+            unreachable!("zstd compression is unavailable in wasm")
         }
     }
 
-    pub(crate) struct UnpackDict;
+    /// Pre-parsed zstd dictionary for `docstore.bin` blocks, reusing one `FrameDecoder` across calls.
+    pub(crate) struct UnpackDict {
+        decoder: Mutex<Option<FrameDecoder>>,
+    }
+
     impl UnpackDict {
-        pub(crate) fn new(_bytes: &[u8]) -> Self {
-            unreachable!("zstd is unavailable in wasm")
+        pub(crate) fn new(bytes: &[u8]) -> Self {
+            let decoder = Dictionary::decode_dict(bytes).ok().and_then(|dict| {
+                let mut dec = FrameDecoder::new();
+                dec.set_max_window_size(MAX_WASM_WINDOW);
+                dec.add_dict(dict).ok()?;
+                Some(dec)
+            });
+            Self { decoder: Mutex::new(decoder) }
         }
+    }
+
+    thread_local! {
+        static DECODER: RefCell<FrameDecoder> = RefCell::new({
+            let mut dec = FrameDecoder::new();
+            dec.set_max_window_size(MAX_WASM_WINDOW);
+            dec
+        });
     }
 
     pub(crate) type Buffer = Vec<u8>;
-    pub(crate) fn fill(_out: &mut Buffer, _raw: &[u8]) -> bool {
-        unreachable!("zstd is unavailable in wasm")
+
+    fn drain_decoder(dec: &mut FrameDecoder, out: &mut Vec<u8>, limit: usize) -> io::Result<()> {
+        let mut chunk = [0u8; 8 * 1024];
+        loop {
+            let n = dec
+                .read(&mut chunk)
+                .map_err(|e| io::Error::new(ErrorKind::InvalidData, e.to_string()))?;
+            if n == 0 {
+                return Ok(());
+            }
+            if out.len().saturating_add(n) > limit {
+                out.clear();
+                return Err(io::Error::new(
+                    ErrorKind::InvalidData,
+                    "packed block exceeds maximum decompressed size",
+                ));
+            }
+            out.try_reserve(n).map_err(|_| {
+                io::Error::new(ErrorKind::OutOfMemory, "packed block exceeds available memory")
+            })?;
+            out.extend_from_slice(&chunk[..n]);
+        }
     }
-    pub(crate) fn make_room(_out: &mut Buffer, _room: usize) -> bool {
-        unreachable!("zstd is unavailable in wasm")
+
+    fn decode_bounded(
+        dec: &mut FrameDecoder,
+        mut src: &[u8],
+        out: &mut Vec<u8>,
+        limit: usize,
+    ) -> io::Result<()> {
+        out.clear();
+        dec.reset(&mut src).map_err(|e| io::Error::new(ErrorKind::InvalidData, e.to_string()))?;
+        if dec.content_size() > limit as u64 {
+            return Err(io::Error::new(
+                ErrorKind::InvalidData,
+                "packed block exceeds maximum decompressed size",
+            ));
+        }
+        while !dec.is_finished() {
+            dec.decode_blocks(&mut src, BlockDecodingStrategy::UptoBytes(32 * 1024))
+                .map_err(|e| io::Error::new(ErrorKind::InvalidData, e.to_string()))?;
+            drain_decoder(dec, out, limit)?;
+        }
+        while dec.can_collect() > 0 {
+            drain_decoder(dec, out, limit)?;
+        }
+        if !src.is_empty() {
+            out.clear();
+            return Err(io::Error::new(ErrorKind::InvalidData, "trailing bytes after zstd frame"));
+        }
+        Ok(())
     }
-    pub(crate) fn unpack(_packed: &[u8], _dict: Option<&UnpackDict>, _out: &mut Buffer) -> bool {
-        unreachable!("zstd is unavailable in wasm")
+
+    pub(crate) fn unpack(packed: &[u8], dict: Option<&UnpackDict>, out: &mut Buffer) -> bool {
+        let limit =
+            packed.len().saturating_mul(crate::codec::MOST_PER_PACKED_BYTE).min(u32::MAX as usize);
+        if let Some(dict) = dict {
+            let mut guard = dict.decoder.lock();
+            let Some(dec) = guard.as_mut() else {
+                return false;
+            };
+            decode_bounded(dec, packed, out, limit).is_ok()
+        } else {
+            DECODER.with(|cell| {
+                let mut dec = cell.borrow_mut();
+                decode_bounded(&mut dec, packed, out, limit).is_ok()
+            })
+        }
+    }
+
+    pub(crate) fn unpack_part_bounded(packed: &[u8], limit: usize) -> io::Result<Vec<u8>> {
+        let mut out = Vec::new();
+        DECODER.with(|cell| {
+            let mut dec = cell.borrow_mut();
+            decode_bounded(&mut dec, packed, &mut out, limit)
+        })?;
+        Ok(out)
     }
 }
 #[cfg(target_family = "wasm")]
-pub(crate) use wasm_stub::{fill, make_room, unpack, Buffer, PackDict, Packer, UnpackDict};
+pub(crate) use wasm::{unpack, unpack_part_bounded, Buffer, PackDict, Packer, UnpackDict};
 
 /// A `Buffer` with more room is freed after its use, so that no thread keeps the room of a rare large block.
 pub(crate) const KEPT_ROOM: usize = 4 << 20;

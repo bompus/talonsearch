@@ -23,17 +23,18 @@ const { hits } = await products.search("enamel mug", { filter: { price: { max: 2
 
 ## The calls
 
-| Call                                                             | What it does                                                                |
-| ---------------------------------------------------------------- | --------------------------------------------------------------------------- |
-| `openOrCreate(name, opts)`                                       | Opens the index that this browser keeps under `name`, or makes an empty one |
-| `createEmpty(opts)`                                              | An index that is gone with the page and keeps nothing                       |
-| `deleteIndex(name)`                                              | Deletes what is kept, for example when somebody logs out                    |
-| `upsert`, `update`, `delete`, `sync`                             | Resolve once the change can be found and is kept                            |
-| `persist()`                                                      | Waits until earlier writes survive a power loss                             |
-| `search`, `searchStructured`, `msearch`, `searchIds`, `complete` | Search, as in the other clients; also take `signal?: AbortSignal`           |
-| `getDoc`, `getDocs`                                              | Documents by their ID                                                       |
-| `stats()`                                                        | The schema, the number of documents and the memory of the engine in bytes   |
-| `close()`                                                        | Ends the worker and gives its memory back. What is kept stays               |
+| Call                                                             | What it does                                                                  |
+| ---------------------------------------------------------------- | ----------------------------------------------------------------------------- |
+| `openOrCreate(name, opts)`                                       | Opens the index that this browser keeps under `name`, or makes an empty one   |
+| `createEmpty(opts)`                                              | An index that is gone with the page and keeps nothing                         |
+| `openBundle(source, opts)`                                       | Opens a pre-built read-only `.tsb` bundle from a URL, `ArrayBuffer`, or bytes |
+| `deleteIndex(name)`                                              | Deletes what is kept, for example when somebody logs out                      |
+| `upsert`, `update`, `delete`, `sync`                             | Resolve once the change can be found and is kept                              |
+| `persist()`                                                      | Waits until earlier writes survive a power loss                               |
+| `search`, `searchStructured`, `msearch`, `searchIds`, `complete` | Search, as in the other clients; also take `signal?: AbortSignal`             |
+| `getDoc`, `getDocs`                                              | Documents by their ID                                                         |
+| `stats()`                                                        | The schema, the number of documents and the memory of the engine in bytes     |
+| `close()`                                                        | Ends the worker and gives its memory back. What is kept stays                 |
 
 `flush`, `compact`, `searchIndexes` and `completeIndexes` are not there.
 
@@ -107,6 +108,27 @@ The documents are in the browser's own storage (IndexedDB), under the name you g
 
 `sync` with all documents writes only what changed. To send less, ask your server for the documents that changed since the last visit, and pass them to `upsert` and `delete`.
 
+## Pre-built read-only bundles
+
+For static docs sites, blogs, and offline web apps, build the index once at deploy time with `talonsearch bundle` (or `TalonNativeIndex.writeBundle(path)`) and ship a single `.tsb` file:
+
+```bash
+talonsearch bundle ./my-index public/search.tsb
+```
+
+```ts
+import { TalonBrowserIndex } from "talonsearch/browser";
+
+const docs = await TalonBrowserIndex.openBundle("/search.tsb");
+const { hits } = await docs.search("getting started", { highlight: true });
+```
+
+- **No re-indexing in the browser:** the bundle already holds the compacted postings, front-coded dictionary, zstd-compressed stored documents, filters, and sort columns.
+- **Verified on load:** every entry carries a CRC-32 checksum; truncated or corrupted downloads fail cleanly with `code: "invalid_bundle"`.
+- **Read-only:** write methods (`upsert`, `update`, `delete`, `sync`, `persist`) reject with `code: "read_only"`, and `index.isReadOnly` is `true`.
+- **Create-only export:** `talonsearch bundle` and `writeBundle` write only to a new path outside the source index directory (refusing existing files, symlinks, and private indexes/companions).
+- **Automatic WASM selection:** English and `"none"` bundles load `talonsearch-en.wasm`; other languages load `talonsearch.wasm`.
+
 ## When something goes wrong
 
 A wrong call throws the same errors as the other clients. These have a `code`:
@@ -114,6 +136,8 @@ A wrong call throws the same errors as the other clients. These have a `code`:
 | `code`                | When                                                                               | What to do                                              |
 | --------------------- | ---------------------------------------------------------------------------------- | ------------------------------------------------------- |
 | `invalid_request`     | The engine refuses a document, a filter or an option                               | The message names what is wrong                         |
+| `invalid_bundle`      | A `.tsb` bundle failed to download, is truncated, corrupted, or from a newer build | Check the URL or rebuild the bundle                     |
+| `read_only`           | A write method was called on a pre-built bundle index                              | Open with `openOrCreate` or `createEmpty` to write      |
 | `storage_full`        | The browser has no more room for the site. Nothing of this write is kept or found  | Delete documents, or use `createEmpty`                  |
 | `storage_unavailable` | The browser refuses storage, as in some private windows                            | Use `createEmpty`                                       |
 | `schema_changed`      | Kept documents do not fit the new fields, or another tab opened it with other ones | `deleteIndex` and fill it again, or load the page again |
@@ -131,7 +155,7 @@ How long a page needs at the next visit until all kept documents can be found, a
 |    50,000 |         0.46 |        0.58 |       0.47 |            198 |           230 |          230 |
 |   100,000 |         0.86 |        1.07 |       0.94 |            331 |           361 |          382 |
 
-- **Download:** English and `none` indexes automatically load `talonsearch-en.wasm` (`451 KiB` Brotli-11 / `583 KiB` gzip / `1.48 MiB` raw); other stemming languages load `talonsearch.wasm` (`531 KiB` Brotli-11 / `692 KiB` gzip / `1.95 MiB` raw), which also serves as an automatic fallback if only `talonsearch.wasm` is hosted. Compiles in under 10 ms.
+- **Download:** English and `none` indexes automatically load `talonsearch-en.wasm` (`655 KiB` Brotli-11 / `873 KiB` gzip / `2.31 MiB` raw); other stemming languages load `talonsearch.wasm` (`735 KiB` Brotli-11 / `984 KiB` gzip / `2.78 MiB` raw), which also serves as an automatic fallback if only `talonsearch.wasm` is hosted. Compiles in under 10 ms.
 - **Searches** take under 1 ms each at all these sizes, with the way to the worker and back.
 - **The first visit** takes about as long as the next ones, and the download of your documents on top.
 - **More documents:** 500,000 worked in one run, but the next visit took about 5 s and 1 GB of memory. So we suggest 100,000 at most.

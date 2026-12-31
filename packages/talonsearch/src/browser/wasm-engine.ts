@@ -3,6 +3,7 @@ interface Exports {
   memory: WebAssembly.Memory;
   room(bytes: number): number;
   open(): number;
+  open_bundle(): number;
   run(): number;
   search_ids(): number;
   answer_bytes(): number;
@@ -97,9 +98,13 @@ export class WasmEngine {
   #stopped: EngineStopped | undefined;
 
   /** `schema` is JSON, or empty for an index without settings. */
-  constructor(module: WebAssembly.Module, schema: string) {
+  constructor(module: WebAssembly.Module, schema: string | Uint8Array) {
     this.#exports = new WebAssembly.Instance(module).exports as unknown as Exports;
-    const answer = JSON.parse(decoder.decode(this.#ask("open", encoder.encode(schema)))) as {
+    const raw =
+      typeof schema === "string"
+        ? this.#ask("open", encoder.encode(schema))
+        : this.#ask("open_bundle", schema);
+    const answer = JSON.parse(decoder.decode(raw)) as {
       ok: boolean;
       code: string;
       error: string;
@@ -107,6 +112,11 @@ export class WasmEngine {
     if (!answer.ok) {
       throw Object.assign(new Error(answer.error), { code: answer.code });
     }
+  }
+
+  /** Opens a pre-built single-file read-only `.tsb` bundle directly in memory. */
+  static fromBundle(module: WebAssembly.Module, bytes: Uint8Array): WasmEngine {
+    return new WasmEngine(module, bytes);
   }
 
   /** Runs a command as the C library takes it. Both are JSON. */
@@ -171,7 +181,10 @@ export class WasmEngine {
   }
 
   /** The answer is in the engine's memory, so read or copy it before the next call. */
-  #ask(what: "open" | "run" | "search_ids" | "changes", question: Uint8Array): Uint8Array {
+  #ask(
+    what: "open" | "open_bundle" | "run" | "search_ids" | "changes",
+    question: Uint8Array,
+  ): Uint8Array {
     return this.#call((e) => {
       // `room` and the call can move the memory, so look at `buffer` after each. JavaScript gets a place above
       // 2 GiB as a negative number, which `>>>` corrects.

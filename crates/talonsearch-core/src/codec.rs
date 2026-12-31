@@ -1,4 +1,6 @@
-use crate::block_zstd::{fill, make_room, unpack, Buffer, UnpackDict};
+#[cfg(not(target_family = "wasm"))]
+use crate::block_zstd::{fill, make_room};
+use crate::block_zstd::{unpack, Buffer, UnpackDict};
 use crate::checked::Checked;
 use crate::clock::{Ticks, LONG};
 use crate::dict::TermMeta;
@@ -128,11 +130,11 @@ pub(crate) fn zstd_decompress_into(
 
 #[cfg(target_family = "wasm")]
 pub(crate) fn zstd_decompress_into(
-    _src: &[u8],
-    _dict: Option<&UnpackDict>,
-    _out: &mut Buffer,
+    src: &[u8],
+    dict: Option<&UnpackDict>,
+    out: &mut Buffer,
 ) -> bool {
-    false
+    unpack(src, dict, out)
 }
 
 /// Unpacks a part of a file at once into room of the right size, when the part says what that is.
@@ -167,8 +169,9 @@ pub(crate) fn unpack_part(packed: &[u8]) -> std::io::Result<Vec<u8>> {
 }
 
 #[cfg(target_family = "wasm")]
-pub(crate) fn unpack_part(_packed: &[u8]) -> std::io::Result<Vec<u8>> {
-    Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "zstd is unavailable in wasm"))
+pub(crate) fn unpack_part(packed: &[u8]) -> std::io::Result<Vec<u8>> {
+    let most = packed.len().saturating_mul(MOST_PER_PACKED_BYTE).min(MAX_DECOMPRESSED_PART);
+    crate::block_zstd::unpack_part_bounded(packed, most)
 }
 
 /// The bit of a packed frequency that says that the document has the word just as it was typed.
