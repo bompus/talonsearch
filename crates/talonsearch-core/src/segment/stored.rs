@@ -5,7 +5,7 @@
 //! all blocks with the same ones, and any other block has its own.
 
 use super::{text_of, DocInputBorrowed};
-use crate::codec::{read_varint, write_varint};
+use crate::codec::write_varint;
 use crate::doc::DocInput;
 use crate::json::plain_fields;
 use crate::own::Extras;
@@ -419,7 +419,31 @@ struct Bytes<'a> {
 impl<'a> Bytes<'a> {
     #[inline]
     fn number(&mut self) -> Option<u32> {
-        (self.at < self.raw.len()).then(|| read_varint(self.raw, &mut self.at))
+        let &b0 = self.raw.get(self.at)?;
+        self.at += 1;
+        if b0 < 0x80 {
+            return Some(u32::from(b0));
+        }
+        self.number_slow(b0)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn number_slow(&mut self, b0: u8) -> Option<u32> {
+        let mut result = u32::from(b0 & 0x7f);
+        let mut shift = 7u32;
+        loop {
+            let &b = self.raw.get(self.at)?;
+            self.at += 1;
+            if shift == 28 && b > 0x0f {
+                return None;
+            }
+            result |= u32::from(b & 0x7f) << shift;
+            if b < 0x80 {
+                return Some(result);
+            }
+            shift += 7;
+        }
     }
 
     #[inline]
@@ -637,6 +661,11 @@ pub(super) fn customers_and_sizes(raw: &[u8], names: &[u8]) -> Option<Vec<(u32, 
     are_whole.then_some(docs)
 }
 
+/// The customer (`tenant_id`) of a document, without reading or allocating any other field.
+pub(super) fn customer(raw: &[u8], slot: usize) -> Option<u32> {
+    Columns::open_at(raw, slot)?.number_at(CUSTOMER, slot)
+}
+
 /// The body of a document, without a look at what is before the bodies.
 pub(super) fn body(raw: &[u8], slot: usize) -> Option<&str> {
     Columns::open_at(raw, slot)?;
@@ -721,6 +750,7 @@ mod tests {
         let sizes = customers_and_sizes(raw, names).unwrap();
         for (slot, doc) in docs.iter().enumerate() {
             assert_eq!(document(raw, names, slot, doc.id).as_ref(), Some(doc));
+            assert_eq!(customer(raw, slot), Some(doc.tenant_id));
             assert_eq!(body(raw, slot), Some(doc.body.as_str()));
             assert_eq!(key(raw, slot).as_ref(), Some(&doc.key));
             assert_eq!(
@@ -730,7 +760,11 @@ mod tests {
             assert_eq!(sizes[slot], (doc.tenant_id, est_doc_raw_bytes(doc)));
         }
         let none = docs.len();
-        assert!(document(raw, names, none, 1).is_none() && body(raw, none).is_none());
+        assert!(
+            document(raw, names, none, 1).is_none()
+                && customer(raw, none).is_none()
+                && body(raw, none).is_none()
+        );
         assert!(key(raw, none).is_none() && title_code_and_heading(raw, none).is_none());
         ours
     }
@@ -821,5 +855,50 @@ mod tests {
             assert!(documents(&raw, names, |_| true, |_| 1).is_none());
             assert!(customers_and_sizes(&raw, names).is_none());
         }
+    }
+
+    #[test]
+    fn customer_handles_edge_values_and_corrupt_blocks() {
+        // Large/boundary tenant IDs (0, 127, 128, u32::MAX) plus heading flag bit on count byte.
+        let docs = [
+            DocInput {
+                id: 1,
+                tenant_id: 0,
+                heading: "h".into(),
+                body: "b".into(),
+                ..DocInput::default()
+            },
+            DocInput { id: 2, tenant_id: 127, body: "b".into(), ..DocInput::default() },
+            DocInput { id: 3, tenant_id: 128, body: "b".into(), ..DocInput::default() },
+            DocInput { id: 4, tenant_id: u32::MAX, body: "b".into(), ..DocInput::default() },
+        ];
+        let mut raw = Vec::new();
+        pack(&borrowed(&docs), &[], &mut raw);
+        assert_ne!(raw[0] & HAS_HEADING_BIT, 0);
+        for (slot, doc) in docs.iter().enumerate() {
+            assert_eq!(customer(&raw, slot), Some(doc.tenant_id));
+        }
+        assert_eq!(customer(&raw, docs.len()), None);
+
+        // Single-doc block (as inside `OneByOne` blocks) and all-zero-customer block (CUSTOMER bit clear).
+        let zero_docs = [DocInput { id: 9, tenant_id: 0, body: "x".into(), ..DocInput::default() }];
+        let mut zero_raw = Vec::new();
+        pack(&borrowed(&zero_docs), &[], &mut zero_raw);
+        assert_eq!(zero_raw[5] & (CUSTOMER as u8), 0);
+        assert_eq!(customer(&zero_raw, 0), Some(0));
+        assert_eq!(customer(&zero_raw, 1), None);
+
+        // Empty and truncated headers.
+        for len in 0..6 {
+            assert_eq!(customer(&raw[..len], 0), None);
+        }
+        // Truncated CUSTOMER column (missing trailing varints for slots in the block).
+        assert_eq!(customer(&raw[..7], 0), None);
+        // Truncated multi-byte varint (continuation bit set at end of slice).
+        let truncated_varint = [1u8, 0, 0, 0, 0, CUSTOMER as u8, 0x80];
+        assert_eq!(customer(&truncated_varint, 0), None);
+        // Overlong / overflowing 5th varint byte (> 0x0f).
+        let overflow_varint = [1u8, 0, 0, 0, 0, CUSTOMER as u8, 0xff, 0xff, 0xff, 0xff, 0x10];
+        assert_eq!(customer(&overflow_varint, 0), None);
     }
 }

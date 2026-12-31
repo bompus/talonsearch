@@ -3306,6 +3306,14 @@ fn write_roaring_binary(
     }
 }
 
+/// Compact per-segment customer runs decoded from `roaring.bin`'s leading `tenants` map without
+/// populating `roaring_lazy` or deserializing `statuses`, `categories`, or `years`.
+#[derive(Debug)]
+pub(crate) enum TenantRuns {
+    One(u32),
+    Runs(Vec<(u32, u32, u32)>),
+}
+
 /// Lazily loaded Roaring filter/facet bitmap maps decoded from `roaring.bin` on first use.
 #[derive(Debug, Default)]
 pub struct RoaringMaps {
@@ -4006,6 +4014,93 @@ impl MmapSegment {
         read_roaring(&self.roaring_file, with_categories, self.meta.doc_count)
     }
 
+    /// Decodes only the leading `tenants` map of `roaring.bin` into compact sorted
+    /// `(start, end_inclusive, tenant_id)` runs without initializing `roaring_lazy` or
+    /// deserializing `statuses`, `categories`, or `years`.
+    ///
+    /// Returns `None` if `*remaining_runs == 0`, if `roaring.bin` cannot be verified or decoded,
+    /// or if the segment exceeds `*remaining_runs`.
+    pub(crate) fn decode_tenant_runs(
+        &self,
+        remaining_runs: &mut usize,
+        ticks: &Ticks<'_>,
+    ) -> Option<TenantRuns> {
+        let budget = *remaining_runs;
+        if budget == 0 {
+            return None;
+        }
+        ticks.look();
+        let file_bytes = self.roaring_file.all().ok()?;
+        #[cfg(test)]
+        {
+            self.roaring_decodes.fetch_add(1, Ordering::Relaxed);
+            ROARING_DECODES.set(ROARING_DECODES.get() + 1);
+        }
+        if file_bytes.len() < 4
+            || u32::from_le_bytes(file_bytes[0..4].try_into().unwrap()) != ROARING_ZSTD_MAGIC
+        {
+            return None;
+        }
+        let raw = unpack_part(&file_bytes[4..]).ok()?;
+        let mut c = 0usize;
+        let n = read_u32_checked(&raw, &mut c).ok()? as usize;
+        let doc_count = self.meta.doc_count;
+        if n == 0 {
+            return (doc_count == 0).then_some(TenantRuns::One(0));
+        }
+        if n > budget {
+            return None;
+        }
+        if n == 1 {
+            let tenant = u32::read_key(&raw, &mut c).ok()?;
+            let sz = read_u32_checked(&raw, &mut c).ok()? as usize;
+            let slice = raw.get(c..c.checked_add(sz)?)?;
+            let bm = RoaringBitmap::deserialize_from(slice).ok()?;
+            if bm.max().is_some_and(|max| max >= doc_count) {
+                return None;
+            }
+            if bm.len() == u64::from(doc_count) {
+                return Some(TenantRuns::One(tenant));
+            }
+            let mut runs = Vec::new();
+            let mut it = bm.iter();
+            while let Some(range) = it.next_range() {
+                ticks.tick(1);
+                if runs.len() >= budget {
+                    return None;
+                }
+                runs.push((*range.start(), *range.end(), tenant));
+            }
+            *remaining_runs = budget.saturating_sub(runs.len());
+            return Some(TenantRuns::Runs(runs));
+        }
+        let most = (raw.len().saturating_sub(c)) / 8;
+        let mut runs = Vec::with_capacity(n.min(most));
+        for _ in 0..n {
+            ticks.tick(1);
+            let tenant = u32::read_key(&raw, &mut c).ok()?;
+            let sz = read_u32_checked(&raw, &mut c).ok()? as usize;
+            let end = c.checked_add(sz)?;
+            let slice = raw.get(c..end)?;
+            c = end;
+            let bm = RoaringBitmap::deserialize_from(slice).ok()?;
+            if bm.max().is_some_and(|max| max >= doc_count) {
+                return None;
+            }
+            let mut it = bm.iter();
+            while let Some(range) = it.next_range() {
+                ticks.tick(1);
+                if runs.len() >= budget {
+                    return None;
+                }
+                runs.push((*range.start(), *range.end(), tenant));
+            }
+        }
+        crate::sort::unstable_by(&mut runs, |a, b| a.0.cmp(&b.0));
+        *remaining_runs = budget.saturating_sub(runs.len());
+        Some(TenantRuns::Runs(runs))
+    }
+
     /// Lazily decodes `roaring.bin` on first filtered, faceted, or year-sorted query (0 ms / 0 B
     /// overhead on unfiltered cold CLI queries).
     #[inline]
@@ -4161,26 +4256,24 @@ impl MmapSegment {
     }
 
     /// Returns the `tenant_id` of `internal_doc` without allocating per-customer lookup tables:
-    /// uses cached `SortRuns` when available, otherwise reads the stored document block (falling
-    /// back to scanning `roaring.tenants` with clock ticks if the docstore block cannot be read).
+    /// uses cached `SortRuns` when available, otherwise reads only the `CUSTOMER` column from the
+    /// stored document block (falling back to scanning `roaring.tenants` with clock ticks if the
+    /// docstore block cannot be read).
     pub(crate) fn customer_of_internal_id(&self, internal_doc: u32, ticks: &Ticks<'_>) -> u32 {
         if let Some(Some(runs)) = self.sort_runs.get() {
             return runs.run(internal_doc).0 .0;
         }
         ticks.look();
-        self.get_doc_by_internal_id(internal_doc).map_or_else(
-            |_| {
-                let maps = self.roaring();
-                for (&tenant, docs) in &maps.tenants {
-                    ticks.tick(1);
-                    if docs.contains(internal_doc) {
-                        return tenant;
-                    }
+        self.customer_by_internal_id(internal_doc).unwrap_or_else(|_| {
+            let maps = self.roaring();
+            for (&tenant, docs) in &maps.tenants {
+                ticks.tick(1);
+                if docs.contains(internal_doc) {
+                    return tenant;
                 }
-                0
-            },
-            |d| d.tenant_id,
-        )
+            }
+            0
+        })
     }
 
     /// Looks up a previously resolved filter in this segment's O(1) read-shared bounded cache.
@@ -4746,6 +4839,15 @@ impl StoredSegment {
         self.with_docstore_block_raw(block_idx, slot, |raw, at| {
             stored::document(raw, &self.docstore_idx.names, at, ext_id)
         })
+    }
+
+    /// The customer (`tenant_id`) of a document, without reading or allocating any other field.
+    pub(crate) fn customer_by_internal_id(&self, internal_doc: u32) -> io::Result<u32> {
+        #[cfg(test)]
+        STORED_DOC_DECODES.set(STORED_DOC_DECODES.get() + 1);
+        let bs = self.docstore_block_size();
+        let doc_idx = internal_doc as usize;
+        self.with_docstore_block_raw(doc_idx / bs, doc_idx % bs, stored::customer)
     }
 
     /// The caller's string ID of a document, without reading the rest of it.

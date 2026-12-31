@@ -16,7 +16,7 @@ use crate::keyed::KeyedMap;
 use crate::own::file::FirstValueReader;
 use crate::own::{FieldKind, OwnFirst};
 use crate::schema::IndexSchema;
-use crate::segment::MmapSegment;
+use crate::segment::{MmapSegment, TenantRuns};
 use std::borrow::Cow;
 use std::io;
 
@@ -137,7 +137,7 @@ impl CustomerLookup {
                 runs.push((*range.start(), *range.end(), tenant));
             }
         }
-        runs.sort_unstable_by_key(|&(start, _, _)| start);
+        crate::sort::unstable_by(&mut runs, |a, b| a.0.cmp(&b.0));
         *remaining_runs = budget.saturating_sub(runs.len());
         Some(runs)
     }
@@ -165,8 +165,6 @@ impl CustomerLookup {
             Self::Sparse(hits) => {
                 *hits += 1;
                 if *hits >= BUILD_CUSTOMER_RUNS_AFTER {
-                    // Only promote to `Runs` using already-loaded roaring maps; never load
-                    // `roaring.bin` on a cold segment.
                     if let Some(maps) = seg.roaring_if_loaded() {
                         let tenants = &maps.tenants;
                         if tenants.is_empty() {
@@ -186,6 +184,23 @@ impl CustomerLookup {
                                 return tenant;
                             }
                         }
+                    } else if *remaining_runs > 0 {
+                        // Cold segment reached `BUILD_CUSTOMER_RUNS_AFTER`: decode only the
+                        // leading `tenants` map into bounded runs without populating
+                        // `roaring_lazy`.
+                        if let Some(decoded) = seg.decode_tenant_runs(remaining_runs, ticks) {
+                            return match decoded {
+                                TenantRuns::One(t) => {
+                                    *self = Self::One(t);
+                                    t
+                                }
+                                TenantRuns::Runs(runs) => {
+                                    let tenant = Self::find_in_runs(&runs, doc);
+                                    *self = Self::Runs(runs);
+                                    tenant
+                                }
+                            };
+                        }
                     }
                     *self = Self::Direct;
                 }
@@ -196,10 +211,12 @@ impl CustomerLookup {
                     *self = Self::Direct;
                     return seg.customer_of_internal_id(doc, ticks);
                 }
-                // On cold segments (`roaring_lazy` not initialized), stay on direct stored-document
-                // lookup without loading or decompressing `roaring.bin`, regardless of hit count.
+                // On cold segments (`roaring_lazy` not initialized), resolve sparse hits
+                // (`< BUILD_CUSTOMER_RUNS_AFTER`) directly via zero-allocation `stored::customer`
+                // without touching `roaring.bin`, and promote at `BUILD_CUSTOMER_RUNS_AFTER` if
+                // run budget remains.
                 let Some(maps) = seg.roaring_if_loaded() else {
-                    *self = Self::Direct;
+                    *self = if *remaining_runs == 0 { Self::Direct } else { Self::Sparse(1) };
                     return seg.customer_of_internal_id(doc, ticks);
                 };
                 let tenants = &maps.tenants;
@@ -1068,8 +1085,8 @@ mod tests {
 
         let reopened_32 = TalonEngine::open(&cold_32_dir).unwrap();
         assert!(reopened_32.snap.load().segments().iter().all(|s| s.roaring_if_loaded().is_none()));
-        for (term, expected_groups, expected_total_docs) in
-            [("hit31", 11u64, 31u64), ("hit32", 11, 32), ("hit33", 11, 33)]
+        for (term, expected_groups, expected_total_docs, expects_promotion) in
+            [("hit31", 11u64, 31u64, false), ("hit32", 11, 32, true), ("hit33", 11, 33, true)]
         {
             let req = parse(
                 &reopened_32,
@@ -1079,15 +1096,31 @@ mod tests {
                     "limit": 20
                 }),
             );
+            crate::segment::reset_roaring_decodes();
             let resp = reopened_32.search(&req).unwrap();
             assert_eq!(resp.total_hits, expected_groups, "{term}");
             let sum_totals: u64 =
                 resp.groups.as_deref().unwrap().iter().map(|g| g.group_total).sum();
             assert_eq!(sum_totals, expected_total_docs, "{term}");
-            assert_eq!(super::LAST_CUSTOMER_RUNS.get(), 0, "{term}");
+            if expects_promotion {
+                assert!(
+                    super::LAST_CUSTOMER_RUNS.get() > 0
+                        && super::LAST_CUSTOMER_RUNS.get() <= super::MAX_CUSTOMER_RUNS,
+                    "{term}: expected promoted runs within cap, got {}",
+                    super::LAST_CUSTOMER_RUNS.get()
+                );
+                assert_eq!(crate::segment::roaring_decodes(), 1, "{term}");
+            } else {
+                assert_eq!(super::LAST_CUSTOMER_RUNS.get(), 0, "{term}");
+                assert_eq!(crate::segment::roaring_decodes(), 0, "{term}");
+            }
             assert!(
                 reopened_32.snap.load().segments().iter().all(|s| s.roaring_if_loaded().is_none()),
                 "{term}: customer-grouped query must not initialize roaring_lazy on cold segment"
+            );
+            assert!(
+                reopened_32.snap.load().segments().iter().all(|s| !s.sort_runs_initialized()),
+                "{term}: customer-grouped query must not initialize sort_runs on cold segment"
             );
         }
 
@@ -2240,7 +2273,8 @@ mod tests {
                 "id": "id",
                 "title": "title",
                 "body": "text",
-                "customer": "customer"
+                "customer": "customer",
+                "page_url": "filter"
             }
         }))
         .unwrap();
@@ -2254,6 +2288,7 @@ mod tests {
                     json!({
                         "id": id_base + i,
                         "customer": (i % 200) + 1,
+                        "page_url": format!("/p/{}", i % 200),
                         "title": "tied",
                         "body": "tied"
                     })
@@ -2274,6 +2309,7 @@ mod tests {
                         json!({
                             "id": seg * 1_000 + i + 1,
                             "customer": (i % 175) + 1,
+                            "page_url": format!("/p/{}", i % 175),
                             "title": "tied",
                             "body": "tied"
                         })
@@ -2290,18 +2326,20 @@ mod tests {
         let cold_multi = SeveralIndexes::new(vec![("a", &cold_a), ("b", &cold_b)]).unwrap();
         let cold_single = TalonEngine::open(&dir.join("single_2seg")).unwrap();
 
-        let req = serde_json::from_value::<SearchBody>(json!({
+        let own_req = serde_json::from_value::<SearchBody>(json!({
             "q": "tied",
-            "group_by": { "field": "customer", "limit": 2 },
+            "group_by": { "field": "page_url", "limit": 2 },
             "limit": 200
         }))
         .unwrap()
         .into_search_request(cold_a.mapper())
         .unwrap();
 
-        // 1. Cold multi-index grouped search with 800 tied hits (> 256 canonical_key calls).
+        // 1. Cold tied grouped search on an own field (> 256 canonical_key calls): tie-breaking
+        //    itself must perform zero roaring decodes and leave both `roaring_lazy` and
+        //    `sort_runs` uninitialized.
         crate::segment::reset_roaring_decodes();
-        let multi_cold_resp = cold_multi.search(&req).unwrap();
+        let own_multi_resp = cold_multi.search(&own_req).unwrap();
         assert_eq!(
             crate::segment::roaring_decodes(),
             0,
@@ -2311,14 +2349,13 @@ mod tests {
             for seg in eng.snap.load().segments() {
                 assert_eq!(seg.roaring_decodes(), 0);
                 assert!(seg.roaring_if_loaded().is_none());
+                assert!(!seg.sort_runs_initialized());
             }
         }
-        assert_eq!(multi_cold_resp.total_hits, 200);
-        assert!(multi_cold_resp.groups.as_deref().unwrap().iter().all(|g| g.group_total == 4));
+        assert_eq!(own_multi_resp.total_hits, 200);
 
-        // 2. Cold single-index 2-segment grouped search with 700 tied hits (> 256 ties).
         crate::segment::reset_roaring_decodes();
-        let single_cold_resp = cold_single.search(&req).unwrap();
+        let own_single_resp = cold_single.search(&own_req).unwrap();
         assert_eq!(
             crate::segment::roaring_decodes(),
             0,
@@ -2327,11 +2364,56 @@ mod tests {
         for seg in cold_single.snap.load().segments() {
             assert_eq!(seg.roaring_decodes(), 0);
             assert!(seg.roaring_if_loaded().is_none());
+            assert!(!seg.sort_runs_initialized());
+        }
+        assert_eq!(own_single_resp.total_hits, 175);
+
+        let req = serde_json::from_value::<SearchBody>(json!({
+            "q": "tied",
+            "group_by": { "field": "customer", "limit": 2 },
+            "limit": 200
+        }))
+        .unwrap()
+        .into_search_request(cold_a.mapper())
+        .unwrap();
+
+        // 2. Cold multi-index customer-grouped search with 800 tied hits (> 256 canonical_key
+        //    calls): promotes `CustomerLookup` with 1 tenant-runs decode per segment while keeping
+        //    `roaring_lazy` and `sort_runs` uninitialized.
+        crate::segment::reset_roaring_decodes();
+        let multi_cold_resp = cold_multi.search(&req).unwrap();
+        assert_eq!(
+            crate::segment::roaring_decodes(),
+            2,
+            "expected one tenant-runs decode per cold segment"
+        );
+        for eng in [&cold_a, &cold_b] {
+            for seg in eng.snap.load().segments() {
+                assert_eq!(seg.roaring_decodes(), 1);
+                assert!(seg.roaring_if_loaded().is_none());
+                assert!(!seg.sort_runs_initialized());
+            }
+        }
+        assert_eq!(multi_cold_resp.total_hits, 200);
+        assert!(multi_cold_resp.groups.as_deref().unwrap().iter().all(|g| g.group_total == 4));
+
+        // 3. Cold single-index 2-segment customer-grouped search with 700 tied hits (> 256 ties).
+        crate::segment::reset_roaring_decodes();
+        let single_cold_resp = cold_single.search(&req).unwrap();
+        assert_eq!(
+            crate::segment::roaring_decodes(),
+            2,
+            "expected one tenant-runs decode per cold segment"
+        );
+        for seg in cold_single.snap.load().segments() {
+            assert_eq!(seg.roaring_decodes(), 1);
+            assert!(seg.roaring_if_loaded().is_none());
+            assert!(!seg.sort_runs_initialized());
         }
         assert_eq!(single_cold_resp.total_hits, 175);
         assert!(single_cold_resp.groups.as_deref().unwrap().iter().all(|g| g.group_total == 4));
 
-        // 3. Warm the exact same indexes (`roaring()` loaded) and confirm identical rank order
+        // 4. Warm the exact same indexes (`roaring()` loaded) and confirm identical rank order
         //    and group totals!
         for eng in [&cold_a, &cold_b, &cold_single] {
             for seg in eng.snap.load().segments() {
@@ -2356,6 +2438,241 @@ mod tests {
         };
         assert_eq!(summary(&multi_cold_resp), summary(&multi_warm_resp));
         assert_eq!(summary(&single_cold_resp), summary(&single_warm_resp));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn cold_customer_grouping_promotes_without_loading_roaring_and_handles_fallbacks() {
+        let dir = std::env::temp_dir().join(format!(
+            "talon_group_cold_promo_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let schema: IndexSchema = serde_json::from_value(json!({
+            "fields": {
+                "id": "id",
+                "title": "title",
+                "body": "text",
+                "customer": "customer"
+            }
+        }))
+        .unwrap();
+        let parse = |e: &TalonEngine, body: Value| {
+            serde_json::from_value::<SearchBody>(body)
+                .unwrap()
+                .into_search_request(e.mapper())
+                .unwrap()
+        };
+
+        // 1. Cold reopened 2,000-doc high-cardinality segment (500 customers x 4 docs each,
+        //    including a large doc that forces a `OneByOne` docstore block): matches all 2,000
+        //    docs with 1 roaring decode, <= 31 + limit stored-doc decodes, exact results, and
+        //    leaves `roaring_lazy` uninitialized.
+        let dense_dir = dir.join("dense_2k");
+        {
+            let eng = TalonEngine::create_empty(&dense_dir, schema.clone()).unwrap();
+            let big_body = format!("dense2k {}", "largepayload ".repeat(2_000));
+            let docs: Vec<Value> = (0..2_000u64)
+                .map(|i| {
+                    let body = if i == 7 { big_body.as_str() } else { "dense2k regular text" };
+                    json!({
+                        "id": i + 1,
+                        "customer": (i % 500) + 1,
+                        "title": format!("doc {i}"),
+                        "body": body
+                    })
+                })
+                .collect();
+            let raw = serde_json::to_vec(&docs).unwrap();
+            eng.upsert(eng.mapper().parse_docs(&raw).unwrap()).unwrap();
+            eng.flush_l0(1).unwrap();
+        }
+        let cold_dense = TalonEngine::open(&dense_dir).unwrap();
+        {
+            // Verify `customer_by_internal_id` matches `get_doc_by_internal_id().tenant_id` across
+            // every doc (both normal multi-doc blocks and `OneByOne` blocks).
+            let snap = cold_dense.snap.load();
+            let seg = &snap.segments()[0];
+            for d in 0..seg.meta.doc_count {
+                assert_eq!(
+                    seg.customer_by_internal_id(d).unwrap(),
+                    seg.get_doc_by_internal_id(d).unwrap().tenant_id,
+                    "internal_doc={d}"
+                );
+            }
+            assert!(seg.roaring_if_loaded().is_none());
+
+            // Verify expired deadline stops `decode_tenant_runs` BEFORE decoding `roaring.bin`.
+            let deadline = crate::Deadline::after(5);
+            let clock = crate::clock::Clock::new(None, Some(&deadline));
+            let ticks = crate::clock::Ticks::new(&clock);
+            std::thread::sleep(std::time::Duration::from_millis(12));
+            let mut rem = super::MAX_CUSTOMER_RUNS;
+            crate::segment::reset_roaring_decodes();
+            let err =
+                crate::checked::whole(|| Ok(seg.decode_tenant_runs(&mut rem, &ticks))).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+            assert!(crate::clock::is_search_timeout(&err), "{err}");
+            assert_eq!(crate::segment::roaring_decodes(), 0);
+            assert_eq!(rem, super::MAX_CUSTOMER_RUNS);
+            assert!(seg.roaring_if_loaded().is_none());
+        }
+
+        let req_2k = parse(
+            &cold_dense,
+            json!({
+                "q": "dense2k",
+                "group_by": { "field": "customer", "limit": 2 },
+                "limit": 10
+            }),
+        );
+        crate::segment::reset_roaring_decodes();
+        crate::segment::reset_stored_doc_decodes();
+        let cold_resp = cold_dense.search(&req_2k).unwrap();
+        let cold_doc_decodes = crate::segment::stored_doc_decodes();
+        assert_eq!(cold_resp.total_hits, 500);
+        assert!(cold_resp.groups.as_deref().unwrap().iter().all(|g| g.group_total == 4));
+        assert_eq!(crate::segment::roaring_decodes(), 1);
+        assert_eq!(super::LAST_CUSTOMER_RUNS.get(), 500);
+        assert!(
+            cold_doc_decodes <= 31 + 20,
+            "expected <= 51 stored-doc decodes (31 sparse + page hydration), got {cold_doc_decodes}"
+        );
+        for seg in cold_dense.snap.load().segments() {
+            assert!(seg.roaring_if_loaded().is_none());
+            assert!(!seg.sort_runs_initialized());
+        }
+        // Warm segment and confirm identical grouped results.
+        for seg in cold_dense.snap.load().segments() {
+            let _ = seg.roaring();
+        }
+        let warm_resp = cold_dense.search(&req_2k).unwrap();
+        assert_eq!(cold_resp.total_hits, warm_resp.total_hits);
+        assert_eq!(
+            cold_resp.hits.iter().map(|h| h.id).collect::<Vec<_>>(),
+            warm_resp.hits.iter().map(|h| h.id).collect::<Vec<_>>()
+        );
+
+        // 2. Over-budget cold segment (`MAX_CUSTOMER_RUNS + 100` distinct customers): falls back
+        //    cleanly to `CustomerLookup::Direct` with exact results and `roaring_lazy` unloaded.
+        let over_dir = dir.join("over_budget");
+        let over_customers = (super::MAX_CUSTOMER_RUNS + 100) as u64;
+        {
+            let eng = TalonEngine::create_empty(&over_dir, schema.clone()).unwrap();
+            let docs: Vec<Value> = (0..over_customers * 2)
+                .map(|i| {
+                    json!({
+                        "id": i + 1,
+                        "customer": (i % over_customers) + 1,
+                        "title": "overcap",
+                        "body": "overcap"
+                    })
+                })
+                .collect();
+            let raw = serde_json::to_vec(&docs).unwrap();
+            eng.upsert(eng.mapper().parse_docs(&raw).unwrap()).unwrap();
+            eng.flush_l0(1).unwrap();
+        }
+        let cold_over = TalonEngine::open(&over_dir).unwrap();
+        let req_over = parse(
+            &cold_over,
+            json!({
+                "q": "overcap",
+                "group_by": { "field": "customer", "limit": 2 },
+                "limit": 10
+            }),
+        );
+        let over_resp = cold_over.search(&req_over).unwrap();
+        assert_eq!(over_resp.total_hits, over_customers);
+        assert!(over_resp.groups.as_deref().unwrap().iter().all(|g| g.group_total == 2));
+        assert_eq!(super::LAST_CUSTOMER_RUNS.get(), 0);
+        assert!(cold_over.snap.load().segments().iter().all(|s| s.roaring_if_loaded().is_none()));
+
+        // 3. Corrupted `roaring.bin` on a cold segment (>= 32 hits): `decode_tenant_runs` rejects
+        //    integrity failure cleanly and falls back to `Direct` (`stored::customer`).
+        let corrupt_dir = dir.join("corrupt_roaring");
+        {
+            let eng = TalonEngine::create_empty(&corrupt_dir, schema.clone()).unwrap();
+            let docs: Vec<Value> = (0..100u64)
+                .map(|i| {
+                    json!({
+                        "id": i + 1,
+                        "customer": (i % 25) + 1,
+                        "title": "corruptok",
+                        "body": "corruptok"
+                    })
+                })
+                .collect();
+            let raw = serde_json::to_vec(&docs).unwrap();
+            eng.upsert(eng.mapper().parse_docs(&raw).unwrap()).unwrap();
+            eng.flush_l0(1).unwrap();
+        }
+        let seg_dir = std::fs::read_dir(&corrupt_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| p.join("roaring.bin").is_file())
+            .expect("segment dir with roaring.bin");
+        std::fs::write(seg_dir.join("roaring.bin"), b"corrupted").unwrap();
+
+        let cold_corrupt = TalonEngine::open(&corrupt_dir).unwrap();
+        let req_corrupt = parse(
+            &cold_corrupt,
+            json!({
+                "q": "corruptok",
+                "group_by": { "field": "customer", "limit": 2 },
+                "limit": 30
+            }),
+        );
+        let corrupt_resp = cold_corrupt.search(&req_corrupt).unwrap();
+        assert_eq!(corrupt_resp.total_hits, 25);
+        assert!(corrupt_resp.groups.as_deref().unwrap().iter().all(|g| g.group_total == 4));
+        assert_eq!(super::LAST_CUSTOMER_RUNS.get(), 0);
+        assert!(cold_corrupt
+            .snap
+            .load()
+            .segments()
+            .iter()
+            .all(|s| s.roaring_if_loaded().is_none()));
+
+        // 4. Single-customer cold segment (>= 32 hits): promotes to `CustomerLookup::One` with 0
+        //    retained runs and `roaring_lazy` unloaded.
+        let one_dir = dir.join("single_customer");
+        {
+            let eng = TalonEngine::create_empty(&one_dir, schema).unwrap();
+            let docs: Vec<Value> = (0..80u64)
+                .map(|i| {
+                    json!({
+                        "id": i + 1,
+                        "customer": 77,
+                        "title": "onlyone",
+                        "body": "onlyone"
+                    })
+                })
+                .collect();
+            let raw = serde_json::to_vec(&docs).unwrap();
+            eng.upsert(eng.mapper().parse_docs(&raw).unwrap()).unwrap();
+            eng.flush_l0(1).unwrap();
+        }
+        let cold_one = TalonEngine::open(&one_dir).unwrap();
+        let req_one = parse(
+            &cold_one,
+            json!({
+                "q": "onlyone",
+                "group_by": { "field": "customer", "limit": 3 },
+                "limit": 10
+            }),
+        );
+        crate::segment::reset_roaring_decodes();
+        let one_resp = cold_one.search(&req_one).unwrap();
+        assert_eq!(one_resp.total_hits, 1);
+        assert_eq!(one_resp.groups.as_deref().unwrap()[0].group_total, 80);
+        assert_eq!(crate::segment::roaring_decodes(), 1);
+        assert_eq!(super::LAST_CUSTOMER_RUNS.get(), 0);
+        assert!(cold_one.snap.load().segments().iter().all(|s| s.roaring_if_loaded().is_none()));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
