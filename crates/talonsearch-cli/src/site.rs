@@ -176,14 +176,14 @@ pub(crate) fn run(opts: &SiteOptions) -> io::Result<Option<SiteSummary>> {
     let began = Instant::now();
     let site_root = validate_site_dir(&opts.site_dir)?;
 
-    let norm_out = opts.out_dir.as_deref().map(normalize_target_path);
-    let norm_ndjson = opts.ndjson.as_deref().map(|t| {
-        if t == "-" {
-            PathBuf::from("-")
-        } else {
-            normalize_target_path(Path::new(t))
-        }
-    });
+    let norm_out = opts.out_dir.as_deref().map(normalize_output_path).transpose()?;
+    let norm_ndjson = opts
+        .ndjson
+        .as_deref()
+        .map(
+            |t| if t == "-" { Ok(PathBuf::from("-")) } else { normalize_output_path(Path::new(t)) },
+        )
+        .transpose()?;
 
     // Validate both `--out` and `--ndjson` destinations before creating or writing either.
     validate_output_destinations(norm_out.as_deref(), norm_ndjson.as_deref())?;
@@ -383,6 +383,30 @@ fn refuse_symlink_components(normalized: &Path, display: &Path) -> io::Result<()
         }
     }
     Ok(())
+}
+
+/// Validates and lexically normalizes an output destination (`--out` or `--ndjson`) before any
+/// parent directories are created. Refuses symlinks encountered before collapsing `..` (such as
+/// `existing_link/../safe`), resolves `..` / `.` onto an absolute `..`-free path, and refuses any
+/// symlink component on the resolved path (catching `new/../linked/index` before `create_dir_all`
+/// can ever create `new` or follow `linked`).
+fn normalize_output_path(raw: &Path) -> io::Result<PathBuf> {
+    let raw_norm = normalize_target_path(raw);
+    refuse_symlink_components(&raw_norm, raw)?;
+
+    let abs = std::path::absolute(&raw_norm)?;
+    let mut clean = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let _ = clean.pop();
+            }
+            other => clean.push(other.as_os_str()),
+        }
+    }
+    refuse_symlink_components(&clean, raw)?;
+    Ok(clean)
 }
 
 /// Validates `<site-dir>` without following any symlink at the root or in its parent path
@@ -1378,7 +1402,7 @@ fn nested_container_tag(skipped: &str, tag: &str) -> Option<&'static str> {
             _ => None,
         },
         "dt" | "dd" if tag == "dl" => Some("dl"),
-        "tr" | "td" | "th" if tag == "table" => Some("table"),
+        "thead" | "tbody" | "tfoot" | "tr" | "td" | "th" if tag == "table" => Some("table"),
         "option" => match tag {
             "select" => Some("select"),
             "datalist" => Some("datalist"),
@@ -1411,6 +1435,8 @@ fn is_implied_close(skipped: &str, tag: &str, is_end: bool) -> bool {
         ("dt" | "dd", true) => tag == "dl",
         ("option", false) => matches!(tag, "option" | "optgroup"),
         ("option", true) => matches!(tag, "select" | "optgroup" | "datalist"),
+        ("thead" | "tbody" | "tfoot", false) => matches!(tag, "thead" | "tbody" | "tfoot"),
+        ("thead" | "tbody" | "tfoot", true) => tag == "table",
         ("tr", false) => tag == "tr",
         ("tr", true) => matches!(tag, "table" | "tbody" | "thead" | "tfoot"),
         ("td" | "th", false) => matches!(tag, "td" | "th" | "tr"),
@@ -1711,7 +1737,11 @@ fn stream_html_docs(
         PageEmitter::new(page_url, &page_title, &meta_description, split_sections, on_doc);
     let mut current = SectionDraft::default();
 
-    for region in regions {
+    for (idx, region) in regions.into_iter().enumerate() {
+        if idx > 0 {
+            push_word_sep(&mut current.body);
+            push_code_sep(&mut current.code);
+        }
         parse_html_region(region, split_sections, &mut current, &mut emitter)?;
     }
     emitter.finish(current)
@@ -2299,14 +2329,16 @@ impl MdHtmlFilter {
             }
             // Markdown backslash escapes (`\<`, `` \` ``, `\\`, etc.) in visible prose prevent
             // escaped `<tag>` or backticks from opening HTML tags or code spans; the escape pair
-            // is kept so `strip_inline_markdown` unescapes it once.
-            if !self.skip.is_active()
-                && bytes[i] == b'\\'
-                && i + 1 < bytes.len()
-                && bytes[i + 1].is_ascii_punctuation()
-            {
-                out.push_str(&line[i..i + 2]);
-                i += 2;
+            // is kept so `strip_inline_markdown` unescapes it once. Literal backslashes (before
+            // non-punctuation or at end of line) are emitted verbatim and advance `i`.
+            if !self.skip.is_active() && bytes[i] == b'\\' {
+                if i + 1 < bytes.len() && bytes[i + 1].is_ascii_punctuation() {
+                    out.push_str(&line[i..i + 2]);
+                    i += 2;
+                } else {
+                    out.push('\\');
+                    i += 1;
+                }
                 continue;
             }
             if !self.skip.is_active() && bytes[i] == b'`' {
@@ -2412,11 +2444,93 @@ impl MdHtmlFilter {
     }
 }
 
+/// If `line` is indented by at least 4 columns (4 spaces, or a tab within the first 4 columns)
+/// and is not blank, returns the slice after stripping 4 columns of indentation.
+fn strip_indented_code_prefix(line: &str) -> Option<&str> {
+    if line.trim().is_empty() {
+        return None;
+    }
+    let bytes = line.as_bytes();
+    let mut col = 0usize;
+    let mut idx = 0usize;
+    while idx < bytes.len() && col < 4 {
+        match bytes[idx] {
+            b' ' => {
+                col += 1;
+                idx += 1;
+            }
+            b'\t' => {
+                col = 4;
+                idx += 1;
+            }
+            _ => break,
+        }
+    }
+    (col >= 4).then(|| &line[idx..])
+}
+
+/// Incrementally tracks whether a Markdown paragraph currently has an open backtick code span
+/// (and its exact delimiter run length), ignoring backslash-escaped opening backticks.
+fn update_open_backtick(line: &str, open: &mut Option<usize>) {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if open.is_none()
+            && bytes[i] == b'\\'
+            && i + 1 < bytes.len()
+            && bytes[i + 1].is_ascii_punctuation()
+        {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'`' {
+            let start = i;
+            while i < bytes.len() && bytes[i] == b'`' {
+                i += 1;
+            }
+            let len = i - start;
+            match *open {
+                None => *open = Some(len),
+                Some(needed) if needed == len => *open = None,
+                Some(_) => {}
+            }
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn flush_md_paragraph(
+    para_lines: &mut String,
+    para_open_ticks: &mut Option<usize>,
+    md_html: &mut MdHtmlFilter,
+    body_out: Option<&mut String>,
+) {
+    *para_open_ticks = None;
+    if para_lines.is_empty() {
+        return;
+    }
+    let raw_para = std::mem::take(para_lines);
+    let clean = md_html.process_line(&raw_para);
+    if let Some(body) = body_out {
+        let prose = collapse_ws(&strip_inline_markdown(&clean));
+        if !prose.is_empty() {
+            push_word_sep(body);
+            body.push_str(&prose);
+        }
+    }
+}
+
 /// Lightweight scan for the first ATX `# ` heading in Markdown (skipping HTML comments, ignored
-/// HTML subtrees, and fenced code blocks) when YAML frontmatter has no `title:`.
+/// HTML subtrees, fenced/indented code blocks, and multiline code spans) when YAML frontmatter
+/// has no `title:`.
 fn find_first_markdown_h1(body_md: &str) -> String {
     let mut fence: Option<(u8, usize)> = None;
+    let mut in_indented_code = false;
     let mut md_html = MdHtmlFilter::default();
+    let mut para_lines = String::new();
+    let mut para_open_ticks: Option<usize> = None;
+
     for raw_line in body_md.lines() {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         if let Some((fch, flen)) = fence {
@@ -2425,17 +2539,93 @@ fn find_first_markdown_h1(body_md: &str) -> String {
             }
             continue;
         }
-        let clean_line = md_html.process_line(line);
-        if let Some(open) = parse_opening_fence(&clean_line) {
-            fence = Some(open);
+        if in_indented_code {
+            if line.trim().is_empty() || strip_indented_code_prefix(line).is_some() {
+                continue;
+            }
+            in_indented_code = false;
+        }
+        if !md_html.is_skipping()
+            && para_lines.is_empty()
+            && strip_indented_code_prefix(line).is_some()
+        {
+            in_indented_code = true;
             continue;
         }
-        if let Some((1, heading_raw)) = parse_atx_heading(&clean_line) {
-            let heading = collapse_ws(&strip_inline_markdown(heading_raw));
-            if !heading.is_empty() {
-                return heading;
+        if !md_html.is_skipping() && line.trim().is_empty() {
+            flush_md_paragraph(&mut para_lines, &mut para_open_ticks, &mut md_html, None);
+            continue;
+        }
+
+        if md_html.is_skipping() {
+            let clean_line = md_html.process_line(line);
+            if let Some(open) = parse_opening_fence(&clean_line) {
+                fence = Some(open);
+                continue;
+            }
+            if let Some((1, heading_raw)) = parse_atx_heading(&clean_line) {
+                let heading = collapse_ws(&strip_inline_markdown(heading_raw));
+                if !heading.is_empty() {
+                    return heading;
+                }
+            }
+            continue;
+        }
+
+        if let Some(open) = parse_opening_fence(line) {
+            if para_open_ticks != Some(open.1) || open.0 != b'`' {
+                flush_md_paragraph(&mut para_lines, &mut para_open_ticks, &mut md_html, None);
+                if !md_html.is_skipping() {
+                    fence = Some(open);
+                    continue;
+                }
+                let _ = md_html.process_line(line);
+                continue;
             }
         }
+
+        if para_open_ticks.is_none() && parse_atx_heading(line).is_some() {
+            flush_md_paragraph(&mut para_lines, &mut para_open_ticks, &mut md_html, None);
+            let clean_line = md_html.process_line(line);
+            if let Some((1, heading_raw)) = parse_atx_heading(&clean_line) {
+                let heading = collapse_ws(&strip_inline_markdown(heading_raw));
+                if !heading.is_empty() {
+                    return heading;
+                }
+            }
+            continue;
+        }
+
+        let trimmed = line.trim();
+        if para_lines.is_empty() && (is_horizontal_rule(trimmed) || is_link_reference_def(trimmed))
+        {
+            continue;
+        }
+
+        if para_open_ticks.is_none()
+            && (trimmed.starts_with('<') || strip_block_prefix(line).starts_with('<'))
+        {
+            flush_md_paragraph(&mut para_lines, &mut para_open_ticks, &mut md_html, None);
+            let clean_line = md_html.process_line(line);
+            if let Some(open) = parse_opening_fence(&clean_line) {
+                fence = Some(open);
+                continue;
+            }
+            if let Some((1, heading_raw)) = parse_atx_heading(&clean_line) {
+                let heading = collapse_ws(&strip_inline_markdown(heading_raw));
+                if !heading.is_empty() {
+                    return heading;
+                }
+            }
+            continue;
+        }
+
+        let stripped = strip_block_prefix(line);
+        if !para_lines.is_empty() {
+            para_lines.push(' ');
+        }
+        para_lines.push_str(stripped);
+        update_open_backtick(stripped, &mut para_open_ticks);
     }
     String::new()
 }
@@ -2466,9 +2656,13 @@ fn stream_markdown_docs(
     let mut current = SectionDraft::default();
     let mut slugs = SlugAllocator::default();
 
-    // Active fenced code block state: (fence_char, fence_len).
+    // Active fenced / indented code block state and buffered paragraph state.
     let mut fence: Option<(u8, usize)> = None;
+    let mut in_indented_code = false;
+    let mut pending_code_blanks = 0usize;
     let mut md_html = MdHtmlFilter::default();
+    let mut para_lines = String::new();
+    let mut para_open_ticks: Option<usize> = None;
 
     for raw_line in body_md.lines() {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
@@ -2486,10 +2680,112 @@ fn stream_markdown_docs(
             continue;
         }
 
-        // Filter embedded HTML (comments, ignored subtrees, scripts/styles, and tags) BEFORE
-        // checking fenced code blocks and headings so commented-out or ignored Markdown examples
-        // are never indexed while inline backtick code spans stay intact.
-        let clean_line = md_html.process_line(line);
+        if in_indented_code {
+            if line.trim().is_empty() {
+                pending_code_blanks += 1;
+                continue;
+            }
+            if let Some(code_line) = strip_indented_code_prefix(line) {
+                for _ in 0..pending_code_blanks {
+                    current.code.push('\n');
+                }
+                pending_code_blanks = 0;
+                if !current.code.is_empty() && !current.code.ends_with('\n') {
+                    current.code.push('\n');
+                }
+                current.code.push_str(code_line);
+                current.code.push('\n');
+                continue;
+            }
+            in_indented_code = false;
+            pending_code_blanks = 0;
+        }
+
+        // Recognize indented code blocks (4 spaces / tab after a blank line or block boundary)
+        // BEFORE HTML filtering so literal `<script>` examples are routed to `code` verbatim.
+        if !md_html.is_skipping() && para_lines.is_empty() {
+            if let Some(code_line) = strip_indented_code_prefix(line) {
+                in_indented_code = true;
+                pending_code_blanks = 0;
+                push_code_sep(&mut current.code);
+                current.code.push_str(code_line);
+                current.code.push('\n');
+                continue;
+            }
+        }
+
+        if !md_html.is_skipping() && line.trim().is_empty() {
+            flush_md_paragraph(
+                &mut para_lines,
+                &mut para_open_ticks,
+                &mut md_html,
+                Some(&mut current.body),
+            );
+            continue;
+        }
+
+        // When not inside an active HTML skip/comment/raw-tag/pending-tag, accumulate normal
+        // paragraph lines so multiline backtick code spans (e.g. ``Use `the\n<script>` tag.``)
+        // resolve across line breaks before HTML filtering and inline Markdown stripping.
+        let direct_clean = if md_html.is_skipping() {
+            Some(md_html.process_line(line))
+        } else if let Some((fch, flen)) = parse_opening_fence(line) {
+            if para_open_ticks != Some(flen) || fch != b'`' {
+                flush_md_paragraph(
+                    &mut para_lines,
+                    &mut para_open_ticks,
+                    &mut md_html,
+                    Some(&mut current.body),
+                );
+                if md_html.is_skipping() {
+                    Some(md_html.process_line(line))
+                } else {
+                    push_code_sep(&mut current.code);
+                    fence = Some((fch, flen));
+                    continue;
+                }
+            } else {
+                None
+            }
+        } else if para_open_ticks.is_none() && parse_atx_heading(line).is_some() {
+            flush_md_paragraph(
+                &mut para_lines,
+                &mut para_open_ticks,
+                &mut md_html,
+                Some(&mut current.body),
+            );
+            Some(md_html.process_line(line))
+        } else {
+            let trimmed = line.trim();
+            if para_lines.is_empty()
+                && (is_horizontal_rule(trimmed) || is_link_reference_def(trimmed))
+            {
+                continue;
+            }
+            if para_open_ticks.is_none()
+                && (trimmed.starts_with('<') || strip_block_prefix(line).starts_with('<'))
+            {
+                flush_md_paragraph(
+                    &mut para_lines,
+                    &mut para_open_ticks,
+                    &mut md_html,
+                    Some(&mut current.body),
+                );
+                Some(md_html.process_line(line))
+            } else {
+                None
+            }
+        };
+
+        let Some(clean_line) = direct_clean else {
+            let stripped = strip_block_prefix(line);
+            if !para_lines.is_empty() {
+                para_lines.push(' ');
+            }
+            para_lines.push_str(stripped);
+            update_open_backtick(stripped, &mut para_open_ticks);
+            continue;
+        };
 
         if let Some((fch, flen)) = parse_opening_fence(&clean_line) {
             push_code_sep(&mut current.code);
@@ -2513,8 +2809,9 @@ fn stream_markdown_docs(
             let slug =
                 if split_sections { Some(slugs.allocate(&github_slug(&heading))) } else { None };
             if level == 1 {
-                // Keep H1 searchable in body if frontmatter supplied a different title.
-                if !fm_title.is_empty() && fm_title != heading {
+                // Keep any top-level H1 that differs from the chosen `page_title` searchable
+                // in both section modes (with or without YAML frontmatter).
+                if heading != page_title {
                     push_word_sep(&mut current.body);
                     current.body.push_str(&heading);
                 }
@@ -2538,6 +2835,13 @@ fn stream_markdown_docs(
             current.body.push_str(&prose);
         }
     }
+
+    flush_md_paragraph(
+        &mut para_lines,
+        &mut para_open_ticks,
+        &mut md_html,
+        Some(&mut current.body),
+    );
 
     let trailing = md_html.finish();
     if !trailing.is_empty() {
@@ -2702,25 +3006,57 @@ fn parse_frontmatter(input: &str) -> (String, String, &str) {
 
 fn unquote_yaml_scalar(raw: &str) -> String {
     let v = raw.trim();
-    if v.len() >= 2 && v.starts_with('"') && v.ends_with('"') {
-        let inner = &v[1..v.len() - 1];
-        let mut out = String::with_capacity(inner.len());
-        let mut chars = inner.chars();
-        while let Some(c) = chars.next() {
+    if let Some(rest) = v.strip_prefix('"') {
+        let mut out = String::with_capacity(rest.len());
+        let mut chars = rest.char_indices();
+        while let Some((idx, c)) = chars.next() {
             if c == '\\' {
                 match chars.next() {
-                    Some('n' | 't') => out.push(' '),
-                    Some(other) => out.push(other),
+                    Some((_, 'n' | 't')) => out.push(' '),
+                    Some((_, other)) => out.push(other),
                     None => out.push('\\'),
+                }
+            } else if c == '"' {
+                let tail = rest[idx + 1..].trim_start();
+                if tail.is_empty() || tail.starts_with('#') {
+                    return out;
+                }
+                break;
+            } else {
+                out.push(c);
+            }
+        }
+    } else if let Some(rest) = v.strip_prefix('\'') {
+        let mut out = String::with_capacity(rest.len());
+        let mut chars = rest.char_indices().peekable();
+        while let Some((idx, c)) = chars.next() {
+            if c == '\'' {
+                if chars.peek().is_some_and(|&(_, next)| next == '\'') {
+                    let _ = chars.next();
+                    out.push('\'');
+                } else {
+                    let tail = rest[idx + 1..].trim_start();
+                    if tail.is_empty() || tail.starts_with('#') {
+                        return out;
+                    }
+                    break;
                 }
             } else {
                 out.push(c);
             }
         }
-        return out;
     }
-    if v.len() >= 2 && v.starts_with('\'') && v.ends_with('\'') {
-        return v[1..v.len() - 1].replace("''", "'");
+
+    // Plain (unquoted) YAML scalar: strip `# ...` comment when preceded by whitespace (or at start),
+    // preserving `#` inside tokens such as `C#`.
+    if v.starts_with('#') {
+        return String::new();
+    }
+    let bytes = v.as_bytes();
+    for i in 1..bytes.len() {
+        if bytes[i] == b'#' && matches!(bytes[i - 1], b' ' | b'\t') {
+            return v[..i].trim_end().to_owned();
+        }
     }
     v.to_owned()
 }
@@ -2883,11 +3219,55 @@ struct InlinePairs {
     close_bracket: HashMap<usize, usize>,
     close_paren: HashMap<usize, usize>,
     code_spans: HashMap<usize, (usize, usize)>,
+    strip_delims: HashSet<usize>,
 }
 
-/// Precomputes matching `[`/`]`, `(`/`)`, and backtick code spans in strictly O(N) time so
-/// [`strip_inline_markdown`] never backtracks quadratically on unmatched brackets, parens, or
-/// distinct-length backtick runs.
+struct DelimRun {
+    end: usize,
+    rem: usize,
+}
+
+fn is_delim_ws(c: Option<char>) -> bool {
+    c.is_none_or(char::is_whitespace)
+}
+
+fn is_delim_punct(c: Option<char>) -> bool {
+    c.is_some_and(|ch| ch.is_ascii_punctuation() || (!ch.is_alphanumeric() && !ch.is_whitespace()))
+}
+
+fn match_delim_stack(
+    stack: &mut Vec<DelimRun>,
+    mut close_pos: usize,
+    mut rem: usize,
+    strip: &mut HashSet<usize>,
+) -> usize {
+    while rem > 0 {
+        let Some(top) = stack.last_mut() else {
+            break;
+        };
+        let take = top.rem.min(rem).min(2);
+        let open_start = top.end - take;
+        for idx in open_start..top.end {
+            strip.insert(idx);
+        }
+        for idx in close_pos..close_pos + take {
+            strip.insert(idx);
+        }
+        top.end -= take;
+        top.rem -= take;
+        close_pos += take;
+        rem -= take;
+        if top.rem == 0 {
+            stack.pop();
+        }
+    }
+    rem
+}
+
+/// Precomputes matching `[`/`]`, `(`/`)`, backtick code spans, and matched emphasis/strikethrough
+/// delimiters (`*`, `**`, `_`, `__`, `~~`) in strictly O(N) time so [`strip_inline_markdown`]
+/// never backtracks quadratically and preserves literal unmatched `*`, intraword `foo__bar`, and
+/// unmatched `~~`.
 fn precompute_inline_pairs(chars: &[char]) -> InlinePairs {
     let raw_spans = precompute_backtick_spans(chars, '`');
     let mut close_bracket: HashMap<usize, usize> = HashMap::new();
@@ -2937,7 +3317,109 @@ fn precompute_inline_pairs(chars: &[char]) -> InlinePairs {
         }
     }
 
-    InlinePairs { close_bracket, close_paren, code_spans }
+    let mut pairs =
+        InlinePairs { close_bracket, close_paren, code_spans, strip_delims: HashSet::new() };
+
+    // Second linear pass: match emphasis/strikethrough delimiters while skipping code spans and
+    // link destinations (`(url)` / `[ref]`) so punctuation inside URLs never pairs with prose.
+    let mut skip_at: HashMap<usize, usize> = HashMap::new();
+    let mut star_openers: Vec<DelimRun> = Vec::new();
+    let mut under_openers: Vec<DelimRun> = Vec::new();
+    let mut tilde_openers: Vec<usize> = Vec::new();
+    let mut strip_delims: HashSet<usize> = HashSet::new();
+
+    i = 0;
+    while i < chars.len() {
+        if let Some(&jump_to) = skip_at.get(&i) {
+            i = jump_to;
+            continue;
+        }
+        match chars[i] {
+            '\\' if i + 1 < chars.len() && chars[i + 1].is_ascii_punctuation() => {
+                i += 2;
+            }
+            '`' => {
+                if let Some(&(_, after)) = pairs.code_spans.get(&i) {
+                    i = after;
+                } else {
+                    while i < chars.len() && chars[i] == '`' {
+                        i += 1;
+                    }
+                }
+            }
+            '!' if i + 1 < chars.len() && chars[i + 1] == '[' => {
+                if let Some((close, after)) = link_tail_at(chars, i + 1, &pairs) {
+                    skip_at.insert(close, after);
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            '[' => {
+                if let Some((close, after)) = link_tail_at(chars, i, &pairs) {
+                    skip_at.insert(close, after);
+                }
+                i += 1;
+            }
+            ch @ ('*' | '_' | '~') => {
+                let start = i;
+                while i < chars.len() && chars[i] == ch {
+                    i += 1;
+                }
+                let run_len = i - start;
+                let before = start.checked_sub(1).map(|k| chars[k]);
+                let after = chars.get(i).copied();
+                let left_flanking = !is_delim_ws(after)
+                    && (!is_delim_punct(after) || is_delim_ws(before) || is_delim_punct(before));
+                let right_flanking = !is_delim_ws(before)
+                    && (!is_delim_punct(before) || is_delim_ws(after) || is_delim_punct(after));
+
+                match ch {
+                    '*' => {
+                        let rem = if right_flanking {
+                            match_delim_stack(&mut star_openers, start, run_len, &mut strip_delims)
+                        } else {
+                            run_len
+                        };
+                        if left_flanking && rem > 0 {
+                            star_openers.push(DelimRun { end: i, rem });
+                        }
+                    }
+                    '_' => {
+                        let can_open = left_flanking && (!right_flanking || is_delim_punct(before));
+                        let can_close = right_flanking && (!left_flanking || is_delim_punct(after));
+                        let rem = if can_close {
+                            match_delim_stack(&mut under_openers, start, run_len, &mut strip_delims)
+                        } else {
+                            run_len
+                        };
+                        if can_open && rem > 0 {
+                            under_openers.push(DelimRun { end: i, rem });
+                        }
+                    }
+                    '~' if run_len == 2 => {
+                        if right_flanking {
+                            if let Some(open) = tilde_openers.pop() {
+                                strip_delims.insert(open);
+                                strip_delims.insert(open + 1);
+                                strip_delims.insert(start);
+                                strip_delims.insert(start + 1);
+                                continue;
+                            }
+                        }
+                        if left_flanking {
+                            tilde_openers.push(start);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => i += 1,
+        }
+    }
+
+    pairs.strip_delims = strip_delims;
+    pairs
 }
 
 /// Checks in O(1) whether `[` at `open_bracket` starts `[label](url)` or `[label][ref]`, returning
@@ -2971,9 +3453,9 @@ fn flush_md_prose(prose: &mut String, out: &mut String) {
 }
 
 /// Linear-time single-pass inline Markdown stripper (`[text](url)`, `![alt](url)`, `` `code` ``,
-/// `**bold**`, `*em*`, `_em_`, `~~strike~~`, and backslash escapes) that preserves snake_case
-/// identifiers, keeps inline code spans literal, and never recurses or backtracks on unmatched
-/// brackets.
+/// `**bold**`, `*em*`, `_em_`, `__bold__`, `~~strike~~`, and backslash escapes) that preserves
+/// unmatched literal punctuation (`2 * 3`, `foo__bar`, `page_url`), keeps inline code spans
+/// literal, and never recurses or backtracks on unmatched brackets.
 fn strip_inline_markdown(input: &str) -> String {
     let chars: Vec<char> = input.chars().collect();
     let pairs = precompute_inline_pairs(&chars);
@@ -2985,6 +3467,10 @@ fn strip_inline_markdown(input: &str) -> String {
     while i < chars.len() {
         if let Some(&jump_to) = skip_at.get(&i) {
             i = jump_to;
+            continue;
+        }
+        if pairs.strip_delims.contains(&i) {
+            i += 1;
             continue;
         }
         match chars[i] {
@@ -3026,21 +3512,6 @@ fn strip_inline_markdown(input: &str) -> String {
                     prose.push('[');
                     i += 1;
                 }
-            }
-            '*' => {
-                i += 1;
-            }
-            '~' if i + 1 < chars.len() && chars[i + 1] == '~' => {
-                i += 2;
-            }
-            '_' => {
-                // Only strip `_` emphasis delimiters at word boundaries, keeping `page_url` intact.
-                let prev_alnum = i > 0 && chars[i - 1].is_alphanumeric();
-                let next_alnum = i + 1 < chars.len() && chars[i + 1].is_alphanumeric();
-                if prev_alnum && next_alnum {
-                    prose.push('_');
-                }
-                i += 1;
             }
             c => {
                 prose.push(c);
@@ -3332,7 +3803,8 @@ struct FreshIndex {
 
 impl FreshIndex {
     fn create(out: &Path, language: StemmerMode) -> io::Result<Self> {
-        match fs::symlink_metadata(out) {
+        let out = normalize_output_path(out)?;
+        match fs::symlink_metadata(&out) {
             Ok(_) => {
                 return Err(fail(format!(
                     "{} already exists; choose a new directory or remove it first",
@@ -3368,7 +3840,7 @@ impl FreshIndex {
         };
 
         Ok(Self {
-            out: out.to_owned(),
+            out,
             parent,
             staging,
             published: false,
@@ -3469,7 +3941,8 @@ impl StagedNdjson {
         if target == Path::new("-") {
             return Ok(Self::Stdout(io::BufWriter::new(io::stdout())));
         }
-        match fs::symlink_metadata(target) {
+        let target = normalize_output_path(target)?;
+        match fs::symlink_metadata(&target) {
             Ok(_) => return Err(fail(format!("{} already exists", target.display()))),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
@@ -3493,7 +3966,7 @@ impl StagedNdjson {
             }
         };
 
-        Ok(Self::File { target: target.to_owned(), parent, part, writer: io::BufWriter::new(file) })
+        Ok(Self::File { target, parent, part, writer: io::BufWriter::new(file) })
     }
 
     fn write_doc(&mut self, doc: &SiteDoc) -> io::Result<()> {
@@ -4989,5 +5462,160 @@ Visible
         assert_eq!(docs_loose.len(), 1);
         assert_eq!(docs_loose[0].title, "Loose");
         assert_eq!(docs_loose[0].body, "Direct body text");
+    }
+
+    #[test]
+    fn markdown_literal_and_trailing_backslashes_with_html_terminate_cleanly() {
+        let md = "Open C:\\Docs in <strong>Explorer</strong>.\nTrailing line <em>text</em>\\";
+        let docs = extract_markdown(md, "/paths", "paths", true);
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0].body, "Open C:\\Docs in Explorer. Trailing line text\\");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_paths_reject_parent_traversal_past_missing_dir_into_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let root = temp_dir("missing_parent_dotdot");
+        let site = root.join("site");
+        let outside = root.join("outside");
+        let linked = root.join("linked");
+        fs::create_dir_all(&site).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(site.join("index.html"), "<title>Home</title><p>Hello</p>").unwrap();
+        symlink(&outside, &linked).unwrap();
+
+        let missing_dir = root.join("new");
+        let sneaky_out = missing_dir.join("..").join("linked").join("index");
+        let err = run(&SiteOptions {
+            site_dir: site.clone(),
+            out_dir: Some(sneaky_out),
+            base_url: None,
+            exclude: vec![],
+            language: StemmerMode::English,
+            sections: true,
+            ndjson: None,
+            json: false,
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("symbolic link"), "{err}");
+        assert!(!missing_dir.exists());
+        assert!(!outside.join("index").exists());
+
+        let sneaky_ndjson = missing_dir.join("..").join("linked").join("docs.ndjson");
+        let err = run(&SiteOptions {
+            site_dir: site,
+            out_dir: None,
+            base_url: None,
+            exclude: vec![],
+            language: StemmerMode::English,
+            sections: true,
+            ndjson: Some(sneaky_ndjson.display().to_string()),
+            json: false,
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("symbolic link"), "{err}");
+        assert!(!missing_dir.exists());
+        assert!(!outside.join("docs.ndjson").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn markdown_multiline_code_spans_prevent_html_parsing_in_title_and_body() {
+        let md = "Use `the\nliteral <script>` tag.\n\n# Real Title\n\n## After\nVisible.\n";
+        let docs = extract_markdown(md, "/span", "span", true);
+        assert_eq!(docs.len(), 2);
+        assert_eq!(docs[0].title, "Real Title");
+        assert_eq!(docs[0].body, "Use the literal <script> tag.");
+        assert_eq!(docs[1].section, "After");
+        assert_eq!(docs[1].body, "Visible.");
+    }
+
+    #[test]
+    fn markdown_indented_code_blocks_route_to_code_without_html_filtering() {
+        let md = "    <script>\n    # Not Title\n    alert(1)\n    </script>\n\n# Real Title\n\n## Installation\nRun the installer.\n";
+        let docs = extract_markdown(md, "/indented", "indented", true);
+        assert_eq!(docs.len(), 2);
+        assert_eq!(docs[0].title, "Real Title");
+        assert!(docs[0].code.contains("<script>"));
+        assert!(docs[0].code.contains("alert(1)"));
+        assert!(!docs[0].body.contains("alert(1)"));
+        assert_eq!(docs[1].section, "Installation");
+        assert_eq!(docs[1].body, "Run the installer.");
+    }
+
+    #[test]
+    fn html_implied_close_handles_thead_tbody_tfoot_and_nested_tables() {
+        let html = "<table><thead data-pagefind-ignore><tr><th>Noise</th></tr><tbody><tr><td>Price</td></tr></tbody></table><p>Contact</p>";
+        let docs = extract_html(html, "/table.html", "table", true);
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0].body, "Price Contact");
+        assert!(!docs[0].body.contains("Noise"));
+
+        // Nested table inside ignored `<thead>` must not close the outer `<thead>` early.
+        let nested = "<table><thead data-pagefind-ignore><tr><th><table><tbody><tr><td>InnerNoise</td></tr></tbody></table></th></tr><tbody><tr><td>OuterPrice</td></tr></tbody></table>";
+        let docs2 = extract_html(nested, "/nested-table.html", "nested", true);
+        assert_eq!(docs2.len(), 1);
+        assert_eq!(docs2[0].body, "OuterPrice");
+        assert!(!docs2[0].body.contains("InnerNoise"));
+    }
+
+    #[test]
+    fn yaml_frontmatter_strips_trailing_comments_outside_quotes_and_preserves_csharp() {
+        let md1 = "---\ntitle: Getting Started # draft comment\ndescription: \"A # B\" # trailing\n---\nBody.\n";
+        let docs1 = extract_markdown(md1, "/yaml1", "yaml1", true);
+        assert_eq!(docs1[0].title, "Getting Started");
+        assert!(docs1[0].body.contains("A # B"));
+        assert!(!docs1[0].body.contains("trailing"));
+
+        let md2 = "---\ntitle: C# Guide # v2\ndescription: 'It''s #1' # comment\n---\nBody.\n";
+        let docs2 = extract_markdown(md2, "/yaml2", "yaml2", true);
+        assert_eq!(docs2[0].title, "C# Guide");
+        assert!(docs2[0].body.contains("It's #1"));
+        assert!(!docs2[0].body.contains("comment"));
+    }
+
+    #[test]
+    fn markdown_emits_later_h1_headings_in_both_section_modes_with_and_without_frontmatter() {
+        let no_fm =
+            "# Install Guide\n\nIntro.\n\n## Setup\nSteps.\n\n# Troubleshooting\nFix errors.\n";
+        for split in [true, false] {
+            let docs = extract_markdown(no_fm, "/guide", "guide", split);
+            assert!(docs.iter().all(|d| d.title == "Install Guide"));
+            assert!(
+                docs.iter().any(|d| d.body.contains("Troubleshooting")),
+                "split={split}: docs={docs:?}"
+            );
+        }
+
+        let with_fm = "---\ntitle: Install Guide\n---\n# Install Guide\n\nIntro.\n\n# Troubleshooting\nFix errors.\n";
+        for split in [true, false] {
+            let docs = extract_markdown(with_fm, "/guide", "guide", split);
+            assert!(docs.iter().all(|d| d.title == "Install Guide"));
+            assert!(docs.iter().any(|d| d.body.contains("Troubleshooting")));
+        }
+    }
+
+    #[test]
+    fn inline_markdown_preserves_literal_punctuation_while_stripping_matched_emphasis() {
+        let md = "# Guide\n\n## foo__bar\nCompute 2 * 3 with _leading and ~~unmatched, plus **bold**, *em*, _ital_, and ~~gone~~.\n";
+        let docs = extract_markdown(md, "/punct", "punct", true);
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0].section, "foo__bar");
+        assert_eq!(docs[0].url, "/punct#foo__bar");
+        assert_eq!(
+            docs[0].body,
+            "Compute 2 * 3 with _leading and ~~unmatched, plus bold, em, ital, and gone."
+        );
+    }
+
+    #[test]
+    fn consecutive_html_article_regions_insert_word_boundary() {
+        let html = "<html><body><article>Install</article><article>Upgrade</article></body></html>";
+        let docs = extract_html(html, "/articles.html", "articles", true);
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0].body, "Install Upgrade");
     }
 }
