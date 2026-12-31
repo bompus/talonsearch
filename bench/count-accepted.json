@@ -12,7 +12,8 @@
       "instructions:status": 2,
       "instructions:status, most": 2,
       "instructions:status and year": 2,
-      "instructions:status and year, most": 2
+      "instructions:status and year, most": 2,
+      "disk:corpus": 12
     }
   }
 }
