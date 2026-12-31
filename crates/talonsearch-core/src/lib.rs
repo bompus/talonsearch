@@ -723,6 +723,43 @@ fn made_before(root_dir: &Path) -> std::io::Error {
     std::io::Error::new(ErrorKind::InvalidData, why)
 }
 
+/// Fails with `AlreadyExists` when `root_dir`'s directory name collides (case-insensitively in
+/// ASCII) with a persisted alias in `<parent>/aliases.json`.
+fn refuse_alias_collision(root_dir: &Path) -> std::io::Result<()> {
+    let abs = std::path::absolute(root_dir)?;
+    let Some(name) = abs.file_name().and_then(|s| s.to_str()) else {
+        return Ok(());
+    };
+    let Some(parent) = abs.parent() else {
+        return Ok(());
+    };
+    let aliases_path = parent.join("aliases.json");
+    let raw = match own_file::read_regular(&aliases_path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    let obj = read_json_object(&raw).map_err(|e| {
+        std::io::Error::new(
+            ErrorKind::InvalidData,
+            format!("invalid '{}': {e}", aliases_path.display()),
+        )
+    })?;
+    for (alias, target) in obj {
+        if alias.eq_ignore_ascii_case(name) {
+            let target_str = target.as_str().unwrap_or("<invalid>");
+            return Err(std::io::Error::new(
+                ErrorKind::AlreadyExists,
+                format!(
+                    "index name '{name}' is reserved by alias '{alias}' -> '{target_str}' in '{}'; delete the alias or choose another directory",
+                    aliases_path.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Fails when a new index in `root_dir` would hide the one that a stopped rebuild or restore has
 /// left in `previous_dir`.
 fn refuse_set_aside(root_dir: &Path) -> std::io::Result<()> {
@@ -772,7 +809,9 @@ impl TalonEngine {
     /// Makes the directory of a new index, takes its writer lock, and clears what an unfinished build
     /// left. Refuses a directory that holds an index, or whose index is set aside.
     fn claim_new(root_dir: &Path) -> std::io::Result<File> {
-        // Also before the directory is made, which would be in the way of the index set aside.
+        // Also before the directory is made, which would be in the way of the index set aside
+        // or shadow a persisted alias in `<parent>/aliases.json`.
+        refuse_alias_collision(root_dir)?;
         refuse_set_aside(root_dir)?;
         fs::create_dir_all(root_dir)?;
         let writer_flock = EngineCore::acquire_writer_lock(root_dir)?;
@@ -785,6 +824,7 @@ impl TalonEngine {
                 ),
             ));
         }
+        refuse_alias_collision(root_dir)?;
         refuse_set_aside(root_dir)?;
         // What is left of a deleted index. Its segments hold texts of its documents, and a frozen copy can
         // share their files, so none may be written to. By its state, readers of the old index would take

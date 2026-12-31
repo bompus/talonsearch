@@ -215,6 +215,7 @@ fn main() {
         search_timeout_ms,
         slow_words,
         managed: Vec::new(),
+        configured_names: Vec::new(),
         until_open: Vec::new(),
     });
     if let Err(e) = served {

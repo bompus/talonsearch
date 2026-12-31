@@ -571,6 +571,7 @@ version = "0.1.1"
 dependencies = [
  "arc-swap",
  "bun_malloc",
+ "getrandom 0.4.4",
  "libc",
  "parking_lot",
  "rayon",

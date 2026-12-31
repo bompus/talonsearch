@@ -13,6 +13,7 @@ workspace = true
 
 [dependencies]
 arc-swap.workspace = true
+getrandom = "0.4"
 parking_lot.workspace = true
 rayon.workspace = true
 rustc-hash.workspace = true

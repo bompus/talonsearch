@@ -1355,6 +1355,7 @@ fn cmd_serve(cfg: &Config) -> io::Result<()> {
         return Err(stopped.recv().unwrap_or_else(|_| io::Error::other("nothing is followed")));
     }
 
+    let configured_names = cfg.indexes.iter().map(|i| i.name.clone()).collect();
     let opts = ServerOptions {
         data_dir: cfg.data_dir.clone(),
         http_addr: cfg.http.clone(),
@@ -1362,6 +1363,7 @@ fn cmd_serve(cfg: &Config) -> io::Result<()> {
         cors_origin: cfg.cors_origin.clone(),
         allowed_hosts: cfg.allowed_hosts.clone(),
         managed,
+        configured_names,
         until_open: locks,
         slow_over: cfg.slow_over,
         slow_words: cfg.slow_words,

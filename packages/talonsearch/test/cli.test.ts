@@ -1324,3 +1324,49 @@ test("sync --rebuild and restore refuse an index name colliding with a persisted
   expect(fs.existsSync(path.join(data, "products"))).toBe(false);
   expect(fs.readFileSync(aliasesPath, "utf8")).toBe(persisted);
 });
+
+test("serve reserves configured source-free index names against HTTP alias creation", async () => {
+  const dir = project("alias-configured-reserve", {
+    http: "127.0.0.1:0",
+    indexes: { products: {} },
+  });
+  const startServer = async () => {
+    const p = spawn(BIN, ["serve"], { cwd: dir, stdio: ["ignore", "pipe", "pipe"] });
+    const addr = await addressOf(p);
+    return { p, url: `http://${addr}` };
+  };
+
+  let srv = await startServer();
+  try {
+    const created = await fetch(`${srv.url}/indexes/products_v2`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: "{}",
+    });
+    expect(created.status).toBe(201);
+    const deleted = await fetch(`${srv.url}/indexes/products`, { method: "DELETE" });
+    expect(deleted.status).toBe(200);
+
+    const conflict = await fetch(`${srv.url}/aliases/products`, {
+      method: "PUT",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ index: "products_v2" }),
+    });
+    expect(conflict.status).toBe(409);
+    expect(await conflict.json()).toMatchObject({ code: "alias_conflict" });
+  } finally {
+    srv.p.kill("SIGKILL");
+    await new Promise((r) => srv.p.once("exit", r));
+  }
+
+  // Restarting `talonsearch serve` with the same config succeeds cleanly.
+  srv = await startServer();
+  try {
+    const health = await fetch(`${srv.url}/health`);
+    expect(health.status).toBe(200);
+    expect(await health.json()).toMatchObject({ ok: true });
+  } finally {
+    srv.p.kill("SIGKILL");
+    await new Promise((r) => srv.p.once("exit", r));
+  }
+});
