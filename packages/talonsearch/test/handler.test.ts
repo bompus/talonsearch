@@ -1027,13 +1027,14 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
     expect(seen[4]!["highlight_escape_html"]).toBe(true);
   });
 
-  test("group_by via GET and POST validates against filterFields/sortFields", async () => {
+  test("group_by via GET and POST authorizes only facetFields or explicit groupFields (never sortFields)", async () => {
     const handler = createTalonHandler(index, {
       filterFields: ["category"],
+      facetFields: ["category"],
       sortFields: ["status"],
     });
 
-    // Both docs 1 and 2 have category: "law" -> collapses into 1 group with group_total: 2!
+    // Both docs 1 and 2 have category: "law" -> collapses into 1 group with group_total: 2.
     const getRes = await handler(
       new Request("http://localhost/search?q=paid&group_by=category&group_limit=2"),
     );
@@ -1044,20 +1045,64 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
     expect(getBody.hits[0]?.group_total).toBe(2);
     expect(getBody.hits[0]?.group_hits).toHaveLength(1);
 
-    // POST object form using a sortField (`status`)
-    const postRes = await handler(
+    // Sort-only field (`status`) remains sortable, but GET and POST group_by are refused with 400.
+    const sortOnly = await handler(new Request("http://localhost/search?q=paid&sort=status"));
+    expect(sortOnly.status).toBe(200);
+    const getSortField = await handler(
+      new Request("http://localhost/search?q=paid&group_by=status"),
+    );
+    expect(getSortField.status).toBe(400);
+    expect(await getSortField.json()).toMatchObject({ code: "invalid_param" });
+    const postSortField = await handler(
       new Request("http://localhost/search", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ q: "paid", group_by: { field: "status", limit: 2 } }),
       }),
     );
-    expect(postRes.status).toBe(200);
-    const postBody = (await postRes.json()) as SearchResponse;
+    expect(postSortField.status).toBe(400);
+    expect(await postSortField.json()).toMatchObject({ code: "invalid_param" });
+
+    // Explicit `groupFields` enables grouping on `status` without exposing it via `facets`.
+    const explicitGroup = createTalonHandler(index, {
+      sortFields: ["status"],
+      groupFields: ["status"],
+    });
+    const postExplicit = await explicitGroup(
+      new Request("http://localhost/search", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ q: "paid", group_by: { field: "status", limit: 2 } }),
+      }),
+    );
+    expect(postExplicit.status).toBe(200);
+    const postBody = (await postExplicit.json()) as SearchResponse;
     expect(postBody.total_hits).toBe(1);
     expect(postBody.hits[0]?.group_total).toBe(2);
+    const deniedFacet = await explicitGroup(
+      new Request("http://localhost/search?q=paid&facets=status"),
+    );
+    expect(deniedFacet.status).toBe(400);
 
-    // Disallowed field (`tenant_id` not in filterFields or sortFields)
+    // Filter-only field without facetFields/groupFields is also refused for group_by.
+    const filterOnly = createTalonHandler(index, { filterFields: ["category"] });
+    const filterOnlyGroup = await filterOnly(
+      new Request("http://localhost/search?q=paid&group_by=category"),
+    );
+    expect(filterOnlyGroup.status).toBe(400);
+
+    // Field filtered by authorize() cannot be grouped by.
+    const authHandler = createTalonHandler(index, {
+      facetFields: ["category"],
+      authorize: () => ({ category: "law" }),
+    });
+    const authGroup = await authHandler(
+      new Request("http://localhost/search?q=paid&group_by=category"),
+    );
+    expect(authGroup.status).toBe(400);
+    expect(await authGroup.json()).toMatchObject({ code: "invalid_param" });
+
+    // Disallowed field (`tenant_id` not in facetFields or groupFields)
     const badField = await handler(
       new Request("http://localhost/search?q=paid&group_by=tenant_id"),
     );

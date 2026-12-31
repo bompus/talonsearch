@@ -967,42 +967,199 @@ impl Drop for FacetCounts {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default)]
 pub struct SearchResponse {
     pub hits: Vec<SearchHit>,
     pub total_hits: u64,
-    #[serde(skip)]
     pub facets: Option<FacetCounts>,
     /// The counts that the request asked for in `facets`, by field.
-    #[serde(default, rename = "facets", skip_serializing_if = "Option::is_none")]
     pub counts: Option<BTreeMap<String, FieldCounts>>,
     /// What `after` takes for the page after this one: the values that `sort` took of the last hit, and in a
     /// search of several indexes the number of its index. Numbers beyond 2^53 are texts, as JavaScript would
     /// round them. There is none after a page that is not full, or when `sort` does not end with the ID.
     /// The page after a full one can be empty.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next: Option<Vec<Value>>,
     /// Present when the request set `profile`.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<Box<SearchProfile>>,
     /// With `allow_typos`: the words that also found others, each with those.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub similar_words: Vec<SimilarWords>,
     /// With `suggest_spelling`: the whole search with its misspelled words replaced, to be searched
     /// for with the same filter.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub did_you_mean: Option<String>,
     /// With `explain`, when the search found nothing: why.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_hits: Option<Box<NoHits>>,
     /// Whether the search opted into `private` fields (controls `hit.doc` serialization).
-    #[serde(skip)]
     pub include_private: bool,
     /// Present only when `group_by` is set: parallel to `hits`, holding each group's extra hits
     /// and total match count. Serialized inline on each hit object in JSON so `SearchHit` pays
     /// zero size or drop-glue overhead on non-grouped searches.
-    #[serde(skip)]
     pub groups: Option<Box<Vec<HitGroup>>>,
+}
+
+impl Serialize for SearchResponse {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{SerializeMap, SerializeSeq, SerializeStruct};
+
+        struct GroupedHit<'a>(&'a SearchHit, Option<&'a HitGroup>);
+        impl Serialize for GroupedHit<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let hit = self.0;
+                let mut map = serializer.serialize_map(None)?;
+                if let Some(index) = &hit.index {
+                    map.serialize_entry("index", index)?;
+                }
+                map.serialize_entry("id", &hit.id)?;
+                if let Some(key) = &hit.key {
+                    map.serialize_entry("key", key)?;
+                }
+                map.serialize_entry("score", &hit.score)?;
+                if let Some(snippet) = &hit.snippet {
+                    map.serialize_entry("snippet", snippet)?;
+                }
+                if let Some(highlighted_title) = &hit.highlighted_title {
+                    map.serialize_entry("highlighted_title", highlighted_title)?;
+                }
+                if let Some(doc) = &hit.doc {
+                    map.serialize_entry("doc", doc)?;
+                }
+                if let Some(explanation) = &hit.explanation {
+                    map.serialize_entry("explanation", explanation)?;
+                }
+                if let Some(group) = self.1 {
+                    if !group.group_hits.is_empty() {
+                        map.serialize_entry("group_hits", &group.group_hits)?;
+                    }
+                    map.serialize_entry("group_total", &group.group_total)?;
+                }
+                map.end()
+            }
+        }
+
+        struct SerializeHits<'a>(&'a [SearchHit], Option<&'a [HitGroup]>);
+        impl Serialize for SerializeHits<'_> {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+                match self.1 {
+                    None => {
+                        for hit in self.0 {
+                            seq.serialize_element(hit)?;
+                        }
+                    }
+                    Some(groups) => {
+                        for (i, hit) in self.0.iter().enumerate() {
+                            seq.serialize_element(&GroupedHit(hit, groups.get(i)))?;
+                        }
+                    }
+                }
+                seq.end()
+            }
+        }
+
+        let mut st = serializer.serialize_struct("SearchResponse", 8)?;
+        st.serialize_field(
+            "hits",
+            &SerializeHits(&self.hits, self.groups.as_deref().map(Vec::as_slice)),
+        )?;
+        st.serialize_field("total_hits", &self.total_hits)?;
+        if let Some(counts) = &self.counts {
+            st.serialize_field("facets", counts)?;
+        }
+        if let Some(next) = &self.next {
+            st.serialize_field("next", next)?;
+        }
+        if let Some(profile) = &self.profile {
+            st.serialize_field("profile", profile)?;
+        }
+        if !self.similar_words.is_empty() {
+            st.serialize_field("similar_words", &self.similar_words)?;
+        }
+        if let Some(did_you_mean) = &self.did_you_mean {
+            st.serialize_field("did_you_mean", did_you_mean)?;
+        }
+        if let Some(no_hits) = &self.no_hits {
+            st.serialize_field("no_hits", no_hits)?;
+        }
+        st.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for SearchResponse {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct WireHit {
+            #[serde(default)]
+            index: Option<String>,
+            id: u64,
+            #[serde(default)]
+            key: Option<String>,
+            score: f32,
+            #[serde(default)]
+            snippet: Option<String>,
+            #[serde(default)]
+            highlighted_title: Option<String>,
+            #[serde(default)]
+            doc: Option<DocInput>,
+            #[serde(default)]
+            explanation: Option<ScoreExplain>,
+            #[serde(default)]
+            group_hits: Vec<SearchHit>,
+            #[serde(default)]
+            group_total: Option<u64>,
+        }
+
+        #[derive(Deserialize)]
+        struct WireResponse {
+            hits: Vec<WireHit>,
+            total_hits: u64,
+            #[serde(default, rename = "facets")]
+            counts: Option<BTreeMap<String, FieldCounts>>,
+            #[serde(default)]
+            next: Option<Vec<Value>>,
+            #[serde(default)]
+            profile: Option<Box<SearchProfile>>,
+            #[serde(default)]
+            similar_words: Vec<SimilarWords>,
+            #[serde(default)]
+            did_you_mean: Option<String>,
+            #[serde(default)]
+            no_hits: Option<Box<NoHits>>,
+        }
+
+        let wire = WireResponse::deserialize(deserializer)?;
+        let has_groups =
+            wire.hits.iter().any(|h| h.group_total.is_some() || !h.group_hits.is_empty());
+        let mut hits = Vec::with_capacity(wire.hits.len());
+        let mut groups = has_groups.then(|| Vec::with_capacity(wire.hits.len()));
+        for h in wire.hits {
+            hits.push(SearchHit {
+                index: h.index,
+                id: h.id,
+                key: h.key,
+                score: h.score,
+                snippet: h.snippet,
+                highlighted_title: h.highlighted_title,
+                doc: h.doc,
+                explanation: h.explanation,
+            });
+            if let Some(g) = &mut groups {
+                let total = h.group_total.unwrap_or_else(|| 1 + h.group_hits.len() as u64);
+                g.push(HitGroup { group_hits: h.group_hits, group_total: total });
+            }
+        }
+        Ok(Self {
+            hits,
+            total_hits: wire.total_hits,
+            facets: None,
+            counts: wire.counts,
+            next: wire.next,
+            profile: wire.profile,
+            similar_words: wire.similar_words,
+            did_you_mean: wire.did_you_mean,
+            no_hits: wire.no_hits,
+            include_private: false,
+            groups: groups.map(Box::new),
+        })
+    }
 }
 
 /// Why a search found nothing. All counts are of documents that its filter allows.

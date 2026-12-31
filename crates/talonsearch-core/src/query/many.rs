@@ -19,11 +19,11 @@ use super::near::Near;
 use super::plan;
 use super::profile::{Instant, Recorder};
 use super::{
-    effective_sort, rank, read_hits, CustomerRange, HighlightMode, InternalHit, Part, Ranked,
-    SearchedWords,
+    effective_sort, rank, rank_budgeted, read_hits, CustomerRange, HighlightMode, InternalHit,
+    Part, Ranked, SearchedWords,
 };
 use crate::analyzer::{lowercase, Analyzer};
-use crate::clock::{Clock, Ticks, MOST_GROUP_CANDIDATES};
+use crate::clock::{group_cap_error, Clock, GroupBudget, Ticks, MOST_GROUP_CANDIDATES};
 use crate::codec::idf;
 use crate::doc::{
     FacetCounts, QueryKind, SearchHit, SearchProfile, SearchRequest, SearchResponse, SortBy,
@@ -426,9 +426,9 @@ fn merge_best(
     ranked: &[(Ranked, Option<SearchProfile>)],
     sort: SortBy,
     limit: usize,
-    mut on_hit: impl FnMut(usize, InternalHit),
-) {
-    let Some(clock) = parts.first().map(|p| p.clock) else { return };
+    mut on_hit: impl FnMut(usize, InternalHit) -> io::Result<()>,
+) -> io::Result<()> {
+    let Some(clock) = parts.first().map(|p| p.clock) else { return Ok(()) };
     let ticks = Ticks::new(clock);
     let key = |head: &Head<'_>| {
         *head.key.get_or_init(|| parts[head.index].canonical_key(&head.rest[0]).0)
@@ -462,8 +462,9 @@ fn merge_best(
         if head.rest.is_empty() {
             heads.swap_remove(at);
         }
-        on_hit(hit.0, hit.1);
+        on_hit(hit.0, hit.1)?;
     }
+    Ok(())
 }
 
 /// Which hits of which index make the page, the best first. The hits of each index are in order. Equal
@@ -477,11 +478,12 @@ fn best(
 ) -> Vec<(usize, InternalHit)> {
     let mut page = Vec::new();
     let mut seen = 0usize;
-    merge_best(parts, ranked, sort, offset.saturating_add(limit), |index, hit| {
+    let _ = merge_best(parts, ranked, sort, offset.saturating_add(limit), |index, hit| {
         if seen >= offset {
             page.push((index, hit));
         }
         seen += 1;
+        Ok(())
     });
     page
 }
@@ -522,35 +524,44 @@ pub(super) fn search(
         || req.need_facets
         || !req.facets.is_empty()
         || !req.filter.is_empty()
-        || req.group_by.is_some()
         || matches!(req.query, QueryKind::MatchAll);
     let is_grouped = req.group_by.is_some();
-    let fetch_limit =
-        if is_grouped { MOST_GROUP_CANDIDATES + 1 } else { limit.saturating_add(offset) };
-    let grouped_total = std::sync::atomic::AtomicU64::new(0);
-    let found = in_each(parts, parallel, |p| {
+    let budget = is_grouped.then(|| GroupBudget::new(MOST_GROUP_CANDIDATES));
+    let fetch_limit = limit.saturating_add(offset);
+    // Run grouped multi-index ranking sequentially against one shared `GroupBudget` so total
+    // candidates materialized across all indexes cannot exceed `MOST_GROUP_CANDIDATES + 1`.
+    let found = in_each(parts, !is_grouped && parallel, |p| {
         let recorder = req.profile.then(Recorder::new);
         let (mut ranked, to_count) = rank_and_match(
             req,
             |req| {
-                let limit = if req.sort.is_empty() { fetch_limit } else { 0 };
-                rank(p, schema, req, Some(&weights), (0, limit), None, recorder.as_ref())
+                let limit = if req.sort.is_empty() {
+                    budget.as_ref().map_or(fetch_limit, GroupBudget::remaining_cap)
+                } else {
+                    0
+                };
+                rank_budgeted(
+                    p,
+                    schema,
+                    req,
+                    Some(&weights),
+                    (0, limit),
+                    None,
+                    recorder.as_ref(),
+                    budget.as_ref(),
+                )
             },
             |req| rank(p, schema, req, Some(&weights), (0, 0), None, None),
             p.clock,
         );
-        if is_grouped
-            && req.sort.is_empty()
-            && grouped_total
-                .fetch_add(ranked.total_hits, std::sync::atomic::Ordering::Relaxed)
-                .saturating_add(ranked.total_hits)
-                > MOST_GROUP_CANDIDATES as u64
-        {
-            p.clock.stop_groups(MOST_GROUP_CANDIDATES);
-        }
         let matched = *ranked.matched.take().unwrap_or_default();
         ((ranked, recorder.map(|r| r.finish(p.l0.len()))), (matched, to_count))
     });
+    if let Some(budget) = &budget {
+        if budget.exceeded() || found.iter().any(|((r, _), _)| r.group_overflow) {
+            return Err(group_cap_error(budget.most()));
+        }
+    }
     let (mut ranked, matched): (Vec<_>, Vec<_>) = found.into_iter().unzip();
     let (matched, to_count): (Vec<_>, Vec<_>) = matched.into_iter().unzip();
     let mut sorted = Vec::new();
@@ -559,8 +570,8 @@ pub(super) fn search(
         let c = if req.sort.is_empty() {
             let mut collapser = super::group::Collapser::new(parts, group_by, offset, limit);
             merge_best(parts, &ranked, effective_sort(req), usize::MAX, |index, hit| {
-                collapser.push(index, hit);
-            });
+                collapser.push(index, hit)
+            })?;
             collapser.finish()
         } else {
             let scored = super::sorted::scored(req);
@@ -581,7 +592,7 @@ pub(super) fn search(
                 offset,
                 limit,
                 &by_relevance,
-            );
+            )?;
             if req.explain && plan::has_score(&req.query) {
                 let mut refs: Vec<(usize, &mut InternalHit)> = Vec::new();
                 for g in &mut c.hits {
@@ -703,7 +714,7 @@ mod tests {
     fn best_merge_checks_clock_and_stops_on_deadline() {
         let (deadline, _) = Deadline::at_look(1);
         let clock = Clock::new(None, Some(&deadline));
-        let l0 = L0Memtable::empty([1.0, 1.0, 1.0]);
+        let l0 = L0Memtable::empty([1.0, 1.0, 1.0, 1.0]);
         let parts: Vec<Part<'_>> =
             (0..16).map(|_| Part::new(None, &[], &[], &l0, &clock)).collect();
         let ranked: Vec<(Ranked, Option<SearchProfile>)> = (0..16)
@@ -725,6 +736,7 @@ mod tests {
                         facets: None,
                         matched: None,
                         words: SearchedWords::none(),
+                        group_overflow: false,
                     },
                     None,
                 )

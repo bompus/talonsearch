@@ -149,7 +149,6 @@ impl<'a> SeveralIndexes<'a> {
                         *doc = hydrated
                             .filter(|doc| req.filter.is_empty() || req.filter.matches_doc(doc));
                     }
-                    }
                     clock
                         .takes_doc(|| doc.as_ref().map_or(0, crate::doc::doc_text_bytes), is_first);
                     hydrated += 1;

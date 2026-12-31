@@ -78,6 +78,11 @@ export interface TalonHandlerOptions {
   facetFields?: string[];
   /** Fields of the index that callers may `sort` by: none unless you name them. */
   sortFields?: string[];
+  /**
+   * Fields of the index that callers may collapse with `group_by`: defaults to `facetFields`
+   * (never `sortFields` or `filterFields`, because grouping exposes exact per-value counts).
+   */
+  groupFields?: string[];
   /** Maximum POST JSON body size in bytes (default `65536`). */
   maxBodyBytes?: number;
   /** Optional `Access-Control-Allow-Origin` header value; also enables `OPTIONS` preflight. */
@@ -336,7 +341,7 @@ export function createTalonHandler(
   const filterFields = new Set(options.filterFields);
   const facetFields = new Set(options.facetFields);
   const sortFields = new Set(options.sortFields);
-  const groupFields = new Set([...filterFields, ...sortFields]);
+  const groupFields = new Set(options.groupFields ?? options.facetFields);
   const getParams = new Set([...ALLOWED_GET_PARAMS, ...filterFields]);
 
   return async (req: Request): Promise<Response> => {
@@ -569,6 +574,14 @@ export function createTalonHandler(
         throw new BadRequestError(
           "invalid_param",
           `this route does not count \`${hidden as string}\``,
+        );
+      }
+      const groupField =
+        typeof shared.group_by === "string" ? shared.group_by : shared.group_by?.field;
+      if (groupField !== undefined && decided.includes(groupField)) {
+        throw new BadRequestError(
+          "invalid_param",
+          `this route does not group by \`${groupField}\``,
         );
       }
 
