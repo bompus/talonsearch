@@ -129,8 +129,8 @@ pub fn unsupported_where_column_type(column_type: &str) -> Option<&'static str> 
 }
 
 /// Returns `true` when a MySQL/MariaDB `COLUMN_TYPE` cannot be decoded by the binlog row decoder
-/// at all (`VECTOR`), so ALL live `source.where` predicates (including `exists`) must be rejected
-/// up front (use `every` polling instead).
+/// at all (`VECTOR`), so live filtered tables containing such a column anywhere in the table must
+/// be rejected up front (use `every` polling instead).
 pub fn is_unsupported_binlog_where_type(column_type: &str) -> bool {
     let low = column_type.to_ascii_lowercase();
     let base = low.split(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or_default();
@@ -141,7 +141,7 @@ pub fn unsupported_where_binlog_type_error(label: &str, col: &str, column_type: 
     io::Error::new(
         io::ErrorKind::InvalidInput,
         format!(
-            "{label}: `where.{col}` has unsupported MySQL column type `{column_type}` that cannot be decoded from binlog row images; set `every` to poll instead"
+            "{label}: column `{col}` has unsupported MySQL column type `{column_type}` that cannot be decoded from binlog row images; set `every` to poll instead"
         ),
     )
 }
@@ -1325,13 +1325,9 @@ impl MysqlCdcProcessor {
                         ));
                     }
                 }
-                for col in pred.columns() {
-                    if let Some((_, (raw_type, _))) =
-                        col_names.iter().zip(col_types).find(|(n, _)| n.eq_ignore_ascii_case(col))
-                    {
-                        if is_unsupported_binlog_where_type(raw_type) {
-                            return Err(unsupported_where_binlog_type_error(&key, col, raw_type));
-                        }
+                for (col, (raw_type, _)) in col_names.iter().zip(col_types) {
+                    if is_unsupported_binlog_where_type(raw_type) {
+                        return Err(unsupported_where_binlog_type_error(&key, col, raw_type));
                     }
                 }
                 for col in pred.value_columns() {
@@ -3207,51 +3203,57 @@ mod tests {
             let _ = fs::remove_dir_all(&dir);
         }
 
-        // `where: {"embedding": {"exists": true}}` on a `vector(3)` column is rejected up front
-        // during TABLE_MAP resolution (even for `exists`-only predicates).
-        let vec_dir =
-            std::env::temp_dir().join(format!("talon_mysql_vector_where_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&vec_dir);
-        let vec_schema: IndexSchema =
-            serde_json::from_str(r#"{"fields": {"title": "title"}}"#).unwrap();
-        let vec_eng = Arc::new(TalonEngine::create_empty(&vec_dir, vec_schema).unwrap());
-        let vec_map = TableMapping {
-            schema: "app".into(),
-            table: "items".into(),
-            soft_delete_col: None,
-            row_predicate: Some(
-                RowPredicate::from_json(&serde_json::json!({"embedding": {"exists": true}}))
-                    .unwrap(),
-            ),
-        };
-        let mut vec_proc =
-            MysqlCdcProcessor::new_multi(vec![(vec_map, Arc::clone(&vec_eng))], None).unwrap();
-        vec_proc.apply_raw_event(&rotate_frame("mysql-bin.000001", 4, 0)).unwrap();
-        vec_proc.apply_raw_event(&fde_crc32_frame()).unwrap();
-        let cols = ["id", "title", "status", "tenant_id", "embedding"];
-        vec_proc.set_table_metadata(
-            "app",
-            "items",
-            cols.iter().map(|c| (*c).to_owned()).collect(),
-            vec![
-                "int".into(),
-                "varchar(200)".into(),
-                "varchar(200)".into(),
-                "int".into(),
-                "vector(3)".into(),
-            ],
-            vec![false; 5],
-            vec![None; 5],
-        );
-        let vec_err =
-            vec_proc.apply_raw_event(&table_map_frame(98, "app", "items", &cols, 200)).unwrap_err();
-        assert_eq!(vec_err.kind(), io::ErrorKind::InvalidInput, "{vec_err}");
-        let vec_msg = vec_err.to_string();
-        assert!(vec_msg.contains("where.embedding"), "{vec_msg}");
-        assert!(vec_msg.contains("vector(3)"), "{vec_msg}");
-        assert!(vec_msg.contains("every"), "{vec_msg}");
-        drop((vec_proc, vec_eng));
-        let _ = fs::remove_dir_all(&vec_dir);
+        // Both `where: {"embedding": {"exists": true}}` AND an unmapped, non-predicate `vector(3)`
+        // column on a live filtered table are rejected up front during TABLE_MAP resolution.
+        for (vi, pred_json) in [
+            serde_json::json!({"embedding": {"exists": true}}),
+            serde_json::json!({"status": "active"}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let vec_dir = std::env::temp_dir()
+                .join(format!("talon_mysql_vector_where_{}_{vi}", std::process::id()));
+            let _ = fs::remove_dir_all(&vec_dir);
+            let vec_schema: IndexSchema =
+                serde_json::from_str(r#"{"fields": {"title": "title"}}"#).unwrap();
+            let vec_eng = Arc::new(TalonEngine::create_empty(&vec_dir, vec_schema).unwrap());
+            let vec_map = TableMapping {
+                schema: "app".into(),
+                table: "items".into(),
+                soft_delete_col: None,
+                row_predicate: Some(RowPredicate::from_json(&pred_json).unwrap()),
+            };
+            let mut vec_proc =
+                MysqlCdcProcessor::new_multi(vec![(vec_map, Arc::clone(&vec_eng))], None).unwrap();
+            vec_proc.apply_raw_event(&rotate_frame("mysql-bin.000001", 4, 0)).unwrap();
+            vec_proc.apply_raw_event(&fde_crc32_frame()).unwrap();
+            let cols = ["id", "title", "status", "tenant_id", "embedding"];
+            vec_proc.set_table_metadata(
+                "app",
+                "items",
+                cols.iter().map(|c| (*c).to_owned()).collect(),
+                vec![
+                    "int".into(),
+                    "varchar(200)".into(),
+                    "varchar(200)".into(),
+                    "int".into(),
+                    "vector(3)".into(),
+                ],
+                vec![false; 5],
+                vec![None; 5],
+            );
+            let vec_err = vec_proc
+                .apply_raw_event(&table_map_frame(98, "app", "items", &cols, 200))
+                .unwrap_err();
+            assert_eq!(vec_err.kind(), io::ErrorKind::InvalidInput, "{pred_json}: {vec_err}");
+            let vec_msg = vec_err.to_string();
+            assert!(vec_msg.contains("column `embedding`"), "{pred_json}: {vec_msg}");
+            assert!(vec_msg.contains("vector(3)"), "{pred_json}: {vec_msg}");
+            assert!(vec_msg.contains("every"), "{pred_json}: {vec_msg}");
+            drop((vec_proc, vec_eng));
+            let _ = fs::remove_dir_all(&vec_dir);
+        }
     }
 
     #[test]

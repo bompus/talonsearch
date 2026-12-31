@@ -82,6 +82,19 @@ pub(crate) fn mysql_where_column_problems_from_rows(
         let is_id_col = col.eq_ignore_ascii_case(id_col);
         let is_where_col = all_cols.iter().any(|c| c.eq_ignore_ascii_case(col));
         let is_mapped_col = mapped_cols.iter().any(|c| c.eq_ignore_ascii_case(col));
+        if !is_id_col {
+            if let Some(col_type) = row.get(1).and_then(|v| v.as_deref()) {
+                if talonsearch_mysql_cdc::is_unsupported_binlog_where_type(col_type) {
+                    problems.push(
+                        talonsearch_mysql_cdc::unsupported_where_binlog_type_error(
+                            label, col, col_type,
+                        )
+                        .to_string(),
+                    );
+                    continue;
+                }
+            }
+        }
         if !is_id_col && !is_where_col && !is_mapped_col {
             continue;
         }
@@ -111,19 +124,6 @@ pub(crate) fn mysql_where_column_problems_from_rows(
                     .to_string(),
                 );
                 continue;
-            }
-        }
-        if is_where_col {
-            if let Some(col_type) = row.get(1).and_then(|v| v.as_deref()) {
-                if talonsearch_mysql_cdc::is_unsupported_binlog_where_type(col_type) {
-                    problems.push(
-                        talonsearch_mysql_cdc::unsupported_where_binlog_type_error(
-                            label, col, col_type,
-                        )
-                        .to_string(),
-                    );
-                    continue;
-                }
             }
         }
         if !value_cols.iter().any(|c| c.eq_ignore_ascii_case(col)) {
@@ -1734,22 +1734,42 @@ mod tests {
         );
         assert_eq!(utf8_id_problems, Vec::<String>::new());
 
-        // MySQL `vector(3)` is rejected even for `exists`-only live `source.where` predicates.
-        let vec_exists_pred = talonsearch_cdc_common::RowPredicate::from_json(
-            &serde_json::json!({"embedding": {"exists": true}}),
-        )
-        .unwrap();
-        let vec_problems = mysql_where_column_problems_from_rows(
-            "app.items",
-            "id",
-            &vec_exists_pred,
-            &["id".into(), "title".into()],
-            &[vec![Some("embedding".into()), Some("vector(3)".into()), None, Some(String::new())]],
-        );
-        assert_eq!(vec_problems.len(), 1, "{vec_problems:?}");
-        assert!(vec_problems[0].contains("where.embedding"), "{}", vec_problems[0]);
-        assert!(vec_problems[0].contains("vector(3)"), "{}", vec_problems[0]);
-        assert!(vec_problems[0].contains("every"), "{}", vec_problems[0]);
+        // MySQL `vector(3)` is rejected on live filtered tables both when referenced by an
+        // `exists`-only predicate AND when completely outside both the mapping and predicate.
+        for pred_json in [
+            serde_json::json!({"embedding": {"exists": true}}),
+            serde_json::json!({"published": true}),
+        ] {
+            let pred = talonsearch_cdc_common::RowPredicate::from_json(&pred_json).unwrap();
+            let vec_problems = mysql_where_column_problems_from_rows(
+                "app.items",
+                "id",
+                &pred,
+                &["id".into(), "title".into()],
+                &[
+                    vec![
+                        Some("published".into()),
+                        Some("tinyint(1)".into()),
+                        None,
+                        Some(String::new()),
+                    ],
+                    vec![
+                        Some("embedding".into()),
+                        Some("vector(3)".into()),
+                        None,
+                        Some(String::new()),
+                    ],
+                ],
+            );
+            assert_eq!(vec_problems.len(), 1, "{pred_json}: {vec_problems:?}");
+            assert!(
+                vec_problems[0].contains("column `embedding`"),
+                "{pred_json}: {}",
+                vec_problems[0]
+            );
+            assert!(vec_problems[0].contains("vector(3)"), "{pred_json}: {}", vec_problems[0]);
+            assert!(vec_problems[0].contains("every"), "{pred_json}: {}", vec_problems[0]);
+        }
 
         // Live MySQL/MariaDB FK action validation rejects on MariaDB and MySQL < 9.6:
         // - ON DELETE CASCADE on ANY column of the filtered table (even a non-predicate column

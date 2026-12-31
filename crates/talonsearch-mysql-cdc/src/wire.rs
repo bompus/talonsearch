@@ -1052,6 +1052,11 @@ fn introspect_table_columns(
                     }
                     if let Some(reader) = reader.as_ref() {
                         if let Some(pred) = reader.row_predicate() {
+                            if is_unsupported_binlog_where_type(raw_type) {
+                                return Err(unsupported_where_binlog_type_error(
+                                    &label, &cname, raw_type,
+                                ));
+                            }
                             if is_virtual {
                                 if pred.columns().any(|c| c.eq_ignore_ascii_case(&cname)) {
                                     return Err(unsupported_where_virtual_generated_error(
@@ -1063,13 +1068,6 @@ fn introspect_table_columns(
                                         &label, &cname, false,
                                     ));
                                 }
-                            }
-                            if pred.columns().any(|c| c.eq_ignore_ascii_case(&cname))
-                                && is_unsupported_binlog_where_type(raw_type)
-                            {
-                                return Err(unsupported_where_binlog_type_error(
-                                    &label, &cname, raw_type,
-                                ));
                             }
                             if pred.value_columns().any(|c| c.eq_ignore_ascii_case(&cname)) {
                                 if let Some(reason) = unsupported_where_column_type(raw_type) {
