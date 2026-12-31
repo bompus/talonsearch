@@ -358,6 +358,40 @@ fn has_exact_physical_dir(data_dir: &Path, name: &str) -> bool {
     })
 }
 
+/// Returns the name of any on-disk physical index directory, active native build holding
+/// `writer.lock`, or CLI set-aside `.<other>.previous` directory that matches `name`
+/// case-insensitively in ASCII with a different spelling.
+fn find_other_case_physical_dir(data_dir: &Path, name: &str) -> Option<String> {
+    if !is_valid_index_name(name) {
+        return None;
+    }
+    let entries = fs::read_dir(data_dir).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(entry_name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if entry_name.eq_ignore_ascii_case(name)
+            && entry_name != name
+            && is_active_physical_dir(&path)
+        {
+            return Some(entry_name.to_owned());
+        }
+        if let Some(stem) = entry_name.strip_prefix('.').and_then(|s| s.strip_suffix(".previous")) {
+            if stem.eq_ignore_ascii_case(name)
+                && stem != name
+                && path.join("manifest.json").exists()
+            {
+                return Some(stem.to_owned());
+            }
+        }
+    }
+    None
+}
+
 /// Case-insensitive ASCII check for whether any physical index directory, active native build
 /// holding `writer.lock`, or CLI set-aside `.<name>.previous` recovery directory matching `name`
 /// exists on disk, so alias/index collision guards behave identically across case-sensitive and
@@ -1486,6 +1520,68 @@ impl IndexRegistry {
         Ok(eng)
     }
 
+    /// Returns any existing open, managed, damaged, outdated, unavailable, configured, on-disk, or
+    /// persisted-alias-target name that collides with `target` under case-insensitive ASCII
+    /// equivalence with a different spelling.
+    fn find_target_case_conflict(&self, cur: &Catalog, target: &str) -> Option<String> {
+        if let Some(other) =
+            cur.indexes.keys().find(|k| k.eq_ignore_ascii_case(target) && k.as_str() != target)
+        {
+            return Some(other.clone());
+        }
+        if let Some(other) = self
+            .managed
+            .iter()
+            .map(|m| &m.name)
+            .find(|n| n.eq_ignore_ascii_case(target) && n.as_str() != target)
+        {
+            return Some(other.clone());
+        }
+        if let Some(other) = self
+            .damaged
+            .lock()
+            .keys()
+            .find(|k| k.eq_ignore_ascii_case(target) && k.as_str() != target)
+        {
+            return Some(other.clone());
+        }
+        if let Some(other) = self
+            .outdated
+            .lock()
+            .keys()
+            .find(|k| k.eq_ignore_ascii_case(target) && k.as_str() != target)
+        {
+            return Some(other.clone());
+        }
+        {
+            let mut unavailable = self.unavailable.lock();
+            let matching: Vec<String> = unavailable
+                .keys()
+                .filter(|k| k.eq_ignore_ascii_case(target) && k.as_str() != target)
+                .cloned()
+                .collect();
+            for key in matching {
+                if is_active_physical_dir(&self.data_dir.join(&key)) {
+                    return Some(key);
+                }
+                unavailable.remove(&key);
+            }
+        }
+        if let Some(other) = self
+            .configured_names
+            .iter()
+            .find(|n| n.eq_ignore_ascii_case(target) && n.as_str() != target)
+        {
+            return Some(other.clone());
+        }
+        if let Some(other) =
+            cur.aliases.values().find(|t| t.eq_ignore_ascii_case(target) && t.as_str() != target)
+        {
+            return Some(other.clone());
+        }
+        find_other_case_physical_dir(&self.data_dir, target)
+    }
+
     fn set_alias(
         &self,
         alias: &str,
@@ -1573,6 +1669,15 @@ impl IndexRegistry {
                 ),
             ));
         }
+        if let Some(other) = self.find_target_case_conflict(&cur, target) {
+            return Err((
+                "409 Conflict",
+                "alias_conflict",
+                format!(
+                    "cannot target index '{target}' with alias '{alias}': '{other}' already exists with different casing"
+                ),
+            ));
+        }
         let mut newly_opened: Option<Arc<Served>> = None;
         if !cur.indexes.contains_key(target) {
             if let Some(why) = self.damaged.lock().get(target) {
@@ -1604,16 +1709,7 @@ impl IndexRegistry {
                     ),
                 ));
             }
-            let case_reserved = cur.indexes.keys().any(|k| k.eq_ignore_ascii_case(target))
-                || cur
-                    .aliases
-                    .values()
-                    .any(|t| t.eq_ignore_ascii_case(target) && t.as_str() != target)
-                || self
-                    .configured_names
-                    .iter()
-                    .any(|n| n.eq_ignore_ascii_case(target) && n.as_str() != target);
-            if !case_reserved && has_exact_physical_dir(&self.data_dir, target) {
+            if has_exact_physical_dir(&self.data_dir, target) {
                 let dir = self.data_dir.join(target);
                 match TalonEngine::is_outdated(&dir) {
                     Ok(true) => {
@@ -4886,11 +4982,22 @@ pub fn serve(opts: ServerOptions) -> std::io::Result<()> {
         writer_lock,
     )?;
     for name in &configured_names {
-        if let Some((alias, target)) = find_alias_ci(&reg.catalog.load().aliases, name) {
+        let cat = reg.catalog.load();
+        if let Some((alias, target)) = find_alias_ci(&cat.aliases, name) {
             return Err(std::io::Error::new(
                 ErrorKind::AlreadyExists,
                 format!(
                     "configured index '{name}' collides with persisted alias '{alias}' -> '{target}'; delete the alias (`DELETE /aliases/{alias}`) or rename the index"
+                ),
+            ));
+        }
+        if let Some((alias, target)) =
+            cat.aliases.iter().find(|(_, t)| t.eq_ignore_ascii_case(name) && t.as_str() != name)
+        {
+            return Err(std::io::Error::new(
+                ErrorKind::AlreadyExists,
+                format!(
+                    "configured index '{name}' collides with persisted alias target '{target}' (referenced by alias '{alias}') with different casing; use '{target}' or update the alias"
                 ),
             ));
         }
@@ -8933,6 +9040,107 @@ mod tests {
         );
 
         drop(writer);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_alias_rejects_target_with_differently_cased_physical_or_configured_index() {
+        let dir =
+            std::env::temp_dir().join(format!("talon_alias_target_case_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Pre-populate both `products` and `PRODUCTS` on disk (only distinct on case-sensitive
+        // filesystems; skip the dual-directory assertion if the host filesystem folds case).
+        drop(TalonEngine::create_empty(&dir.join("products"), IndexSchema::default()).unwrap());
+        drop(TalonEngine::create_empty(&dir.join("other_v1"), IndexSchema::default()).unwrap());
+        let has_dual_case_fs =
+            TalonEngine::create_empty(&dir.join("PRODUCTS"), IndexSchema::default())
+                .map(drop)
+                .is_ok();
+
+        let open_with_cfg = |configured: Vec<String>| {
+            let mut reg = IndexRegistry::open(
+                dir.clone(),
+                false,
+                false,
+                Vec::new(),
+                None,
+                SlowLog::new(None, false),
+            )
+            .unwrap();
+            reg.configured_names = configured;
+            reg
+        };
+
+        let reg = open_with_cfg(vec!["products".into(), "PRODUCTS".into(), "other_v1".into()]);
+        assert_eq!(
+            http_call(&reg, "PUT", "/aliases/live", "", br#"{"index":"other_v1"}"#).0,
+            "200"
+        );
+
+        // Even when `products` is already open, targeting it with an alias must fail with 409
+        // because `PRODUCTS` also exists (open and configured), preserving `live -> other_v1`.
+        let (st, err) = http_call(&reg, "PUT", "/aliases/live", "", br#"{"index":"products"}"#);
+        assert_eq!((st.as_str(), err["code"].as_str()), ("409", Some("alias_conflict")));
+        assert_eq!(
+            http_call(&reg, "GET", "/aliases", "", b""),
+            ("200".into(), serde_json::json!({"aliases": {"live": "other_v1"}}))
+        );
+
+        // CLI collision checks and restarting with the same config must still succeed cleanly.
+        check_alias_collision(&dir, "products").unwrap();
+        check_alias_collision(&dir, "PRODUCTS").unwrap();
+        check_alias_collision(&dir, "other_v1").unwrap();
+        drop(reg);
+
+        // Even with empty `configured_names`, having both `products` and `PRODUCTS` open must
+        // reject targeting `products` via `cur.indexes`.
+        if has_dual_case_fs {
+            let reg = open_with_cfg(Vec::new());
+            let (st, err) = http_call(&reg, "PUT", "/aliases/live", "", br#"{"index":"products"}"#);
+            assert_eq!((st.as_str(), err["code"].as_str()), ("409", Some("alias_conflict")));
+            assert_eq!(
+                http_call(&reg, "GET", "/aliases", "", b""),
+                ("200".into(), serde_json::json!({"aliases": {"live": "other_v1"}}))
+            );
+            drop(reg);
+        }
+
+        let reg = open_with_cfg(vec!["products".into(), "PRODUCTS".into(), "other_v1".into()]);
+
+        // Deleting physical `PRODUCTS` while it stays in `configured_names` still blocks targeting
+        // `products` so the configured server stays restartable.
+        if has_dual_case_fs {
+            assert_eq!(http_call(&reg, "DELETE", "/indexes/PRODUCTS", "", b"").0, "200");
+        }
+        let (st, err) = http_call(&reg, "PUT", "/aliases/live", "", br#"{"index":"products"}"#);
+        assert_eq!((st.as_str(), err["code"].as_str()), ("409", Some("alias_conflict")));
+        assert_eq!(
+            http_call(&reg, "GET", "/aliases", "", b""),
+            ("200".into(), serde_json::json!({"aliases": {"live": "other_v1"}}))
+        );
+
+        // Reopen without `PRODUCTS` in `configured_names`; if a post-startup `PRODUCTS` directory
+        // exists on disk (not yet opened), targeting `products` is still rejected with 409.
+        drop(reg);
+        let reg = open_with_cfg(vec!["products".into(), "other_v1".into()]);
+        if has_dual_case_fs {
+            drop(TalonEngine::create_empty(&dir.join("PRODUCTS"), IndexSchema::default()).unwrap());
+            let (st, err) = http_call(&reg, "PUT", "/aliases/live", "", br#"{"index":"products"}"#);
+            assert_eq!((st.as_str(), err["code"].as_str()), ("409", Some("alias_conflict")));
+            fs::remove_dir_all(dir.join("PRODUCTS")).unwrap();
+        }
+
+        // Once no differently-cased `PRODUCTS` remains, `PUT /aliases/live -> products` succeeds.
+        let (st, ok) = http_call(&reg, "PUT", "/aliases/live", "", br#"{"index":"products"}"#);
+        assert_eq!(st, "200", "{ok}");
+        assert_eq!(
+            http_call(&reg, "GET", "/aliases", "", b""),
+            ("200".into(), serde_json::json!({"aliases": {"live": "products"}}))
+        );
+
+        drop(reg);
         let _ = fs::remove_dir_all(&dir);
     }
 }
