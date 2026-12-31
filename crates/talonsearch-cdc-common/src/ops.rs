@@ -92,7 +92,11 @@ impl Targets {
         let mut tables = HashMap::new();
         let mut mappings = Vec::with_capacity(entries.len());
         for (m, engine) in entries {
-            let reader = Arc::new(RowReader::for_index(engine.mapper(), m.soft_delete_col.clone()));
+            let reader = Arc::new(RowReader::for_index_with_where(
+                engine.mapper(),
+                m.soft_delete_col.clone(),
+                m.row_predicate.clone(),
+            ));
             tables.insert(format!("{}.{}", m.schema, m.table), (reader, engines.len()));
             engines.push(engine);
             mappings.push(m);

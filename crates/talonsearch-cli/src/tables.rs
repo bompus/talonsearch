@@ -489,6 +489,52 @@ impl Database {
         Ok(missing)
     }
 
+    /// On MySQL/MariaDB, `source.where` value predicates on live tables require UTF-8 or ASCII
+    /// character sets (`utf8mb4`, `utf8mb3`, `utf8`, or `ascii`) and cannot target
+    /// `BINARY`/`VARBINARY`/`BLOB` or `ZEROFILL` columns whose SQL text formatting differs from
+    /// binlog decoding.
+    pub(crate) fn unsupported_mysql_where_columns(&self, src: &Source) -> io::Result<Vec<String>> {
+        let Self::Mysql(_) = self else { return Ok(Vec::new()) };
+        let (Some(table_name), Some(pred)) = (&src.table, &src.where_) else {
+            return Ok(Vec::new());
+        };
+        let value_cols: Vec<&str> = pred.value_columns().collect();
+        if value_cols.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (schema, table) = self.table_parts(table_name)?;
+        let sql = format!(
+            "SELECT COLUMN_NAME, COLUMN_TYPE, CHARACTER_SET_NAME FROM INFORMATION_SCHEMA.COLUMNS \
+             WHERE TABLE_SCHEMA = {} AND TABLE_NAME = {}",
+            db::quote_literal(&schema),
+            db::quote_literal(&table)
+        );
+        let mut problems = Vec::new();
+        for row in self.rows(&sql)? {
+            let Some(col) = row.first().and_then(|v| v.as_deref()) else { continue };
+            if !value_cols.iter().any(|c| c.eq_ignore_ascii_case(col)) {
+                continue;
+            }
+            if let Some(col_type) = row.get(1).and_then(|v| v.as_deref()) {
+                if let Some(reason) = talonsearch_mysql_cdc::unsupported_where_column_type(col_type)
+                {
+                    problems.push(format!(
+                        "{schema}.{table}: `where.{col}` has unsupported MySQL {reason} `{col_type}`; `where` value predicates on live MySQL tables cannot use BINARY/VARBINARY/BLOB, ZEROFILL, FLOAT/DOUBLE/REAL, or YEAR columns (use `exists` only, or set `every` to poll instead)"
+                    ));
+                    continue;
+                }
+            }
+            if let Some(cs) = row.get(2).and_then(|v| v.as_deref()) {
+                if !talonsearch_mysql_cdc::is_supported_where_charset(cs) {
+                    problems.push(format!(
+                        "{schema}.{table}: `where.{col}` uses MySQL character set `{cs}`; `where` value predicates on live MySQL tables require UTF-8 or ASCII columns (utf8mb4, utf8mb3, utf8, or ascii), or set `every` to poll instead"
+                    ));
+                }
+            }
+        }
+        Ok(problems)
+    }
+
     /// Fails when a plain `table` source cannot be followed live, reporting all missing server
     /// settings, publication/slot issues, replica identity gaps on the document ID column, and
     /// replication rights up front during `talonsearch check`.
@@ -501,6 +547,7 @@ impl Database {
         let mut problems = self.missing_server_settings(false)?;
         problems.extend(published.problems.iter().cloned());
         problems.extend(self.wrong_slot(src)?);
+        problems.extend(self.unsupported_mysql_where_columns(src)?);
         let tables: Vec<FollowedTable> = self
             .needs(src)?
             .into_iter()

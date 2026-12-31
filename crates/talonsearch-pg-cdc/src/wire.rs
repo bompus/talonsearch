@@ -730,7 +730,7 @@ fn fetch_row(
     read_rows(stream, |cols, row| {
         let layout = reader.layout(&m.table, cols, false)?;
         let cell = |i: usize| row.get(i).and_then(|v| v.as_deref()).map(Cow::Borrowed);
-        if !reader.is_deleted(&layout, cell) {
+        if !reader.is_excluded(&layout, cell) {
             out = Some(reader.read_doc(&layout, cell)?);
         }
         Ok(())

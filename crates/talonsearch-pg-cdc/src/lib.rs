@@ -13,9 +13,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use talonsearch_cdc_common::followed::{FollowedColumn, FollowedQuery};
 use talonsearch_cdc_common::ops::{DocOp, Targets, SAVE_EVERY};
-pub use talonsearch_cdc_common::TableMapping;
 use talonsearch_cdc_common::{write_atomic_file, TableEngines};
 use talonsearch_cdc_common::{Column, ColumnKind, RowLayout, RowReader};
+pub use talonsearch_cdc_common::{RowPredicate, TableMapping};
 use talonsearch_core::doc::DocInput;
 use talonsearch_core::keyed::KeyedMap;
 use talonsearch_core::mapping::DocRef;
@@ -47,6 +47,10 @@ struct ResolvedRelation {
     engine_idx: usize,
     reader: Arc<RowReader>,
     layout: RowLayout,
+    /// `true` when a `soft_delete` or `source.where` column is omitted from the WAL `Relation`
+    /// (for example, a PostgreSQL stored generated column or publication column list), requiring
+    /// `fetch_row` to evaluate it from the live table.
+    missing_filter_col: bool,
 }
 
 /// JSON kind of a PostgreSQL type OID.
@@ -68,6 +72,14 @@ fn cell(tuple: &[TupleValue], i: usize) -> Option<Cow<'_, str>> {
         Some(TupleValue::Text(s)) => Some(Cow::Borrowed(s)),
         _ => None,
     }
+}
+
+/// Result of evaluating soft-delete and `source.where` filters against an incoming WAL tuple.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowCheck {
+    Include,
+    Exclude,
+    NeedsFetch,
 }
 
 #[derive(Debug, Default)]
@@ -461,7 +473,11 @@ impl CdcProcessor {
                         .iter()
                         .map(|c| Column { name: c.name.clone(), kind: pg_kind(c.type_oid) })
                         .collect();
-                    let layout = reader.layout(&format!("relation {key}"), &have, false)?;
+                    let (layout, missing_filter_col) = reader.layout_allowing_missing_filters(
+                        &format!("relation {key}"),
+                        &have,
+                        false,
+                    )?;
                     self.relations.insert(
                         rel_id,
                         ResolvedRelation {
@@ -469,6 +485,7 @@ impl CdcProcessor {
                             engine_idx,
                             reader: Arc::clone(reader),
                             layout,
+                            missing_filter_col,
                         },
                     );
                 }
@@ -476,14 +493,21 @@ impl CdcProcessor {
             PgOutputMsg::Insert { rel_id, tuple } => {
                 self.require_own_name(rel_id)?;
                 self.note_row(rel_id, &[&tuple], false);
-                if let Some((engine_idx, id, is_deleted)) =
-                    self.check_soft_delete(rel_id, &tuple, None)?
-                {
-                    if is_deleted {
-                        let _ = (engine_idx, id);
-                    } else if let Some(doc) = self.tuple_to_doc(rel_id, &tuple, None, None)? {
-                        self.write(engine_idx, DocOp::Upsert(doc))?;
-                        self.stats.inserts += 1;
+                if let Some((engine_idx, check)) = self.check_row_inclusion(rel_id, &tuple, None) {
+                    match check {
+                        RowCheck::Exclude => {}
+                        RowCheck::Include => {
+                            if let Some(doc) = self.tuple_to_doc(rel_id, &tuple, None, None)? {
+                                self.write(engine_idx, DocOp::Upsert(doc))?;
+                                self.stats.inserts += 1;
+                            }
+                        }
+                        RowCheck::NeedsFetch => {
+                            if let Some(doc) = self.fetch_live_doc(rel_id, &tuple, None)? {
+                                self.write(engine_idx, DocOp::Upsert(doc))?;
+                                self.stats.inserts += 1;
+                            }
+                        }
                     }
                 }
             }
@@ -493,27 +517,43 @@ impl CdcProcessor {
                     Some(old) => self.note_row(rel_id, &[old, &new_tuple], true),
                     None => self.note_row(rel_id, &[&new_tuple], true),
                 }
-                let mut changed_old_id = None;
-                if let Some(ref old) = old_tuple {
-                    if let (Some((_, old_id)), Some((_, new_id))) = (
-                        self.extract_engine_and_id(rel_id, old)?,
-                        self.extract_engine_and_id(rel_id, &new_tuple)?,
-                    ) {
-                        if old_id != new_id {
-                            changed_old_id = Some(old_id);
+                let Some((engine_idx, check)) =
+                    self.check_row_inclusion(rel_id, &new_tuple, old_tuple.as_deref())
+                else {
+                    return Ok(());
+                };
+                let old_id = match old_tuple.as_deref() {
+                    Some(old) => self.extract_representable_id(rel_id, old)?.map(|(_, id)| id),
+                    None => None,
+                };
+                match check {
+                    RowCheck::Exclude => {
+                        let new_id = self
+                            .extract_engine_and_id(rel_id, &new_tuple)
+                            .ok()
+                            .flatten()
+                            .map(|(_, id)| id);
+                        let mut deleted = false;
+                        if let Some(old_id) = old_id {
+                            if new_id.as_ref() != Some(&old_id) {
+                                self.write(engine_idx, DocOp::Delete(old_id))?;
+                                deleted = true;
+                            }
+                        }
+                        if let Some(new_id) = new_id {
+                            self.write(engine_idx, DocOp::Delete(new_id))?;
+                            deleted = true;
+                        }
+                        if deleted {
+                            self.stats.deletes += 1;
                         }
                     }
-                }
-                if let Some((engine_idx, new_id, is_deleted)) =
-                    self.check_soft_delete(rel_id, &new_tuple, old_tuple.as_deref())?
-                {
-                    if is_deleted {
-                        if let Some(old_id) = changed_old_id {
-                            self.write(engine_idx, DocOp::Delete(old_id))?;
-                        }
-                        self.write(engine_idx, DocOp::Delete(new_id))?;
-                        self.stats.deletes += 1;
-                    } else {
+                    RowCheck::Include => {
+                        let Some((_, new_id)) = self.extract_engine_and_id(rel_id, &new_tuple)?
+                        else {
+                            return Ok(());
+                        };
+                        let changed_old_id = old_id.filter(|old| *old != new_id);
                         // Build the replacement doc BEFORE deleting `old_id` so unchanged TOAST
                         // columns resolve cleanly against the previous row even across PK updates.
                         let new_doc = self.tuple_to_doc(
@@ -530,12 +570,45 @@ impl CdcProcessor {
                             self.stats.updates += 1;
                         }
                     }
+                    RowCheck::NeedsFetch => {
+                        let fetched =
+                            self.fetch_live_doc(rel_id, &new_tuple, old_tuple.as_deref())?;
+                        let new_id = self
+                            .extract_engine_and_id(rel_id, &new_tuple)
+                            .ok()
+                            .flatten()
+                            .map(|(_, id)| id);
+                        if let Some(doc) = fetched {
+                            if let Some(old_id) =
+                                old_id.filter(|o| new_id.as_ref().is_none_or(|n| o != n))
+                            {
+                                self.write(engine_idx, DocOp::Delete(old_id))?;
+                            }
+                            self.write(engine_idx, DocOp::Upsert(doc))?;
+                            self.stats.updates += 1;
+                        } else {
+                            let mut deleted = false;
+                            if let Some(old_id) = old_id {
+                                if new_id.as_ref() != Some(&old_id) {
+                                    self.write(engine_idx, DocOp::Delete(old_id))?;
+                                    deleted = true;
+                                }
+                            }
+                            if let Some(new_id) = new_id {
+                                self.write(engine_idx, DocOp::Delete(new_id))?;
+                                deleted = true;
+                            }
+                            if deleted {
+                                self.stats.deletes += 1;
+                            }
+                        }
+                    }
                 }
             }
             PgOutputMsg::Delete { rel_id, key_tuple } => {
                 self.require_own_name(rel_id)?;
                 self.note_row(rel_id, &[&key_tuple], true);
-                if let Some((engine_idx, id)) = self.extract_engine_and_id(rel_id, &key_tuple)? {
+                if let Some((engine_idx, id)) = self.extract_representable_id(rel_id, &key_tuple)? {
                     self.write(engine_idx, DocOp::Delete(id))?;
                     self.stats.deletes += 1;
                 }
@@ -584,20 +657,80 @@ impl CdcProcessor {
         rel.reader.read_id(&rel.layout, |i| cell(tuple, i)).map(|id| Some((rel.engine_idx, id)))
     }
 
-    fn check_soft_delete(
+    /// Extracts `(engine_idx, id)` for a replica-identity old or delete tuple.
+    ///
+    /// On filtered tables, an explicitly present but unrepresentable ID cell (such as `-1` on an
+    /// unsigned numeric index) could never have been indexed and returns `Ok(None)`. A missing or
+    /// NULL ID cell (for example when `REPLICA IDENTITY` omits the configured document ID column)
+    /// always returns an error so deletes cannot be silently dropped.
+    fn extract_representable_id(
+        &self,
+        rel_id: u32,
+        tuple: &[TupleValue],
+    ) -> io::Result<Option<(usize, DocRef)>> {
+        let Some(rel) = self.relations.get(&rel_id) else {
+            return Ok(None);
+        };
+        let has_cell = cell(tuple, rel.layout.id_index()).is_some();
+        match rel.reader.read_id(&rel.layout, |i| cell(tuple, i)) {
+            Ok(id) => Ok(Some((rel.engine_idx, id))),
+            Err(_) if has_cell && rel.reader.has_row_filter() => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn check_row_inclusion(
         &self,
         rel_id: u32,
         tuple: &[TupleValue],
         old_tuple: Option<&[TupleValue]>,
-    ) -> io::Result<Option<(usize, DocRef, bool)>> {
-        let Some((engine_idx, id)) = self.extract_engine_and_id(rel_id, tuple)? else {
-            return Ok(None);
+    ) -> Option<(usize, RowCheck)> {
+        let rel = self.relations.get(&rel_id)?;
+        let unchanged = |i: usize| {
+            matches!(tuple.get(i), Some(TupleValue::UnchangedToast))
+                && !matches!(old_tuple.and_then(|t| t.get(i)), Some(TupleValue::Text(_)))
         };
+        if rel.reader.any_filter_column(&rel.layout, unchanged) {
+            return Some((rel.engine_idx, RowCheck::NeedsFetch));
+        }
+        if rel.reader.is_excluded(&rel.layout, |i| current_cell(tuple, old_tuple, i)) {
+            return Some((rel.engine_idx, RowCheck::Exclude));
+        }
+        if rel.missing_filter_col {
+            return Some((rel.engine_idx, RowCheck::NeedsFetch));
+        }
+        Some((rel.engine_idx, RowCheck::Include))
+    }
+
+    fn fetch_live_doc(
+        &self,
+        rel_id: u32,
+        tuple: &[TupleValue],
+        old_tuple: Option<&[TupleValue]>,
+    ) -> io::Result<Option<DocInput>> {
         let Some(rel) = self.relations.get(&rel_id) else {
             return Ok(None);
         };
-        let deleted = rel.reader.is_deleted(&rel.layout, |i| current_cell(tuple, old_tuple, i));
-        Ok(Some((engine_idx, id, deleted)))
+        let key = current_cell(tuple, old_tuple, rel.layout.id_index()).unwrap_or_default();
+        let Some(fetch) = &self.fetch_row else {
+            let reason = if rel.missing_filter_col {
+                "a mapped or filter column omitted from the WAL relation (for example, a generated column or publication column list)"
+            } else {
+                "an unchanged TOAST value in a filter column (old tuple absent; use REPLICA IDENTITY FULL)"
+            };
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "the document with id {key} has {reason} and cannot be evaluated without row fetching"
+                ),
+            ));
+        };
+        let mapping = &self.targets.mappings()[rel.mapping];
+        let (doc, read_to) = fetch(mapping, &rel.reader, &key, self.xid)?;
+        if let Some(limit) = &self.limit {
+            limit.has_read_to(read_to);
+        }
+        Ok(doc)
     }
 
     fn lookup_existing_for_toast(
@@ -734,6 +867,7 @@ mod tests {
             schema: "public".into(),
             table: "articles".into(),
             soft_delete_col: None,
+            row_predicate: None,
         };
 
         let mut proc =
@@ -929,11 +1063,13 @@ mod tests {
             schema: "public".into(),
             table: "pages".into(),
             soft_delete_col: Some("del".into()),
+            row_predicate: None,
         };
         let users_map = TableMapping {
             schema: "public".into(),
             table: "users".into(),
             soft_delete_col: Some("del".into()),
+            row_predicate: None,
         };
 
         let mut proc = CdcProcessor::new_multi(
@@ -1250,6 +1386,402 @@ mod tests {
         let text = fs::read_to_string(&file).unwrap();
         assert_eq!((text.as_str(), proc.last_lsn()), ("system 1 1000", 0));
         drop((proc, direct, by_query));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn where_predicate_skips_excluded_inserts_and_handles_update_transitions() {
+        let dir = std::env::temp_dir().join(format!("talon_pg_where_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let idx_dir = dir.join("articles");
+        let schema: IndexSchema =
+            serde_json::from_str(r#"{"fields": {"title": "title", "body": "text"}}"#).unwrap();
+        let engine = Arc::new(TalonEngine::create_empty(&idx_dir, schema).unwrap());
+        let pred = RowPredicate::from_json(&serde_json::json!({
+            "published": true,
+            "status": ["active", "pending"],
+            "archived_at": {"exists": false},
+            "region": {"not": "blocked"}
+        }))
+        .unwrap();
+        let map = TableMapping {
+            schema: "public".into(),
+            table: "articles".into(),
+            soft_delete_col: Some("deleted_at".into()),
+            row_predicate: Some(pred),
+        };
+        let mut proc = CdcProcessor::new_multi(vec![(map, Arc::clone(&engine))], None).unwrap();
+
+        let col = |name: &str, oid| pgoutput::ColumnDef {
+            flags: 0,
+            name: name.into(),
+            type_oid: oid,
+            type_mod: -1,
+        };
+        proc.apply_message(PgOutputMsg::Relation {
+            rel_id: 10,
+            namespace: "public".into(),
+            name: "articles".into(),
+            replica_identity: b'd',
+            columns: vec![
+                col("id", 20),
+                col("title", 25),
+                col("body", 25),
+                col("published", 16),
+                col("status", 25),
+                col("archived_at", 25),
+                col("region", 25),
+                col("deleted_at", 25),
+            ],
+        })
+        .unwrap();
+
+        let tuple = |id: &str,
+                     title: &str,
+                     body: TupleValue,
+                     published: &str,
+                     status: &str,
+                     archived: Option<&str>,
+                     region: Option<&str>,
+                     deleted: Option<&str>| {
+            vec![
+                TupleValue::Text(id.into()),
+                TupleValue::Text(title.into()),
+                body,
+                TupleValue::Text(published.into()),
+                TupleValue::Text(status.into()),
+                archived.map_or(TupleValue::Null, |s| TupleValue::Text(s.into())),
+                region.map_or(TupleValue::Null, |s| TupleValue::Text(s.into())),
+                deleted.map_or(TupleValue::Null, |s| TupleValue::Text(s.into())),
+            ]
+        };
+
+        // Excluded INSERT (published = 'f') is skipped; matching INSERT (region = NULL passes `not`) is indexed.
+        proc.apply_message(PgOutputMsg::Insert {
+            rel_id: 10,
+            tuple: tuple(
+                "1",
+                "Draft Post",
+                TupleValue::Text("hidden".into()),
+                "f",
+                "active",
+                None,
+                None,
+                None,
+            ),
+        })
+        .unwrap();
+        proc.apply_message(PgOutputMsg::Insert {
+            rel_id: 10,
+            tuple: tuple(
+                "2",
+                "Live Post",
+                TupleValue::Text("visible".into()),
+                "t",
+                "active",
+                None,
+                None,
+                None,
+            ),
+        })
+        .unwrap();
+        assert!(engine.get_doc(1).unwrap().is_none());
+        assert!(engine.get_doc(2).unwrap().is_some());
+        assert_eq!(proc.stats.inserts, 1);
+
+        // UPDATE match -> non-match (status -> 'archived') deletes id=2 from index.
+        proc.apply_message(PgOutputMsg::Update {
+            rel_id: 10,
+            old_tuple: None,
+            new_tuple: tuple(
+                "2",
+                "Live Post",
+                TupleValue::Text("visible".into()),
+                "t",
+                "archived",
+                None,
+                None,
+                None,
+            ),
+        })
+        .unwrap();
+        assert!(engine.get_doc(2).unwrap().is_none());
+        assert_eq!(proc.stats.deletes, 1);
+
+        // UPDATE non-match -> match (published 'f' -> 't') inserts id=1 into index.
+        proc.apply_message(PgOutputMsg::Update {
+            rel_id: 10,
+            old_tuple: None,
+            new_tuple: tuple(
+                "1",
+                "Published Post",
+                TupleValue::Text("now live".into()),
+                "t",
+                "pending",
+                None,
+                Some("us"),
+                None,
+            ),
+        })
+        .unwrap();
+        assert_eq!(engine.get_doc(1).unwrap().unwrap().title, "Published Post");
+        assert_eq!(proc.stats.updates, 1);
+
+        // UPDATE with UnchangedToast on a `where` column without fetch_row fails loudly instead of treating as NULL.
+        let mut toast_where = tuple(
+            "1",
+            "Published Post",
+            TupleValue::Text("now live".into()),
+            "t",
+            "active",
+            None,
+            Some("us"),
+            None,
+        );
+        toast_where[4] = TupleValue::UnchangedToast;
+        assert!(proc
+            .apply_message(PgOutputMsg::Update {
+                rel_id: 10,
+                old_tuple: None,
+                new_tuple: toast_where.clone(),
+            })
+            .is_err());
+
+        // With fetch_row configured, UnchangedToast on a `where` column delegates to live row fetch
+        // and deletes when the row no longer satisfies `where`.
+        proc.set_fetch_row(Arc::new(|_, _, _, _| Ok((None, 0))));
+        proc.apply_message(PgOutputMsg::Update {
+            rel_id: 10,
+            old_tuple: None,
+            new_tuple: toast_where,
+        })
+        .unwrap();
+        assert!(engine.get_doc(1).unwrap().is_none());
+
+        drop((proc, engine));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unpublished_or_generated_where_column_uses_fetch_row_fallback() {
+        let dir = std::env::temp_dir().join(format!("talon_pg_where_gen_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        // `is_visible` is BOTH mapped in `fields` AND referenced in `where`.
+        let schema: IndexSchema =
+            serde_json::from_str(r#"{"fields": {"title": "title", "is_visible": "text"}}"#)
+                .unwrap();
+        let engine = Arc::new(TalonEngine::create_empty(&dir, schema).unwrap());
+        let pred =
+            RowPredicate::from_json(&serde_json::json!({"published": true, "is_visible": true}))
+                .unwrap();
+        let map = TableMapping {
+            schema: "public".into(),
+            table: "articles".into(),
+            soft_delete_col: None,
+            row_predicate: Some(pred),
+        };
+        let mut proc = CdcProcessor::new_multi(vec![(map, Arc::clone(&engine))], None).unwrap();
+        let col = |name: &str, oid| pgoutput::ColumnDef {
+            flags: 0,
+            name: name.into(),
+            type_oid: oid,
+            type_mod: -1,
+        };
+        // `is_visible` is omitted from WAL Relation (e.g. PG 16 generated column or column list).
+        proc.apply_message(PgOutputMsg::Relation {
+            rel_id: 20,
+            namespace: "public".into(),
+            name: "articles".into(),
+            replica_identity: b'd',
+            columns: vec![col("id", 20), col("title", 25), col("published", 16)],
+        })
+        .unwrap();
+
+        // Without fetch_row, matching present columns fail loudly instead of crashing in Relation.
+        let err = proc
+            .apply_message(PgOutputMsg::Insert {
+                rel_id: 20,
+                tuple: vec![
+                    TupleValue::Text("1".into()),
+                    TupleValue::Text("Gen Doc".into()),
+                    TupleValue::Text("t".into()),
+                ],
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("omitted from the WAL relation"), "{err}");
+
+        // When a present `where` column already fails (`published = f`), it skips without fetching.
+        let fetches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fetch_count = Arc::clone(&fetches);
+        let visible = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let is_vis = Arc::clone(&visible);
+        proc.set_fetch_row(Arc::new(move |_, reader, key, _| {
+            fetch_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let cols = [
+                Column { name: "id".into(), kind: ColumnKind::Number },
+                Column { name: "title".into(), kind: ColumnKind::Text },
+                Column { name: "published".into(), kind: ColumnKind::Bool },
+                Column { name: "is_visible".into(), kind: ColumnKind::Bool },
+            ];
+            let layout = reader.layout("articles", &cols, false)?;
+            let vis = if is_vis.load(std::sync::atomic::Ordering::Relaxed) { "t" } else { "f" };
+            let title = format!("Fetched {key}");
+            let values = [key, title.as_str(), "t", vis];
+            let cell = |i: usize| Some(Cow::Borrowed(values[i]));
+            if reader.is_excluded(&layout, cell) {
+                Ok((None, 0))
+            } else {
+                Ok((Some(reader.read_doc(&layout, cell)?), 0))
+            }
+        }));
+        proc.apply_message(PgOutputMsg::Insert {
+            rel_id: 20,
+            tuple: vec![
+                TupleValue::Text("9".into()),
+                TupleValue::Text("Draft".into()),
+                TupleValue::Text("f".into()),
+            ],
+        })
+        .unwrap();
+        assert_eq!(fetches.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert!(engine.get_doc(9).unwrap().is_none());
+
+        // Matching present columns delegate to fetch_row: INSERT upserts with fetched `is_visible`.
+        proc.apply_message(PgOutputMsg::Insert {
+            rel_id: 20,
+            tuple: vec![
+                TupleValue::Text("1".into()),
+                TupleValue::Text("Gen Doc".into()),
+                TupleValue::Text("t".into()),
+            ],
+        })
+        .unwrap();
+        assert_eq!(fetches.load(std::sync::atomic::Ordering::Relaxed), 1);
+        let doc = engine.get_doc(1).unwrap().unwrap();
+        assert_eq!(doc.title, "Fetched 1");
+        let extra: serde_json::Value = serde_json::from_str(&doc.extra).unwrap();
+        assert_eq!(extra["is_visible"], serde_json::json!(true), "extra={}", doc.extra);
+
+        // UPDATE when generated column transitions to non-matching deletes doc via fetch_row returning None.
+        visible.store(false, std::sync::atomic::Ordering::Relaxed);
+        proc.apply_message(PgOutputMsg::Update {
+            rel_id: 20,
+            old_tuple: None,
+            new_tuple: vec![
+                TupleValue::Text("1".into()),
+                TupleValue::Text("Gen Doc".into()),
+                TupleValue::Text("t".into()),
+            ],
+        })
+        .unwrap();
+        assert!(engine.get_doc(1).unwrap().is_none());
+
+        drop((proc, engine));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn excluded_row_with_unusable_negative_id_never_stalls_pg_replication() {
+        let dir = std::env::temp_dir().join(format!("talon_pg_neg_id_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let schema: IndexSchema =
+            serde_json::from_str(r#"{"fields": {"title": "title"}}"#).unwrap();
+        let engine = Arc::new(TalonEngine::create_empty(&dir, schema).unwrap());
+        let pred = RowPredicate::from_json(&serde_json::json!({"published": true})).unwrap();
+        let map = TableMapping {
+            schema: "public".into(),
+            table: "articles".into(),
+            soft_delete_col: None,
+            row_predicate: Some(pred),
+        };
+        let mut proc = CdcProcessor::new_multi(vec![(map, Arc::clone(&engine))], None).unwrap();
+        let col = |name: &str, oid| pgoutput::ColumnDef {
+            flags: 0,
+            name: name.into(),
+            type_oid: oid,
+            type_mod: -1,
+        };
+        proc.apply_message(PgOutputMsg::Relation {
+            rel_id: 30,
+            namespace: "public".into(),
+            name: "articles".into(),
+            replica_identity: b'd',
+            columns: vec![col("id", 20), col("title", 25), col("published", 16)],
+        })
+        .unwrap();
+        let row = |id: &str, title: &str, pub_flag: &str| {
+            vec![
+                TupleValue::Text(id.into()),
+                TupleValue::Text(title.into()),
+                TupleValue::Text(pub_flag.into()),
+            ]
+        };
+
+        // Excluded negative-ID draft can be inserted, updated, and deleted without error.
+        proc.apply_message(PgOutputMsg::Insert { rel_id: 30, tuple: row("-1", "Draft", "f") })
+            .unwrap();
+        proc.apply_message(PgOutputMsg::Update {
+            rel_id: 30,
+            old_tuple: Some(row("-1", "Draft", "f")),
+            new_tuple: row("-1", "Draft v2", "f"),
+        })
+        .unwrap();
+        proc.apply_message(PgOutputMsg::Delete {
+            rel_id: 30,
+            key_tuple: vec![TupleValue::Text("-1".into()), TupleValue::Null, TupleValue::Null],
+        })
+        .unwrap();
+
+        // Subsequent matching row is applied normally.
+        proc.apply_message(PgOutputMsg::Insert { rel_id: 30, tuple: row("42", "Published", "t") })
+            .unwrap();
+        assert_eq!(engine.get_doc(42).unwrap().unwrap().title, "Published");
+
+        // Transitioning a previously indexed row (id=42) to an excluded negative ID deletes id=42,
+        // even under REPLICA IDENTITY DEFAULT where `old_tuple` carries only the key column.
+        proc.apply_message(PgOutputMsg::Update {
+            rel_id: 30,
+            old_tuple: Some(vec![
+                TupleValue::Text("42".into()),
+                TupleValue::Null,
+                TupleValue::Null,
+            ]),
+            new_tuple: row("-1", "Archived", "f"),
+        })
+        .unwrap();
+        assert!(engine.get_doc(42).unwrap().is_none());
+
+        // A matching row with `-1` still fails loudly on invalid ID.
+        let err = proc
+            .apply_message(PgOutputMsg::Insert { rel_id: 30, tuple: row("-1", "Bad Live", "t") })
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("must be a valid ID"), "{err}");
+
+        // A key-only DELETE (or old_tuple UPDATE) missing the configured document ID column
+        // (NULL cell, e.g. replica identity switched from FULL to DEFAULT) MUST fail loudly even
+        // when `source.where` is configured.
+        let del_err = proc
+            .apply_message(PgOutputMsg::Delete {
+                rel_id: 30,
+                key_tuple: vec![TupleValue::Null, TupleValue::Null, TupleValue::Null],
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(del_err.contains("row has no `id`"), "{del_err}");
+
+        let upd_err = proc
+            .apply_message(PgOutputMsg::Update {
+                rel_id: 30,
+                old_tuple: Some(vec![TupleValue::Null, TupleValue::Null, TupleValue::Null]),
+                new_tuple: row("99", "Updated", "t"),
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(upd_err.contains("row has no `id`"), "{upd_err}");
+
+        drop((proc, engine));
         let _ = fs::remove_dir_all(&dir);
     }
 }

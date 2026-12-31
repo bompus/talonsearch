@@ -14,8 +14,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::Duration;
-use talonsearch_cdc_common::followed::{inner_query, Gate};
-use talonsearch_cdc_common::{write_atomic_file, Column, RowLayout, RowReader, TableMapping};
+use talonsearch_cdc_common::followed::{inner_query, Dialect, Gate};
+use talonsearch_cdc_common::{
+    write_atomic_file, Column, RowLayout, RowPredicate, RowReader, TableMapping,
+};
 use talonsearch_core::keyed::KeyedSet;
 use talonsearch_core::mapping::xxh64;
 use talonsearch_core::{
@@ -171,7 +173,12 @@ impl Database {
             Self::Pg(c) => &c.user,
             Self::Mysql(c) => &c.user,
         };
-        let rows = json!([self.identity(), user, src.table, src.query, src.soft_delete]);
+        let rows = match &src.where_ {
+            Some(pred) => {
+                json!([self.identity(), user, src.table, src.query, src.soft_delete, pred])
+            }
+            None => json!([self.identity(), user, src.table, src.query, src.soft_delete]),
+        };
         format!("{:016x}", xxh64(rows.to_string().as_bytes()))
     }
 
@@ -292,9 +299,10 @@ impl Database {
         src: &Source,
         mapper: &Arc<DocMapper>,
         mut limit: Option<usize>,
-        mut on_doc: impl FnMut(DocInput) -> io::Result<()>,
+        on_doc: impl FnMut(DocInput) -> io::Result<()>,
     ) -> io::Result<()> {
-        let reader = RowReader::for_index(mapper, src.soft_delete.clone());
+        let reader =
+            RowReader::for_index_with_where(mapper, src.soft_delete.clone(), src.where_.clone());
         let ignore_case = matches!(self, Self::Mysql(_));
         let label = src.describe();
         let has_unique_ids = match (&src.query, &src.table) {
@@ -307,6 +315,11 @@ impl Database {
         if !has_unique_ids {
             limit = None;
         }
+        if limit == Some(0) {
+            return Ok(());
+        }
+        let needs_post_filter = src.soft_delete.is_some()
+            || src.where_.as_ref().is_some_and(RowPredicate::has_value_check);
         let sql = match (&src.query, &src.table) {
             (Some(q), _) => inner_query(q, self.dialect()).to_owned(),
             (None, Some(t)) => {
@@ -326,44 +339,20 @@ impl Database {
                     .iter()
                     .map(|c| self.quote(&c.name))
                     .collect();
-                let tail = limit.map_or_else(String::new, |n| format!(" LIMIT {n}"));
-                format!("SELECT {} FROM {from}{tail}", cols.join(", "))
+                let sql_limit = limit.filter(|_| !needs_post_filter);
+                build_table_select_sql(&cols, &from, src.where_.as_ref(), self.dialect(), sql_limit)
             }
             (None, None) => return Err(fail("source needs `table` or `query`")),
         };
-        let mut layout: Option<RowLayout> = None;
-        let mut ids: KeyedSet<u64> = KeyedSet::default();
-        let mut seen = 0usize;
-        let mut enough = false;
-        let res = self.query(&sql, |cols, row| {
-            if limit.is_some_and(|n| seen >= n) {
-                enough = true;
-                return Err(io::Error::other("enough rows"));
-            }
-            seen += 1;
-            let layout = match &layout {
-                Some(l) => l,
-                None => layout.insert(reader.layout(&label, cols, ignore_case)?),
-            };
-            let cell = |i: usize| row.get(i).and_then(|v| v.as_deref()).map(Cow::Borrowed);
-            if reader.is_deleted(layout, cell) {
-                return Ok(());
-            }
-            let doc = reader.read_doc(layout, cell)?;
-            if !has_unique_ids && !ids.insert(doc.id) {
-                let id = talonsearch_core::DocRef::for_log(doc.id, &doc.key);
-                return Err(fail(format!(
-                    "{label} returns {id} more than once, and an index keeps one row for each; put the rows of an ID together, as with GROUP BY and {}",
-                    if ignore_case { "GROUP_CONCAT" } else { "string_agg" }
-                )));
-            }
-            on_doc(doc)
-        });
-        if enough {
-            Ok(())
-        } else {
-            res
-        }
+        collect_matching_docs(
+            &reader,
+            &label,
+            ignore_case,
+            has_unique_ids,
+            limit,
+            |on_row| self.query(&sql, on_row),
+            on_doc,
+        )
     }
 
     /// Lists tables with their columns, as `(schema, table) -> columns`.
@@ -486,9 +475,77 @@ impl LiveIndex {
     }
 }
 
+fn collect_matching_docs(
+    reader: &RowReader,
+    label: &str,
+    ignore_case: bool,
+    has_unique_ids: bool,
+    limit: Option<usize>,
+    run_query: impl FnOnce(&mut dyn FnMut(&[Column], Row) -> io::Result<()>) -> io::Result<()>,
+    mut on_doc: impl FnMut(DocInput) -> io::Result<()>,
+) -> io::Result<()> {
+    if limit == Some(0) {
+        return Ok(());
+    }
+    let mut layout: Option<RowLayout> = None;
+    let mut ids: KeyedSet<u64> = KeyedSet::default();
+    let mut included = 0usize;
+    let mut enough = false;
+    let mut on_row = |cols: &[Column], row: Row| -> io::Result<()> {
+        let layout = match &layout {
+            Some(l) => l,
+            None => layout.insert(reader.layout(label, cols, ignore_case)?),
+        };
+        let cell = |i: usize| row.get(i).and_then(|v| v.as_deref()).map(Cow::Borrowed);
+        if reader.is_excluded(layout, cell) {
+            return Ok(());
+        }
+        let doc = reader.read_doc(layout, cell)?;
+        if !has_unique_ids && !ids.insert(doc.id) {
+            let id = talonsearch_core::DocRef::for_log(doc.id, &doc.key);
+            return Err(fail(format!(
+                "{label} returns {id} more than once, and an index keeps one row for each; put the rows of an ID together, as with GROUP BY and {}",
+                if ignore_case { "GROUP_CONCAT" } else { "string_agg" }
+            )));
+        }
+        on_doc(doc)?;
+        included += 1;
+        if limit.is_some_and(|n| included >= n) {
+            enough = true;
+            return Err(io::Error::other("enough rows"));
+        }
+        Ok(())
+    };
+    let res = run_query(&mut on_row);
+    if enough {
+        Ok(())
+    } else {
+        res
+    }
+}
+
+fn build_table_select_sql(
+    quoted_cols: &[String],
+    from: &str,
+    predicate: Option<&RowPredicate>,
+    dialect: Dialect,
+    limit: Option<usize>,
+) -> String {
+    let where_clause = predicate
+        .and_then(|p| p.to_sql_where(dialect))
+        .map_or_default(|expr| format!(" WHERE {expr}"));
+    let tail = limit.map_or_else(String::new, |n| format!(" LIMIT {n}"));
+    format!("SELECT {} FROM {from}{where_clause}{tail}", quoted_cols.join(", "))
+}
+
 fn table_entry(db: &Database, l: &LiveIndex) -> io::Result<(TableMapping, Arc<TalonEngine>)> {
     let (schema, table) = db.table_parts(l.source.table.as_deref().unwrap_or_default())?;
-    let m = TableMapping { schema, table, soft_delete_col: l.source.soft_delete.clone() };
+    let m = TableMapping {
+        schema,
+        table,
+        soft_delete_col: l.source.soft_delete.clone(),
+        row_predicate: l.source.where_.clone(),
+    };
     Ok((m, Arc::clone(l.engine()?)))
 }
 
@@ -874,6 +931,12 @@ fn follow(
     for l in &queries {
         db.require_for(&l.source)
             .map_err(|e| io::Error::new(e.kind(), format!("index `{}`: {e}", l.name)))?;
+    }
+    for l in &mapped {
+        let problems = db.unsupported_mysql_where_columns(&l.source)?;
+        if !problems.is_empty() {
+            return Err(fail(format!("index `{}`: {}", l.name, problems.join("; "))));
+        }
     }
     published.require_right()?;
     let slot = db.slot(&first.source);
@@ -1315,5 +1378,153 @@ mod tests {
         {
             pg::validate_pg_ident(slot, "slot").unwrap();
         }
+    }
+
+    #[test]
+    fn rows_id_includes_where_and_preserves_legacy_hash_when_absent() {
+        let db = Database::connect_info("postgres://u@127.0.0.1:5432/shop").unwrap();
+        let make = |raw: serde_json::Value| serde_json::from_value::<Source>(raw).unwrap();
+        let plain = make(json!({"url": "postgres://u@127.0.0.1:5432/shop", "table": "products"}));
+        let legacy = json!(["pg://127.0.0.1:5432/shop", "u", "products", null, null]);
+        assert_eq!(db.rows_id(&plain), format!("{:016x}", xxh64(legacy.to_string().as_bytes())));
+
+        let with_a = make(json!({
+            "url": "postgres://u@127.0.0.1:5432/shop",
+            "table": "products",
+            "where": {"published": true, "status": "active"}
+        }));
+        let with_a_reordered = make(json!({
+            "url": "postgres://u@127.0.0.1:5432/shop",
+            "table": "products",
+            "where": {"status": "active", "published": true}
+        }));
+        let with_b = make(json!({
+            "url": "postgres://u@127.0.0.1:5432/shop",
+            "table": "products",
+            "where": {"published": true, "status": "pending"}
+        }));
+        assert_ne!(db.rows_id(&plain), db.rows_id(&with_a));
+        assert_eq!(db.rows_id(&with_a), db.rows_id(&with_a_reordered));
+        assert_ne!(db.rows_id(&with_a), db.rows_id(&with_b));
+    }
+
+    #[test]
+    fn build_table_select_sql_pushes_down_only_null_checks() {
+        let pred =
+            RowPredicate::from_json(&json!({"published": true, "status": ["active", "pending"]}))
+                .unwrap();
+        let pg_cols =
+            vec!["\"id\"".into(), "\"title\"".into(), "\"published\"".into(), "\"status\"".into()];
+        assert_eq!(
+            build_table_select_sql(
+                &pg_cols,
+                "\"public\".\"products\"",
+                Some(&pred),
+                Dialect::Postgres,
+                None,
+            ),
+            "SELECT \"id\", \"title\", \"published\", \"status\" FROM \"public\".\"products\" WHERE \"published\" IS NOT NULL AND \"status\" IS NOT NULL"
+        );
+        let my_cols = vec!["`id`".into(), "`title`".into()];
+        let exists_only =
+            RowPredicate::from_json(&json!({"archived_at": {"exists": false}})).unwrap();
+        assert_eq!(
+            build_table_select_sql(
+                &my_cols,
+                "`shop`.`products`",
+                Some(&exists_only),
+                Dialect::MySql,
+                Some(3),
+            ),
+            "SELECT `id`, `title` FROM `shop`.`products` WHERE `archived_at` IS NULL LIMIT 3"
+        );
+        let neg_str = RowPredicate::from_json(&json!({"status": {"not": "blocked"}})).unwrap();
+        assert_eq!(
+            build_table_select_sql(
+                &my_cols,
+                "`shop`.`products`",
+                Some(&neg_str),
+                Dialect::MySql,
+                None,
+            ),
+            "SELECT `id`, `title` FROM `shop`.`products`"
+        );
+    }
+
+    #[test]
+    fn check_sample_limit_counts_included_docs_past_excluded_rows() {
+        use talonsearch_cdc_common::ColumnKind;
+        use talonsearch_core::IndexSchema;
+
+        let schema: IndexSchema =
+            serde_json::from_value(json!({"fields": {"title": "title", "price": "number"}}))
+                .unwrap();
+        let mapper = Arc::new(DocMapper::new(&schema));
+        let pred = RowPredicate::from_json(&json!({"status": [7, "active"]})).unwrap();
+        let reader = RowReader::for_index_with_where(&mapper, None, Some(pred));
+        let cols = [
+            Column { name: "id".into(), kind: ColumnKind::Number },
+            Column { name: "title".into(), kind: ColumnKind::Text },
+            Column { name: "price".into(), kind: ColumnKind::Number },
+            Column { name: "status".into(), kind: ColumnKind::Text },
+        ];
+        let row = |id: &str, title: &str, price: &str, status: &str| {
+            vec![Some(id.into()), Some(title.into()), Some(price.into()), Some(status.into())]
+        };
+
+        // 3 excluded drafts followed by 2 matching rows (only 1 requested) + extra row after limit.
+        let sample_rows = [
+            row("1", "Draft 1", "10", "draft"),
+            row("2", "Draft 2", "10", "draft"),
+            row("3", "Draft 3", "10", "draft"),
+            row("4", "Live 4", "19.5", "active"),
+            row("5", "Live 5", "20", "7"),
+            row("6", "Unreached 6", "bad-number", "active"),
+        ];
+        let mut docs = Vec::new();
+        collect_matching_docs(
+            &reader,
+            "table products",
+            false,
+            true,
+            Some(2),
+            |on_row| {
+                for r in &sample_rows {
+                    on_row(&cols, r.clone())?;
+                }
+                Ok(())
+            },
+            |d| {
+                docs.push(d.id);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(docs, [4, 5]);
+
+        // 3 excluded drafts followed by a matching row with an invalid field must report the error.
+        let bad_rows = [
+            row("1", "Draft 1", "10", "draft"),
+            row("2", "Draft 2", "10", "draft"),
+            row("3", "Draft 3", "10", "draft"),
+            row("4", "Broken Live", "not-a-number", "active"),
+        ];
+        let err = collect_matching_docs(
+            &reader,
+            "table products",
+            false,
+            true,
+            Some(3),
+            |on_row| {
+                for r in &bad_rows {
+                    on_row(&cols, r.clone())?;
+                }
+                Ok(())
+            },
+            |_| Ok(()),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("column `price` must be a number"), "{err}");
     }
 }

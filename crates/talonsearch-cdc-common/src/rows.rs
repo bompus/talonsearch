@@ -1,10 +1,509 @@
 //! Turns database rows into documents of an index.
 
+use crate::followed::Dialect;
+use serde::de::{Error as _, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::fmt;
 use std::io;
 use std::sync::Arc;
 use talonsearch_core::{changed_number, with_all_digits, DocInput, DocMapper, DocRef, FieldKind};
+
+/// An exact finite JSON decimal number stored in canonical normalized form
+/// `(negative, significant_digits, base10_exponent)` with no leading or trailing zeros (`0` is
+/// `(false, "", 0)`). Avoids `f64` rounding so arbitrary-precision `NUMERIC` values compare and
+/// hash faithfully.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecimalLiteral {
+    negative: bool,
+    digits: String,
+    exp: i64,
+}
+
+impl DecimalLiteral {
+    /// Parses a finite decimal string (optional sign, integer/fractional digits, optional `e`/`E`
+    /// exponent) into canonical form without binary floating-point rounding.
+    pub fn parse(s: &str) -> Option<Self> {
+        let s = s.trim();
+        let (negative, rest) = if let Some(r) = s.strip_prefix('-') {
+            (true, r)
+        } else if let Some(r) = s.strip_prefix('+') {
+            (false, r)
+        } else {
+            (false, s)
+        };
+        if rest.is_empty() {
+            return None;
+        }
+        let (mantissa, exp) = match rest.find(['e', 'E']) {
+            Some(idx) => {
+                let exp = rest[idx + 1..].parse::<i64>().ok()?;
+                (&rest[..idx], exp)
+            }
+            None => (rest, 0i64),
+        };
+        let (int_part, frac_part) = match mantissa.split_once('.') {
+            Some((i, f)) => (i, f),
+            None => (mantissa, ""),
+        };
+        if int_part.is_empty() && frac_part.is_empty() {
+            return None;
+        }
+        if !int_part.bytes().all(|b| b.is_ascii_digit())
+            || !frac_part.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let frac_len = i64::try_from(frac_part.len()).ok()?;
+        let exp = exp.checked_sub(frac_len)?;
+        let mut digits = String::with_capacity(int_part.len() + frac_part.len());
+        digits.push_str(int_part);
+        digits.push_str(frac_part);
+        let trimmed = digits.trim_start_matches('0');
+        if trimmed.is_empty() {
+            return Some(Self { negative: false, digits: String::new(), exp: 0 });
+        }
+        let trailing = trimmed.bytes().rev().take_while(|&b| b == b'0').count();
+        let sig = &trimmed[..trimmed.len() - trailing];
+        let exp = exp.checked_add(i64::try_from(trailing).ok()?)?;
+        Some(Self { negative, digits: sig.to_owned(), exp })
+    }
+}
+
+impl Serialize for DecimalLiteral {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.digits.is_empty() {
+            serializer.serialize_str("0")
+        } else {
+            let sign = if self.negative { "-" } else { "" };
+            serializer.serialize_str(&format!("{sign}{}e{}", self.digits, self.exp))
+        }
+    }
+}
+
+/// A scalar literal value in a `source.where` column condition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PredicateValue {
+    Bool(bool),
+    Number(DecimalLiteral),
+    String(String),
+}
+
+/// A predicate evaluated against one column in `source.where`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ColumnPredicate {
+    /// Exact equality with a single scalar value (`"published": true`).
+    Eq(PredicateValue),
+    /// Membership in a non-empty list of scalar values (`"status": ["active", "pending"]`).
+    In(Vec<PredicateValue>),
+    /// Operator map combining optional `not` and/or `exists` checks (all present keys ANDed).
+    Ops {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        not: Option<Vec<PredicateValue>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        exists: Option<bool>,
+    },
+}
+
+/// Structured `source.where` row filter evaluated on initial table copies and live CDC streams.
+/// All column conditions are combined with logical AND.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct RowPredicate {
+    conditions: BTreeMap<String, ColumnPredicate>,
+}
+
+fn is_valid_sql_ident(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    !bytes.is_empty()
+        && bytes.len() <= 64
+        && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        && bytes.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+}
+
+fn invalid_predicate(msg: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, msg.into())
+}
+
+fn parse_scalar(path: &str, value: &Value) -> io::Result<PredicateValue> {
+    match value {
+        Value::Bool(b) => Ok(PredicateValue::Bool(*b)),
+        Value::Number(n) => DecimalLiteral::parse(&n.to_string())
+            .map(PredicateValue::Number)
+            .ok_or_else(|| invalid_predicate(format!("`{path}` number is out of range"))),
+        Value::String(s) => {
+            if s.contains('\0') {
+                return Err(invalid_predicate(format!(
+                    "`{path}` string values cannot contain NUL bytes"
+                )));
+            }
+            Ok(PredicateValue::String(s.clone()))
+        }
+        _ => {
+            Err(invalid_predicate(format!("`{path}` values must be booleans, numbers, or strings")))
+        }
+    }
+}
+
+fn parse_scalar_list(path: &str, arr: &[Value]) -> io::Result<Vec<PredicateValue>> {
+    if arr.is_empty() {
+        return Err(invalid_predicate(format!("`{path}` cannot be an empty array")));
+    }
+    arr.iter().map(|v| parse_scalar(path, v)).collect()
+}
+
+fn parse_column_predicate(col: &str, value: &Value) -> io::Result<ColumnPredicate> {
+    let path = format!("where.{col}");
+    match value {
+        Value::Null => Err(invalid_predicate(format!(
+            "`{path}` cannot be null; use {{\"exists\": false}} to match NULL"
+        ))),
+        Value::Bool(_) | Value::Number(_) | Value::String(_) => {
+            Ok(ColumnPredicate::Eq(parse_scalar(&path, value)?))
+        }
+        Value::Array(arr) => Ok(ColumnPredicate::In(parse_scalar_list(&path, arr)?)),
+        Value::Object(ops) => {
+            if ops.is_empty() {
+                return Err(invalid_predicate(format!(
+                    "`{path}` cannot be an empty object; use `not` or `exists`"
+                )));
+            }
+            let mut not = None;
+            let mut exists = None;
+            for (op, op_val) in ops {
+                match op.as_str() {
+                    "not" => {
+                        let op_path = format!("{path}.not");
+                        let list = match op_val {
+                            Value::Array(arr) => parse_scalar_list(&op_path, arr)?,
+                            Value::Bool(_) | Value::Number(_) | Value::String(_) => {
+                                vec![parse_scalar(&op_path, op_val)?]
+                            }
+                            _ => {
+                                return Err(invalid_predicate(format!(
+                                    "`{op_path}` must be a boolean, number, string, or non-empty array of them (use {{\"exists\": true}} to exclude NULL)"
+                                )));
+                            }
+                        };
+                        not = Some(list);
+                    }
+                    "exists" => {
+                        let Some(b) = op_val.as_bool() else {
+                            return Err(invalid_predicate(format!(
+                                "`{path}.exists` must be true or false"
+                            )));
+                        };
+                        exists = Some(b);
+                    }
+                    other => {
+                        return Err(invalid_predicate(format!(
+                            "unknown operator `{other}` in `{path}` (supported operators: `not`, `exists`)"
+                        )));
+                    }
+                }
+            }
+            Ok(ColumnPredicate::Ops { not, exists })
+        }
+    }
+}
+
+/// Deserializes a JSON object into a map of raw JSON values while rejecting duplicate keys.
+struct UniqueRawMap<'a>(BTreeMap<String, &'a RawValue>);
+
+impl<'de: 'a, 'a> Deserialize<'de> for UniqueRawMap<'a> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct MapVisitor;
+        impl<'de> Visitor<'de> for MapVisitor {
+            type Value = UniqueRawMap<'de>;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a JSON object")
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+                let mut out = BTreeMap::new();
+                while let Some((k, v)) = map.next_entry::<String, &'de RawValue>()? {
+                    if out.insert(k.clone(), v).is_some() {
+                        return Err(A::Error::custom(format!("duplicate field `{k}`")));
+                    }
+                }
+                Ok(UniqueRawMap(out))
+            }
+        }
+        deserializer.deserialize_map(MapVisitor)
+    }
+}
+
+fn parse_raw_scalar(path: &str, raw: &RawValue) -> io::Result<PredicateValue> {
+    let text = raw.get().trim();
+    match text.as_bytes().first().copied() {
+        Some(b't') if text == "true" => Ok(PredicateValue::Bool(true)),
+        Some(b'f') if text == "false" => Ok(PredicateValue::Bool(false)),
+        Some(b'"') => {
+            let s: String = serde_json::from_str(text)
+                .map_err(|e| invalid_predicate(format!("`{path}`: {e}")))?;
+            if s.contains('\0') {
+                return Err(invalid_predicate(format!(
+                    "`{path}` string values cannot contain NUL bytes"
+                )));
+            }
+            Ok(PredicateValue::String(s))
+        }
+        Some(b'-' | b'0'..=b'9') => {
+            let dec = DecimalLiteral::parse(text)
+                .ok_or_else(|| invalid_predicate(format!("`{path}` number is out of range")))?;
+            Ok(PredicateValue::Number(dec))
+        }
+        _ => {
+            Err(invalid_predicate(format!("`{path}` values must be booleans, numbers, or strings")))
+        }
+    }
+}
+
+fn parse_raw_scalar_list(path: &str, raw: &RawValue) -> io::Result<Vec<PredicateValue>> {
+    let arr: Vec<&RawValue> =
+        serde_json::from_str(raw.get()).map_err(|e| invalid_predicate(format!("`{path}`: {e}")))?;
+    if arr.is_empty() {
+        return Err(invalid_predicate(format!("`{path}` cannot be an empty array")));
+    }
+    arr.iter().map(|v| parse_raw_scalar(path, v)).collect()
+}
+
+fn parse_raw_column_predicate(col: &str, raw: &RawValue) -> io::Result<ColumnPredicate> {
+    let path = format!("where.{col}");
+    let text = raw.get().trim();
+    match text.as_bytes().first().copied() {
+        Some(b'n') if text == "null" => Err(invalid_predicate(format!(
+            "`{path}` cannot be null; use {{\"exists\": false}} to match NULL"
+        ))),
+        Some(b'[') => Ok(ColumnPredicate::In(parse_raw_scalar_list(&path, raw)?)),
+        Some(b'{') => {
+            let ops: UniqueRawMap<'_> = serde_json::from_str(text)
+                .map_err(|e| invalid_predicate(format!("`{path}`: {e}")))?;
+            if ops.0.is_empty() {
+                return Err(invalid_predicate(format!(
+                    "`{path}` cannot be an empty object; use `not` or `exists`"
+                )));
+            }
+            let mut not = None;
+            let mut exists = None;
+            for (op, op_raw) in ops.0 {
+                let op_text = op_raw.get().trim();
+                match op.as_str() {
+                    "not" => {
+                        let op_path = format!("{path}.not");
+                        let list = match op_text.as_bytes().first().copied() {
+                            Some(b'[') => parse_raw_scalar_list(&op_path, op_raw)?,
+                            Some(b't' | b'f' | b'"' | b'-' | b'0'..=b'9') => {
+                                vec![parse_raw_scalar(&op_path, op_raw)?]
+                            }
+                            _ => {
+                                return Err(invalid_predicate(format!(
+                                    "`{op_path}` must be a boolean, number, string, or non-empty array of them (use {{\"exists\": true}} to exclude NULL)"
+                                )));
+                            }
+                        };
+                        not = Some(list);
+                    }
+                    "exists" => {
+                        let b = match op_text {
+                            "true" => true,
+                            "false" => false,
+                            _ => {
+                                return Err(invalid_predicate(format!(
+                                    "`{path}.exists` must be true or false"
+                                )));
+                            }
+                        };
+                        exists = Some(b);
+                    }
+                    other => {
+                        return Err(invalid_predicate(format!(
+                            "unknown operator `{other}` in `{path}` (supported operators: `not`, `exists`)"
+                        )));
+                    }
+                }
+            }
+            Ok(ColumnPredicate::Ops { not, exists })
+        }
+        _ => Ok(ColumnPredicate::Eq(parse_raw_scalar(&path, raw)?)),
+    }
+}
+
+fn quote_sql_ident(name: &str, dialect: Dialect) -> String {
+    match dialect {
+        Dialect::Postgres => format!("\"{}\"", name.replace('"', "\"\"")),
+        Dialect::MySql => format!("`{}`", name.replace('`', "``")),
+    }
+}
+
+fn parse_bool_cell(s: &str) -> Option<bool> {
+    if s.eq_ignore_ascii_case("t") || s.eq_ignore_ascii_case("true") || s == "1" {
+        Some(true)
+    } else if s.eq_ignore_ascii_case("f") || s.eq_ignore_ascii_case("false") || s == "0" {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn matches_value(cell: &str, target: &PredicateValue) -> bool {
+    match target {
+        PredicateValue::Bool(want) => parse_bool_cell(cell) == Some(*want),
+        PredicateValue::Number(want) => DecimalLiteral::parse(cell).as_ref() == Some(want),
+        PredicateValue::String(want) => cell == want,
+    }
+}
+
+impl ColumnPredicate {
+    /// `true` when this predicate compares column values (`=`, `IN`, or `not`) rather than only
+    /// checking NULL-ness (`exists`).
+    pub const fn has_value_check(&self) -> bool {
+        !matches!(self, Self::Ops { not: None, .. })
+    }
+
+    /// Evaluates this column condition against a single database cell (`None` for SQL NULL).
+    pub fn matches_cell(&self, cell: Option<&str>) -> bool {
+        match self {
+            Self::Eq(target) => cell.is_some_and(|v| matches_value(v, target)),
+            Self::In(targets) => cell.is_some_and(|v| targets.iter().any(|t| matches_value(v, t))),
+            Self::Ops { not, exists } => {
+                if let Some(want_exists) = exists {
+                    if cell.is_some() != *want_exists {
+                        return false;
+                    }
+                }
+                if let Some(excluded) = not {
+                    if let Some(v) = cell {
+                        if excluded.iter().any(|t| matches_value(v, t)) {
+                            return false;
+                        }
+                    }
+                }
+                true
+            }
+        }
+    }
+
+    /// Formats only the universally type- and collation-safe NULL filter (`IS NULL` /
+    /// `IS NOT NULL`) for SQL `WHERE` pushdown. All value checks run in the shared Rust matcher so
+    /// initial copy, resync, and live CDC always agree regardless of database collations, float
+    /// rounding, UUID casing, or cross-type column coercions.
+    pub fn to_sql_null_filter(&self, column: &str, dialect: Dialect) -> Option<String> {
+        let col = quote_sql_ident(column, dialect);
+        match self {
+            Self::Eq(_) | Self::In(_) | Self::Ops { exists: Some(true), .. } => {
+                Some(format!("{col} IS NOT NULL"))
+            }
+            Self::Ops { exists: Some(false), .. } => Some(format!("{col} IS NULL")),
+            Self::Ops { exists: None, .. } => None,
+        }
+    }
+}
+
+impl RowPredicate {
+    /// Parses and validates a structured `source.where` JSON object from raw JSON text, preserving
+    /// exact decimal digits without routing numbers through `f64`.
+    pub fn from_raw_json(raw: &str) -> io::Result<Self> {
+        let text = raw.trim();
+        if !text.starts_with('{') {
+            return Err(invalid_predicate(
+                "`where` must be a JSON object mapping column names to conditions",
+            ));
+        }
+        let map: UniqueRawMap<'_> =
+            serde_json::from_str(text).map_err(|e| invalid_predicate(e.to_string()))?;
+        if map.0.is_empty() {
+            return Err(invalid_predicate(
+                "`where` cannot be an empty object; omit `where` to include all rows",
+            ));
+        }
+        let mut conditions = BTreeMap::new();
+        for (col, cond) in map.0 {
+            if !is_valid_sql_ident(&col) {
+                return Err(invalid_predicate(format!(
+                    "invalid column name {col:?} in `where` (must start with an ASCII letter or `_` and contain only ASCII letters, digits, or `_`, max 64 bytes)"
+                )));
+            }
+            conditions.insert(col.clone(), parse_raw_column_predicate(&col, cond)?);
+        }
+        Ok(Self { conditions })
+    }
+
+    /// Parses and validates a structured `source.where` JSON object.
+    pub fn from_json(value: &Value) -> io::Result<Self> {
+        let Some(map) = value.as_object() else {
+            return Err(invalid_predicate(
+                "`where` must be a JSON object mapping column names to conditions",
+            ));
+        };
+        if map.is_empty() {
+            return Err(invalid_predicate(
+                "`where` cannot be an empty object; omit `where` to include all rows",
+            ));
+        }
+        let mut conditions = BTreeMap::new();
+        for (col, cond) in map {
+            if !is_valid_sql_ident(col) {
+                return Err(invalid_predicate(format!(
+                    "invalid column name {col:?} in `where` (must start with an ASCII letter or `_` and contain only ASCII letters, digits, or `_`, max 64 bytes)"
+                )));
+            }
+            conditions.insert(col.clone(), parse_column_predicate(col, cond)?);
+        }
+        Ok(Self { conditions })
+    }
+
+    /// Column names referenced by this predicate, in deterministic order.
+    pub fn columns(&self) -> impl Iterator<Item = &str> {
+        self.conditions.keys().map(String::as_str)
+    }
+
+    /// Column names whose condition checks column values (`=`, `IN`, or `not`), in deterministic
+    /// order.
+    pub fn value_columns(&self) -> impl Iterator<Item = &str> {
+        self.conditions.iter().filter(|(_, pred)| pred.has_value_check()).map(|(k, _)| k.as_str())
+    }
+
+    /// `true` when any condition requires Rust post-filtering beyond SQL `IS NULL`/`IS NOT NULL`.
+    pub fn has_value_check(&self) -> bool {
+        self.conditions.values().any(ColumnPredicate::has_value_check)
+    }
+
+    /// Column name and condition pairs, in deterministic order.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &ColumnPredicate)> {
+        self.conditions.iter().map(|(k, v)| (k.as_str(), v))
+    }
+
+    /// Builds a SQL `WHERE` predicate expression (without the leading `WHERE` keyword) containing
+    /// only universally safe `IS NULL` / `IS NOT NULL` checks. Value predicates are evaluated in
+    /// `RowReader::is_excluded`.
+    pub fn to_sql_where(&self, dialect: Dialect) -> Option<String> {
+        let parts: Vec<String> = self
+            .conditions
+            .iter()
+            .filter_map(|(col, pred)| pred.to_sql_null_filter(col, dialect))
+            .collect();
+        (!parts.is_empty()).then(|| parts.join(" AND "))
+    }
+
+    /// Evaluates every column condition against a row lookup closure (`None` for SQL NULL).
+    pub fn matches_row<'a>(&self, cell: impl Fn(&str) -> Option<Cow<'a, str>>) -> bool {
+        self.conditions.iter().all(|(col, pred)| pred.matches_cell(cell(col).as_deref()))
+    }
+}
+
+impl<'de> Deserialize<'de> for RowPredicate {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = Value::deserialize(deserializer)?;
+        Self::from_json(&value).map_err(D::Error::custom)
+    }
+}
 
 /// One followed table (`schema.table`).
 #[derive(Debug, Clone, Default)]
@@ -14,6 +513,9 @@ pub struct TableMapping {
     /// Column marking a deleted row. Such rows are skipped, and removed when they change. Any value does,
     /// except NULL, empty, and the usual ways to write "no".
     pub soft_delete_col: Option<String>,
+    /// Optional structured `source.where` predicate. Rows failing it are excluded on initial copy
+    /// and deleted if a live update transitions them out of the matching subset.
+    pub row_predicate: Option<RowPredicate>,
 }
 
 /// How a column's text form becomes JSON.
@@ -120,6 +622,7 @@ pub struct RowReader {
     /// `(column, required, kind of filter)`.
     wanted: Vec<(String, bool, Option<FieldKind>)>,
     soft_delete_col: Option<String>,
+    row_predicate: Option<RowPredicate>,
 }
 
 /// Positions of a `RowReader`'s columns inside one row layout.
@@ -128,6 +631,7 @@ pub struct RowLayout {
     id: usize,
     cols: Vec<(usize, Column)>,
     soft_delete: Option<usize>,
+    predicates: Vec<(usize, ColumnPredicate)>,
 }
 
 impl RowLayout {
@@ -140,6 +644,16 @@ impl RowLayout {
 impl RowReader {
     /// Reads rows in the shape described by the index's own schema.
     pub fn for_index(mapper: &Arc<DocMapper>, soft_delete_col: Option<String>) -> Self {
+        Self::for_index_with_where(mapper, soft_delete_col, None)
+    }
+
+    /// Reads rows in the shape described by the index's own schema, including any `source.where`
+    /// filter columns even when they are not indexed fields.
+    pub fn for_index_with_where(
+        mapper: &Arc<DocMapper>,
+        soft_delete_col: Option<String>,
+        row_predicate: Option<RowPredicate>,
+    ) -> Self {
         let wanted = mapper
             .source_columns()
             .into_iter()
@@ -148,7 +662,7 @@ impl RowReader {
                 (name, required, kind)
             })
             .collect();
-        Self { mapper: Arc::clone(mapper), wanted, soft_delete_col }
+        Self { mapper: Arc::clone(mapper), wanted, soft_delete_col, row_predicate }
     }
 
     /// Column names to select from a table that has `have`, in a stable order.
@@ -163,6 +677,11 @@ impl RowReader {
         if let Some(i) = layout.soft_delete {
             if !out.iter().any(|c| c.name == have[i].name) {
                 out.push(have[i].clone());
+            }
+        }
+        for (i, _) in &layout.predicates {
+            if !out.iter().any(|c| c.name == have[*i].name) {
+                out.push(have[*i].clone());
             }
         }
         Ok(out)
@@ -189,14 +708,48 @@ impl RowReader {
         self.mapper.id_name()
     }
 
+    /// Configured `source.where` predicate, if any.
+    pub const fn row_predicate(&self) -> Option<&RowPredicate> {
+        self.row_predicate.as_ref()
+    }
+
+    /// `true` when `soft_delete` or `source.where` filtering is active for this reader.
+    pub const fn has_row_filter(&self) -> bool {
+        self.soft_delete_col.is_some() || self.row_predicate.is_some()
+    }
+
     /// Finds this reader's columns in a row layout. `label` names the table or query in errors.
     pub fn layout(&self, label: &str, have: &[Column], ignore_case: bool) -> io::Result<RowLayout> {
-        let layout = self.places(label, have, ignore_case)?;
+        let (layout, _) = self.places_inner(label, have, ignore_case, false)?;
         self.check_id(label, have[layout.id].kind)?;
         Ok(layout)
     }
 
+    /// Like `layout`, but tolerates non-ID mapped, `soft_delete`, or `source.where` columns
+    /// missing from `have` (for example, PostgreSQL generated columns or publication column lists).
+    /// Returns `(layout, has_missing_column)` so callers can defer to a full-row SQL fetch.
+    pub fn layout_allowing_missing_filters(
+        &self,
+        label: &str,
+        have: &[Column],
+        ignore_case: bool,
+    ) -> io::Result<(RowLayout, bool)> {
+        let (layout, missing_filter) = self.places_inner(label, have, ignore_case, true)?;
+        self.check_id(label, have[layout.id].kind)?;
+        Ok((layout, missing_filter))
+    }
+
     fn places(&self, label: &str, have: &[Column], ignore_case: bool) -> io::Result<RowLayout> {
+        self.places_inner(label, have, ignore_case, false).map(|(layout, _)| layout)
+    }
+
+    fn places_inner(
+        &self,
+        label: &str,
+        have: &[Column],
+        ignore_case: bool,
+        allow_missing_filters: bool,
+    ) -> io::Result<(RowLayout, bool)> {
         // The first occurrence wins, including when two names differ only in case.
         let positions = (have.len() > 32).then(|| {
             let mut positions = std::collections::HashMap::with_capacity(have.len());
@@ -233,6 +786,7 @@ impl RowReader {
         };
         let id = self.mapper.id_name();
         let mut cols = Vec::with_capacity(self.wanted.len());
+        let mut missing_filter = false;
         for (name, required, kind) in &self.wanted {
             match find(name) {
                 Some(i) => {
@@ -246,16 +800,43 @@ impl RowReader {
                     };
                     cols.push((i, Column { name: name.clone(), kind }));
                 }
+                None if *required && allow_missing_filters && name != id => {
+                    missing_filter = true;
+                }
                 None if *required => return Err(missing(name)),
                 None => {}
             }
         }
         let id = find(id).ok_or_else(|| missing(id))?;
         let soft_delete = match &self.soft_delete_col {
-            Some(c) => Some(find(c).ok_or_else(|| missing(c))?),
+            Some(c) => match find(c) {
+                Some(pos) => Some(pos),
+                None if allow_missing_filters => {
+                    missing_filter = true;
+                    None
+                }
+                None => return Err(missing(c)),
+            },
             None => None,
         };
-        Ok(RowLayout { id, cols, soft_delete })
+        let mut predicates = Vec::new();
+        if let Some(pred) = &self.row_predicate {
+            for (col_name, cond) in pred.iter() {
+                match find(col_name) {
+                    Some(pos) => {
+                        if have[pos].kind == ColumnKind::Json && cond.has_value_check() {
+                            return Err(invalid(format!(
+                                "{label}: `where.{col_name}` only supports `exists` on JSON columns"
+                            )));
+                        }
+                        predicates.push((pos, cond.clone()));
+                    }
+                    None if allow_missing_filters => missing_filter = true,
+                    None => return Err(missing(col_name)),
+                }
+            }
+        }
+        Ok((RowLayout { id, cols, soft_delete, predicates }, missing_filter))
     }
 
     /// `true` when the row is marked deleted. `cell` returns a column's text, or `None` for NULL.
@@ -269,6 +850,29 @@ impl RowReader {
         };
         let no = ["", "0", "f", "n", "no", "false"];
         !no.iter().any(|w| v.eq_ignore_ascii_case(w)) && !v.starts_with("0000-00-00")
+    }
+
+    /// `true` when the row satisfies `source.where` (or when no `where` predicate is configured).
+    pub fn matches_where<'a>(
+        &self,
+        layout: &RowLayout,
+        cell: impl Fn(usize) -> Option<Cow<'a, str>>,
+    ) -> bool {
+        layout.predicates.iter().all(|(i, pred)| pred.matches_cell(cell(*i).as_deref()))
+    }
+
+    /// `true` when the row should be excluded from the index (soft-deleted or failing `where`).
+    pub fn is_excluded<'a>(
+        &self,
+        layout: &RowLayout,
+        cell: impl Fn(usize) -> Option<Cow<'a, str>> + Copy,
+    ) -> bool {
+        self.is_deleted(layout, cell) || !self.matches_where(layout, cell)
+    }
+
+    /// `true` when the soft-delete column or any `where` predicate column satisfies `f`.
+    pub fn any_filter_column(&self, layout: &RowLayout, f: impl Fn(usize) -> bool) -> bool {
+        layout.soft_delete.is_some_and(&f) || layout.predicates.iter().any(|(i, _)| f(*i))
     }
 
     /// The document a row stands for.
@@ -589,5 +1193,256 @@ mod tests {
         let name = format!("a \" {long}");
         assert_eq!(read(&nested), json!({ name: { "b": [format!("-{long}"), null] }, "c": long }));
         assert_eq!(read("not JSON"), json!("not JSON"));
+    }
+
+    #[test]
+    fn row_predicate_evaluates_operators_types_and_null_semantics() {
+        let pred = RowPredicate::from_json(&json!({
+            "published": true,
+            "status": ["active", "pending"],
+            "tenant_id": 7,
+            "score": 1.5,
+            "region": {"not": ["blocked", "test"]},
+            "verified_at": {"exists": true},
+            "archived_at": {"exists": false},
+            "tier": {"not": "free", "exists": true}
+        }))
+        .unwrap();
+
+        let eval = |row: &[(&str, Option<&str>)]| {
+            pred.matches_row(|col| {
+                row.iter().find(|(k, _)| *k == col).and_then(|(_, v)| *v).map(Cow::Borrowed)
+            })
+        };
+
+        // Matches with PG boolean ("t"), numeric formatting ("7.00"), and NULL passing `not`.
+        assert!(eval(&[
+            ("published", Some("t")),
+            ("status", Some("active")),
+            ("tenant_id", Some("7.00")),
+            ("score", Some("1.50")),
+            ("region", None),
+            ("verified_at", Some("2026-01-01")),
+            ("archived_at", None),
+            ("tier", Some("pro")),
+        ]));
+        // Matches with MySQL boolean ("1") and second IN element.
+        assert!(eval(&[
+            ("published", Some("1")),
+            ("status", Some("pending")),
+            ("tenant_id", Some("7")),
+            ("score", Some("1.5")),
+            ("region", Some("us")),
+            ("verified_at", Some("2026-01-01")),
+            ("archived_at", None),
+            ("tier", Some("enterprise")),
+        ]));
+        // Fails when boolean is false ("f" / "0") or non-boolean ("2").
+        for bad_bool in [Some("f"), Some("0"), Some("false"), Some("2"), None] {
+            assert!(!eval(&[
+                ("published", bad_bool),
+                ("status", Some("active")),
+                ("tenant_id", Some("7")),
+                ("score", Some("1.5")),
+                ("region", Some("us")),
+                ("verified_at", Some("2026-01-01")),
+                ("archived_at", None),
+                ("tier", Some("pro")),
+            ]));
+        }
+        // Fails when `not` matches an excluded value, or when `exists: true` gets NULL.
+        assert!(!eval(&[
+            ("published", Some("t")),
+            ("status", Some("active")),
+            ("tenant_id", Some("7")),
+            ("score", Some("1.5")),
+            ("region", Some("blocked")),
+            ("verified_at", Some("2026-01-01")),
+            ("archived_at", None),
+            ("tier", Some("pro")),
+        ]));
+        assert!(!eval(&[
+            ("published", Some("t")),
+            ("status", Some("active")),
+            ("tenant_id", Some("7")),
+            ("score", Some("1.5")),
+            ("region", None),
+            ("verified_at", Some("2026-01-01")),
+            ("archived_at", None),
+            ("tier", None),
+        ]));
+        // Fails when `exists: false` sees a non-NULL value.
+        assert!(!eval(&[
+            ("published", Some("t")),
+            ("status", Some("active")),
+            ("tenant_id", Some("7")),
+            ("score", Some("1.5")),
+            ("region", None),
+            ("verified_at", Some("2026-01-01")),
+            ("archived_at", Some("2026-02-01")),
+            ("tier", Some("pro")),
+        ]));
+
+        // Large 64-bit integer and high-precision NUMERIC(20,16) comparisons must never lose
+        // precision through f64 rounding on either cell or predicate target.
+        let big = RowPredicate::from_raw_json(r#"{"big_id": 9007199254740993}"#).unwrap();
+        assert!(big.matches_row(|_| Some(Cow::Borrowed("9007199254740993"))));
+        assert!(!big.matches_row(|_| Some(Cow::Borrowed("9007199254740992"))));
+
+        let exact_one = RowPredicate::from_raw_json(r#"{"amount": 1}"#).unwrap();
+        let exact_one_dec =
+            RowPredicate::from_raw_json(r#"{"amount": 1.0000000000000000}"#).unwrap();
+        let exact_tiny = RowPredicate::from_raw_json(r#"{"amount": 1.0000000000000001}"#).unwrap();
+        let not_one = RowPredicate::from_raw_json(r#"{"amount": {"not": 1}}"#).unwrap();
+        assert_eq!(exact_one, exact_one_dec);
+        assert_ne!(exact_one, exact_tiny);
+        assert!(exact_one.matches_row(|_| Some(Cow::Borrowed("1.0000000000000000"))));
+        assert!(!exact_one.matches_row(|_| Some(Cow::Borrowed("1.0000000000000001"))));
+        assert!(exact_tiny.matches_row(|_| Some(Cow::Borrowed("1.0000000000000001"))));
+        assert!(!exact_tiny.matches_row(|_| Some(Cow::Borrowed("1.0000000000000000"))));
+        assert!(!not_one.matches_row(|_| Some(Cow::Borrowed("1.0000000000000000"))));
+        assert!(not_one.matches_row(|_| Some(Cow::Borrowed("1.0000000000000001"))));
+        assert!(not_one.matches_row(|_| None));
+        let exact_hundred = RowPredicate::from_raw_json(r#"{"amount": 100}"#).unwrap();
+        assert!(exact_hundred.matches_row(|_| Some(Cow::Borrowed("1e2"))));
+        assert!(exact_hundred.matches_row(|_| Some(Cow::Borrowed("+100.0000000000000000"))));
+        let exact_zero = RowPredicate::from_raw_json(r#"{"amount": 0}"#).unwrap();
+        assert!(exact_zero.matches_row(|_| Some(Cow::Borrowed("-0.0000000000000000"))));
+        assert!(!exact_zero.matches_row(|_| Some(Cow::Borrowed("0.0000000000000001"))));
+    }
+
+    #[test]
+    fn row_predicate_pushes_down_only_null_checks_to_sql() {
+        let pred = RowPredicate::from_json(&json!({
+            "published": true,
+            "status": ["active", "O'Brien"],
+            "archived_at": {"exists": false},
+            "tier": {"not": "free"},
+            "region": {"not": ["a", "b"], "exists": true},
+            "tenant_id": 7
+        }))
+        .unwrap();
+
+        assert_eq!(
+            pred.to_sql_where(Dialect::Postgres).as_deref(),
+            Some(concat!(
+                "\"archived_at\" IS NULL",
+                " AND \"published\" IS NOT NULL",
+                " AND \"region\" IS NOT NULL",
+                " AND \"status\" IS NOT NULL",
+                " AND \"tenant_id\" IS NOT NULL",
+            ))
+        );
+        assert_eq!(
+            pred.to_sql_where(Dialect::MySql).as_deref(),
+            Some(concat!(
+                "`archived_at` IS NULL",
+                " AND `published` IS NOT NULL",
+                " AND `region` IS NOT NULL",
+                " AND `status` IS NOT NULL",
+                " AND `tenant_id` IS NOT NULL",
+            ))
+        );
+
+        // `not` without `exists` lets NULL pass, so no SQL WHERE clause is emitted.
+        let not_only = RowPredicate::from_json(&json!({"tier": {"not": "free"}})).unwrap();
+        assert_eq!(not_only.to_sql_where(Dialect::Postgres), None);
+        assert_eq!(not_only.to_sql_where(Dialect::MySql), None);
+    }
+
+    #[test]
+    fn json_columns_allow_exists_and_reject_value_predicates() {
+        let schema: IndexSchema =
+            serde_json::from_value(json!({"fields": {"title": "title"}})).unwrap();
+        let cols = [
+            Column { name: "id".into(), kind: ColumnKind::Number },
+            Column { name: "title".into(), kind: ColumnKind::Text },
+            Column { name: "meta".into(), kind: ColumnKind::Json },
+        ];
+        let exists_only = RowPredicate::from_json(&json!({"meta": {"exists": true}})).unwrap();
+        let reader_ok = RowReader::for_index_with_where(
+            &Arc::new(DocMapper::new(&schema)),
+            None,
+            Some(exists_only),
+        );
+        let layout = reader_ok.layout("t", &cols, false).unwrap();
+        assert!(!reader_ok
+            .is_excluded(&layout, |i| [Some("1"), Some("a"), Some("{}")][i].map(Cow::Borrowed)));
+        assert!(
+            reader_ok.is_excluded(&layout, |i| [Some("1"), Some("a"), None][i].map(Cow::Borrowed))
+        );
+
+        for bad in [
+            json!({"meta": "{\"a\":1}"}),
+            json!({"meta": ["{\"a\":1}"]}),
+            json!({"meta": {"not": "{\"a\":1}"}}),
+        ] {
+            let pred = RowPredicate::from_json(&bad).unwrap();
+            let reader = RowReader::for_index_with_where(
+                &Arc::new(DocMapper::new(&schema)),
+                None,
+                Some(pred),
+            );
+            let err = reader.layout("t", &cols, false).unwrap_err().to_string();
+            assert!(err.contains("only supports `exists` on JSON columns"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn row_predicate_rejects_malformed_inputs_and_invalid_identifiers() {
+        for (bad, want) in [
+            (json!("status = 'active'"), "must be a JSON object"),
+            (json!({}), "cannot be an empty object"),
+            (json!({"": "active"}), "invalid column name"),
+            (json!({"1col": "active"}), "invalid column name"),
+            (json!({"a; DROP TABLE x": 1}), "invalid column name"),
+            (json!({"a.b": 1}), "invalid column name"),
+            (json!({"status": null}), "cannot be null"),
+            (json!({"status": {}}), "cannot be an empty object"),
+            (json!({"status": []}), "cannot be an empty array"),
+            (json!({"status": ["active", null]}), "booleans, numbers, or strings"),
+            (json!({"status": {"gt": 5}}), "unknown operator `gt`"),
+            (json!({"status": {"exists": "yes"}}), "must be true or false"),
+            (json!({"status": {"not": null}}), "exclude NULL"),
+            (json!({"status": {"not": []}}), "cannot be an empty array"),
+            (json!({"status": "bad\0val"}), "NUL"),
+        ] {
+            let err = RowPredicate::from_json(&bad).unwrap_err().to_string();
+            assert!(err.contains(want), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn row_reader_includes_non_indexed_where_columns_in_select_list_and_layout() {
+        let schema: IndexSchema =
+            serde_json::from_value(json!({"fields": {"title": "title"}})).unwrap();
+        let pred =
+            RowPredicate::from_json(&json!({"published": true, "status": "active"})).unwrap();
+        let reader = RowReader::for_index_with_where(
+            &Arc::new(DocMapper::new(&schema)),
+            Some("deleted_at".into()),
+            Some(pred),
+        );
+        let cols = [
+            Column { name: "id".into(), kind: ColumnKind::Number },
+            Column { name: "title".into(), kind: ColumnKind::Text },
+            Column { name: "published".into(), kind: ColumnKind::Bool },
+            Column { name: "status".into(), kind: ColumnKind::Text },
+            Column { name: "deleted_at".into(), kind: ColumnKind::Text },
+            Column { name: "unused_blob".into(), kind: ColumnKind::Text },
+        ];
+        let selected: Vec<String> =
+            reader.select_list("t", &cols, false).unwrap().into_iter().map(|c| c.name).collect();
+        assert_eq!(selected, ["id", "title", "deleted_at", "published", "status"]);
+        let layout = reader.layout("t", &cols, false).unwrap();
+        let matching = [Some("1"), Some("Mug"), Some("t"), Some("active"), None, Some("blob")];
+        assert!(!reader.is_excluded(&layout, |i| matching[i].map(Cow::Borrowed)));
+        let excluded = [Some("1"), Some("Mug"), Some("f"), Some("active"), None, Some("blob")];
+        assert!(reader.is_excluded(&layout, |i| excluded[i].map(Cow::Borrowed)));
+        // Missing `where` column fails loudly.
+        let missing = reader.layout("t", &cols[..3], false).unwrap_err().to_string();
+        assert!(
+            missing.contains("no column `status`") || missing.contains("no column `deleted_at`")
+        );
     }
 }

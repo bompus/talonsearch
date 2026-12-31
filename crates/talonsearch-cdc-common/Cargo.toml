@@ -14,7 +14,7 @@ workspace = true
 [dependencies]
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 talonsearch-core = { path = "../talonsearch-core" }
 webpki-roots = "1.0"
 zeroize.workspace = true
