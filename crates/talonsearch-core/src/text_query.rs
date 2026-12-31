@@ -1085,10 +1085,10 @@ fn plain_words(text: &str) -> Option<Vec<&str>> {
 }
 
 /// Splits a trailing word touching `text_end` into `(head, prefix_tail)` when eligible for
-/// `prefix_last_term`. Plain non-CJK words of at least 2 folded characters return `("", word)`.
+/// `prefix_last_term`. Plain words of at least 2 folded characters and CJK-ending compounds (such
+/// as `Rust東` or `東京都`) return `("", word)` so they route through `Prefix { prefer_exact: true }`.
 /// Mixed-script compounds ending in a non-CJK tail of at least 2 folded characters (such as
-/// `東京tow`) return `("東京", "tow")`, while pure multi-bigram CJK compounds return `None`
-/// because overlapping bigrams already match longer CJK runs.
+/// `東京tow`) return `("東京", "tow")`.
 fn split_trailing_prefix(word: &str, text_end: usize) -> Option<(&str, &str)> {
     if word.as_ptr().addr() + word.len() != text_end {
         return None;
@@ -1101,7 +1101,7 @@ fn split_trailing_prefix(word: &str, text_end: usize) -> Option<(&str, &str)> {
         return None;
     }
     if tail.chars().next().is_some_and(is_cjk) {
-        return None;
+        return Some(("", word));
     }
     lowercase(tail).chars().nth(1).is_some().then(|| (&word[..word.len() - tail.len()], tail))
 }

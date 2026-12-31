@@ -5836,3 +5836,176 @@ fn cjk_pure_compound_prefer_exact_prefix_stays_live_under_suggest_spelling() {
         }
     });
 }
+
+#[test]
+fn cjk_prefix_last_term_trailing_cjk_compound_matches_rust_prefix_and_structured_prefix() {
+    use talonsearch_core::DefaultOperator;
+
+    let docs = [
+        doc(1, "Rust東京", "", "Rust東京 ガイド"),
+        doc(2, "Rust 東京", "", "Rust 東京 ガイド"),
+        doc(3, "東京都", "", "東京都 ガイド"),
+        doc(4, "東京 京都", "", "東京 京都 ガイド"),
+        doc(5, "京都", "", "京都 ガイド"),
+    ];
+    in_memory_and_saved("cjk_prefix_last_term_trailing_cjk", &docs, |engine| {
+        let ids_for = |req: &SearchRequest, label: &str| {
+            let mut from_search: Vec<u64> =
+                engine.search(req).unwrap().hits.into_iter().map(|h| h.id).collect();
+            from_search.sort_unstable();
+            let mut from_ids = Vec::new();
+            let mut reader = engine.search_ids(req, None).unwrap();
+            while reader.left() > 0 {
+                reader.read_numbers(&mut from_ids);
+            }
+            from_ids.sort_unstable();
+            assert_eq!(from_search, from_ids, "ranked vs ids {label}");
+            from_search
+        };
+
+        // `Rust東` with `prefix_last_term: true` matches `Rust東京` under both AND and OR
+        // (matching explicit `Rust東*`), while rejecting spaced `Rust 東京`.
+        let explicit_rust = ParsedSearchRequest {
+            query: "Rust東*".into(),
+            limit: 10,
+            ..ParsedSearchRequest::default()
+        }
+        .into_search_request(engine.mapper())
+        .unwrap();
+        let want_rust = ids_for(&explicit_rust, "Rust東*");
+        assert_eq!(want_rust, [1]);
+
+        for op in [DefaultOperator::And, DefaultOperator::Or] {
+            let plt_rust = ParsedSearchRequest {
+                query: "Rust東".into(),
+                default_operator: op,
+                prefix_last_term: true,
+                limit: 10,
+                ..ParsedSearchRequest::default()
+            }
+            .into_search_request(engine.mapper())
+            .unwrap();
+            assert_eq!(ids_for(&plt_rust, &format!("Rust東 {op:?}")), want_rust);
+        }
+
+        // `東京都` with `prefix_last_term: true` agrees with structured
+        // `Prefix { prefix: "東京都", prefer_exact: true }` on contiguous, separated, and partial
+        // docs under both AND and OR.
+        let structured_tokyo = SearchRequest {
+            query: QueryKind::Prefix {
+                prefix: "東京都".into(),
+                field_mask: FieldMask::All,
+                highlight: false,
+                prefer_exact: true,
+            },
+            limit: 10,
+            ..SearchRequest::default()
+        };
+        let want_tokyo = ids_for(&structured_tokyo, "structured Prefix 東京都");
+        assert_eq!(want_tokyo, [3]);
+
+        for op in [DefaultOperator::And, DefaultOperator::Or] {
+            let plt_tokyo = ParsedSearchRequest {
+                query: "東京都".into(),
+                default_operator: op,
+                prefix_last_term: true,
+                limit: 10,
+                ..ParsedSearchRequest::default()
+            }
+            .into_search_request(engine.mapper())
+            .unwrap();
+            assert_eq!(ids_for(&plt_tokyo, &format!("東京都 {op:?}")), want_tokyo);
+        }
+    });
+}
+
+#[test]
+fn cjk_demote_collapse_pair_preserves_compound_and_inside_combined_any() {
+    let docs = [doc(1, "Osaka", "", "Osaka guide"), doc(2, "東京", "", "東京 guide")];
+    in_memory_and_saved("cjk_collapse_pair_combined_any", &docs, |engine| {
+        let osaka = QueryKind::Terms {
+            terms: vec!["Osaka".into()],
+            require_all: false,
+            field_mask: FieldMask::All,
+            highlight: false,
+        };
+        let dead_prefix = QueryKind::Prefix {
+            prefix: "東京zzzz".into(),
+            field_mask: FieldMask::All,
+            highlight: false,
+            prefer_exact: true,
+        };
+
+        for any in [vec![osaka.clone(), dead_prefix.clone()], vec![dead_prefix, osaka]] {
+            for (allow_typos, suggest_spelling) in [(false, false), (true, false), (false, true)] {
+                let req = SearchRequest {
+                    query: QueryKind::Combined {
+                        all: Vec::new(),
+                        any: any.clone(),
+                        none: Vec::new(),
+                        prefer: Vec::new(),
+                        highlight: false,
+                    },
+                    allow_typos,
+                    suggest_spelling,
+                    limit: 10,
+                    ..SearchRequest::default()
+                };
+                let mut from_search: Vec<u64> =
+                    engine.search(&req).unwrap().hits.into_iter().map(|h| h.id).collect();
+                from_search.sort_unstable();
+                assert_eq!(
+                    from_search,
+                    [1],
+                    "search allow_typos={allow_typos} suggest_spelling={suggest_spelling}"
+                );
+
+                let mut from_ids = Vec::new();
+                let mut reader = engine.search_ids(&req, None).unwrap();
+                while reader.left() > 0 {
+                    reader.read_numbers(&mut from_ids);
+                }
+                from_ids.sort_unstable();
+                assert_eq!(
+                    from_ids,
+                    [1],
+                    "ids allow_typos={allow_typos} suggest_spelling={suggest_spelling}"
+                );
+            }
+        }
+    });
+}
+
+#[test]
+fn cjk_did_you_mean_replaces_misspelled_latin_inside_mixed_script_compound() {
+    use talonsearch_core::DefaultOperator;
+
+    let mut docs = Vec::new();
+    for id in 1..=5u64 {
+        docs.push(doc(
+            id,
+            &format!("東京attendance guide {id}"),
+            "",
+            &format!("東京attendance policy {id}"),
+        ));
+    }
+    in_memory_and_saved("cjk_did_you_mean_mixed", &docs, |engine| {
+        for (query, want) in [
+            ("東京atendance", "東京attendance"),
+            ("東京atendance, guide!", "東京attendance, guide!"),
+            ("atendance東京!", "attendance東京!"),
+        ] {
+            let req = ParsedSearchRequest {
+                query: query.into(),
+                default_operator: DefaultOperator::And,
+                suggest_spelling: true,
+                limit: 10,
+                ..ParsedSearchRequest::default()
+            }
+            .into_search_request(engine.mapper())
+            .unwrap();
+            let resp = engine.search(&req).unwrap();
+            assert_eq!(resp.did_you_mean.as_deref(), Some(want), "did_you_mean for `{query}`");
+        }
+    });
+}

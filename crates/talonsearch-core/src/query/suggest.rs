@@ -2,7 +2,7 @@
 
 use super::correct::{corrections, is_of};
 use super::Part;
-use crate::analyzer::lowercase;
+use crate::analyzer::{is_cjk_compound, lowercase, words_grouped_cjk};
 use crate::combined::text_of;
 use crate::doc::{QueryKind, SearchRequest};
 use crate::mapping::DocMapper;
@@ -31,13 +31,26 @@ pub(super) fn did_you_mean(
         return Ok(None);
     }
     let mut text = typed.clone().into_owned();
+    let mut replaced = false;
+    let base = typed.as_ptr().addr();
+    let mut replace_span = |span: &str| {
+        if let Some(c) = corrected.iter().find(|c| is_of(c, span)) {
+            let start = span.as_ptr().addr() - base;
+            text.replace_range(start..start + span.len(), &c.taken_for);
+            replaced = true;
+        }
+    };
     for word in read.words.into_iter().rev() {
-        if let Some(c) = corrected.iter().find(|c| is_of(c, word)) {
-            let start = word.as_ptr().addr() - typed.as_ptr().addr();
-            text.replace_range(start..start + word.len(), &c.taken_for);
+        if is_cjk_compound(word) {
+            let pieces: Vec<&str> = words_grouped_cjk(word).collect();
+            for piece in pieces.into_iter().rev() {
+                replace_span(piece);
+            }
+        } else {
+            replace_span(word);
         }
     }
-    Ok(Some(text))
+    Ok((replaced && text != *typed).then_some(text))
 }
 
 fn is_same_list(asked: &QueryKind, read: &QueryKind) -> bool {
