@@ -2,7 +2,8 @@
   "base": "e2d266035673fc0eaa3e2e97a07c206b2dd8336a",
   "accepted": {
     "v0.1.0": {
-      "disk:corpus": 12
+      "disk:corpus": 12,
+      "memory:merge of all": 8
     }
   }
 }
