@@ -39,13 +39,25 @@ case "$repeats" in
     ;;
 esac
 
-# CI runners have 4 CPUs; pinning reproduces their scheduling pressure. Unpinned elsewhere.
+# CI runners have 4 CPUs; pinning reproduces their scheduling pressure. Unpinned when
+# CPUs 0-3 are not all available to this process (probe first: a cpuset-restricted or
+# smaller host fails the pin, and the gate must still run).
 pin=()
-if command -v taskset >/dev/null 2>&1; then
+if command -v taskset >/dev/null 2>&1 && taskset -c 0-3 true >/dev/null 2>&1; then
   pin=(taskset -c 0-3)
 else
-  echo "SKIPPED: taskset not found, running unpinned" >&2
+  echo "SKIPPED: cannot pin to CPUs 0-3, running unpinned" >&2
 fi
+
+# Bash 3.2 (macOS) treats expanding an empty array under `set -u` as unbound, so the pin
+# goes through this wrapper instead of `"${pin[@]}"` at every call site.
+run_pinned() {
+  if ((${#pin[@]})); then
+    "${pin[@]}" "$@"
+  else
+    "$@"
+  fi
+}
 
 # The scavenger list from .github/workflows/ci.yml, at --retries 0 so a flake fails here
 # instead of being masked by a retry.
@@ -53,8 +65,8 @@ scavenger='test(/(^|::)(a_minimal_purge_size_does_not_keep_free_memory|what_is_f
 
 run_scavenger() {
   if command -v cargo-nextest >/dev/null 2>&1; then
-    env CARGO_PROFILE_DEV_OPT_LEVEL=1 CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="" \
-      "${pin[@]}" "$CARGO_BIN" nextest run --locked \
+    run_pinned env CARGO_PROFILE_DEV_OPT_LEVEL=1 CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="" \
+      "$CARGO_BIN" nextest run --locked \
       --manifest-path crates/bun-malloc/Cargo.toml --target-dir target/bun-malloc \
       --test-threads 1 --retries 0 -E "$scavenger"
   else
@@ -65,10 +77,10 @@ run_scavenger() {
       what_is_freed_in_a_swept_orphan_is_given_back \
       what_is_freed_in_the_swept_pages_of_a_sleeping_thread_is_given_back \
       the_scavenger_does_that_for_a_parked_thread; do
-      env CARGO_PROFILE_DEV_OPT_LEVEL=1 CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="" \
-        "${pin[@]}" "$CARGO_BIN" test --locked \
+      run_pinned env CARGO_PROFILE_DEV_OPT_LEVEL=1 CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="" \
+        "$CARGO_BIN" test --locked \
         --manifest-path crates/bun-malloc/Cargo.toml --target-dir target/bun-malloc \
-        --test-threads 1 -- "$name"
+        -- --test-threads 1 "$name"
     done
   fi
 }
@@ -77,8 +89,8 @@ for round in $(seq 1 "$repeats"); do
   echo "round $round/$repeats: bun-malloc scavenger suite"
   run_scavenger
   echo "round $round/$repeats: completion looks test"
-  env CARGO_PROFILE_DEV_OPT_LEVEL=1 \
-    "${pin[@]}" "$CARGO_BIN" test -p talonsearch-core --lib --locked \
+  run_pinned env CARGO_PROFILE_DEV_OPT_LEVEL=1 \
+    "$CARGO_BIN" test -p talonsearch-core --lib --locked \
     -- query::stop_tests::a_completion_of_very_many_words_has_looks_in_it --exact
 done
 echo "flaky stress: $repeats rounds passed"
