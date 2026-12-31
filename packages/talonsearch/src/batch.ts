@@ -201,6 +201,7 @@ function captureSearchValue(
   call: string,
   allowToJson: boolean,
   isBranchObject: boolean,
+  insideBranch: boolean,
   allowUndefinedOmit: boolean,
 ): CapturedValue {
   if (depth > MAX_CAPTURE_DEPTH) {
@@ -258,6 +259,7 @@ function captureSearchValue(
           call,
           false,
           isBranchObject,
+          insideBranch,
           allowUndefinedOmit,
         );
       }
@@ -266,13 +268,14 @@ function captureSearchValue(
       const arr: unknown[] = new Array(val.length);
       for (let i = 0; i < val.length; i++) {
         // Object elements inside an array are combinator branches (`any`/`all`), so undefined
-        // keys inside them must never be silently omitted.
+        // anywhere inside them (including nested range/operator bounds) must never be omitted.
         const captured = captureSearchValue(
           val[i],
           String(i),
           fieldName,
           depth + 1,
           call,
+          true,
           true,
           true,
           false,
@@ -293,27 +296,31 @@ function captureSearchValue(
         call,
         false,
         false,
+        insideBranch,
         allowUndefinedOmit,
       );
     }
     checkPlain(call, val, "`filter`");
     const keys = Object.keys(val);
     const copy = Object.create(null) as Record<string, unknown>;
+    const childInsideBranch = insideBranch || isBranchObject;
     for (const childKey of keys) {
       const childVal = (val as Record<string, unknown>)[childKey];
+      const childField = isBranchObject ? childKey : fieldName;
       const captured = captureSearchValue(
         childVal,
         childKey,
-        isBranchObject ? childKey : fieldName,
+        childField,
         depth + 1,
         call,
         true,
         false,
-        !isBranchObject,
+        childInsideBranch,
+        !childInsideBranch,
       );
       if (captured.kind === "unset") {
-        if (isBranchObject) {
-          throw new TypeError(noFilterValue(childKey));
+        if (childInsideBranch) {
+          throw new TypeError(noFilterValue(childField));
         }
         continue;
       }
@@ -337,7 +344,7 @@ export function captureSearchFilter(
   const unset: string[] = [];
   for (const name of Object.keys(filter as Record<string, unknown>)) {
     const raw = (filter as Record<string, unknown>)[name];
-    const captured = captureSearchValue(raw, name, name, 0, call, true, false, true);
+    const captured = captureSearchValue(raw, name, name, 0, call, true, false, false, true);
     if (captured.kind === "unset") {
       unset.push(name);
     } else {

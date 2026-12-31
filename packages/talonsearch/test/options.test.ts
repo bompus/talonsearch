@@ -568,4 +568,30 @@ test("array toJSON serializers, getter-backed toJSON, and structured msearch fil
   const nullFilterReq = { query: matchAll, filter: null } as unknown as { query: typeof matchAll };
   expect(() => index.searchStructured(nullFilterReq)).toThrow();
   expect(() => index.msearch([nullFilterReq])).toThrow();
+
+  // 4. Undefined range/operator bounds inside any/all branches are rejected before dispatch so a
+  //    branch cannot silently widen `{ price: { min: undefined, max: 5 } }` into `{ price: { max: 5 } }`.
+  let branchFetchCalls = 0;
+  const branchClient = new TalonHttpClient({
+    fetch: (() => {
+      branchFetchCalls++;
+      return Promise.reject(new Error("fetch must not be called"));
+    }) as unknown as typeof fetch,
+  });
+  for (const badFilter of [
+    { any: [{ price: { min: undefined, max: 5 } }] },
+    { all: [{ price: { min: undefined, max: 5 } }] },
+    { any: [{ price: { min: { toJSON: () => undefined }, max: 5 } }] },
+  ] as unknown as Filter[]) {
+    expect(() => index.search("backpack", { filter: badFilter })).toThrow(
+      "filter `price` has no value",
+    );
+    expect(() => index.search("backpack", { filter: badFilter, limit: 257 })).toThrow(
+      "filter `price` has no value",
+    );
+    await expect(branchClient.search("docs", "backpack", { filter: badFilter })).rejects.toThrow(
+      "filter `price` has no value",
+    );
+  }
+  expect(branchFetchCalls).toBe(0);
 });
