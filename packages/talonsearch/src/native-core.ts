@@ -2,9 +2,11 @@ import { existsSync } from "node:fs";
 import path from "node:path";
 import {
   assertDocId,
-  captureSearchFilter,
   fieldWith,
   MAX_BATCH_DOCS,
+  preparedCommand,
+  prepareSearchCall,
+  type PreparedSearch,
   searchBody,
   snapshotOptions,
   syncFilter,
@@ -468,37 +470,20 @@ export class TalonNativeIndexBase<
     return this.fastResponse(this.fastSearch(query, limit, flags, customer, filter));
   }
 
-  private runPreparedSearch(
-    query: string,
-    snap: Record<string, unknown>,
-    captured: { filter: Record<string, unknown>; unset: string[] } | undefined,
-  ): SearchResponse<D, Id> {
+  private runPreparedSearch(query: string, prepared: PreparedSearch): SearchResponse<D, Id> {
     if (!this.handle) {
       throw new Error("TalonNativeIndex handle is closed");
     }
     if (query.includes("\0")) {
       throw new RangeError("query must not contain NUL bytes");
     }
-    const found = this.searchFast(query, snap, captured);
+    const found = this.searchFast(query, prepared.snap, prepared.captured);
     if (found) {
       return found;
     }
     // `null` is the same as none.
-    const body = Object.create(null) as Record<string, unknown>;
-    body["op"] = "search";
-    body["q"] = query;
-    for (const [k, v] of Object.entries(snap)) {
-      if (v !== null && k !== "signal" && k !== "filter") {
-        body[k] = v;
-      }
-    }
-    if (captured) {
-      body["filter"] = captured.filter;
-      if (captured.unset.length > 0) {
-        body["unset_filters"] = captured.unset;
-      }
-    }
-    return this.exec(body).search as SearchResponse<D, Id>;
+    return this.exec(preparedCommand("search", prepared, { q: query }, true))
+      .search as SearchResponse<D, Id>;
   }
 
   search(query: string, opts: SimpleSearchOptions<L> = {}): SearchResponse<D, Id> {
@@ -509,13 +494,7 @@ export class TalonNativeIndexBase<
       throw new RangeError("query must not contain NUL bytes");
     }
     checkSearchOptions(opts);
-    const snap = snapshotOptions(opts);
-    const rawFilter = snap["filter"];
-    const captured =
-      rawFilter !== undefined && rawFilter !== null
-        ? captureSearchFilter("search", rawFilter)
-        : undefined;
-    return this.runPreparedSearch(query, snap, captured);
+    return this.runPreparedSearch(query, prepareSearchCall(opts, "search"));
   }
 
   searchStructured(request: SearchRequest<L>): SearchResponse<D, Id> {
@@ -530,33 +509,14 @@ export class TalonNativeIndexBase<
     // Validate and capture every item before running any search, reading each filter once.
     const prepared = requests.map((item) => {
       checkRequest(item);
-      const snap = snapshotOptions(item);
-      const rawFilter = snap["filter"];
-      const captured =
-        rawFilter !== undefined && rawFilter !== null
-          ? captureSearchFilter("search", rawFilter)
-          : undefined;
-      return { snap, captured };
+      return prepareSearchCall(item, "search");
     });
-    const results = prepared.map(({ snap, captured }) => {
-      if ("q" in snap && typeof snap["q"] === "string") {
-        const { q, ...opts } = snap;
-        return this.runPreparedSearch(q, opts, captured);
+    const results = prepared.map((item) => {
+      if ("q" in item.snap && typeof item.snap["q"] === "string") {
+        const { q, ...opts } = item.snap;
+        return this.runPreparedSearch(q, { snap: opts, captured: item.captured });
       }
-      const body = Object.create(null) as Record<string, unknown>;
-      body["op"] = "search";
-      for (const [k, v] of Object.entries(snap)) {
-        if (k !== "signal" && k !== "filter") {
-          body[k] = v;
-        }
-      }
-      if (captured) {
-        body["filter"] = captured.filter;
-        if (captured.unset.length > 0) {
-          body["unset_filters"] = captured.unset;
-        }
-      }
-      return this.exec(body).search as SearchResponse<D, Id>;
+      return this.exec(preparedCommand("search", item)).search as SearchResponse<D, Id>;
     });
     return { results };
   }
