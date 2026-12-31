@@ -184,7 +184,6 @@ type ScoreOne<'a> = dyn Fn(
 /// Runs a per-segment scorer either serially (for 1–3 segments, avoiding thread-pool overhead)
 /// or in parallel across Rayon threads (for 4+ segments, e.g. multi-million-doc wave indexes),
 /// which raise each other's [`Cutoff`] as they go.
-#[cfg(not(target_family = "wasm"))]
 #[expect(
     clippy::too_many_arguments,
     clippy::fn_params_excessive_bools,
@@ -290,7 +289,8 @@ fn run_segments_scored(
         (seg_total, seg_facets)
     };
 
-    let parallel = prefer_parallel && has_work_for_threads(segments);
+    let parallel =
+        !cfg!(target_family = "wasm") && prefer_parallel && has_work_for_threads(segments);
     #[cfg(test)]
     let parallel = FORCE_THREADS.get().unwrap_or(parallel);
     if let Some(r) = recorder {
@@ -313,6 +313,7 @@ fn run_segments_scored(
         }
     };
 
+    #[cfg(not(target_family = "wasm"))]
     if parallel {
         let best = SharedBest::new(fetch_limit);
         let per_seg: Vec<(Vec<InternalHit>, u64, Option<Box<FoundIn>>)> = segments
@@ -386,11 +387,7 @@ fn lookup_terms_across_segments(
         (0..num_segs).map(|_| Vec::with_capacity(stems.len())).collect();
     let mut total_df = 0u64;
     for st in stems {
-        #[cfg(target_family = "wasm")]
-        let gdf = l0.term_df(st);
-        #[cfg(not(target_family = "wasm"))]
         let mut gdf = l0.term_df(st);
-        #[cfg(not(target_family = "wasm"))]
         for (si, seg) in segments.iter().enumerate() {
             let found = seg.dict().lookup_term(st);
             if let Some((_, m)) = found {
@@ -478,14 +475,6 @@ fn customer_idfs_inner(
     found: impl Fn(usize, usize) -> Option<(u32, TermMeta)> + Sync,
 ) -> (Vec<f32>, Vec<bool>, u64) {
     let (mut all, mut dfs) = l0.customer_counts(customer, stems, clock);
-    #[cfg(target_family = "wasm")]
-    {
-        let _ = (segments, found, &mut all, &mut dfs);
-        let idfs = dfs.iter().map(|&df| idf(all, df.max(1))).collect();
-        let present = dfs.iter().map(|&df| df > 0).collect();
-        (idfs, present, 0)
-    }
-    #[cfg(not(target_family = "wasm"))]
     {
         let count = |(si, seg): (usize, &Arc<MmapSegment>)| {
             let (range, docs) = CustomerRange::of(seg, customer)?;
@@ -496,6 +485,9 @@ fn customer_idfs_inner(
             };
             Some((docs, (0..stems.len()).map(df).collect::<Vec<_>>()))
         };
+        #[cfg(target_family = "wasm")]
+        let counts: Vec<_> = segments.iter().enumerate().map(count).collect();
+        #[cfg(not(target_family = "wasm"))]
         let counts: Vec<_> = if segments.len() * stems.len() >= 32 {
             segments
                 .par_iter()
@@ -590,11 +582,6 @@ impl<'a> Part<'a> {
                 "`after` has no number of an index at its end, which a search of several indexes needs, as two can have the same ID; send the whole `next` of the page before"
             }));
         }
-        #[cfg(target_family = "wasm")]
-        {
-            Ok(())
-        }
-        #[cfg(not(target_family = "wasm"))]
         self.segments.iter().try_for_each(|s| {
             if req.need_facets || by_year {
                 s.check_roaring()?;
@@ -615,11 +602,6 @@ impl<'a> Part<'a> {
     /// Where a hit goes among those with equal scores. The documents of its segment from there up to the
     /// number that comes with it differ only in their ID.
     fn canonical_key(&self, h: &InternalHit) -> (CanonicalKey, u32) {
-        #[cfg(target_family = "wasm")]
-        {
-            (self.keys_in_memory(std::slice::from_ref(h))[0], 0)
-        }
-        #[cfg(not(target_family = "wasm"))]
         if h.seg_idx == usize::MAX {
             (self.keys_in_memory(std::slice::from_ref(h))[0], 0)
         } else {
@@ -842,7 +824,6 @@ fn execute_search_multi_inner(
 
     // Zero-allocation fast path for the hottest query shape: 1 segment, empty L0, 1 term, no
     // synonyms/highlights/docs/string IDs/offset/exclusions/field_weights/custom-sort/explain/profile (Q1/Q2/Q6/Q7).
-    #[cfg(not(target_family = "wasm"))]
     if single_clean
         && part.name.is_none()
         && !req.include_docs
@@ -968,18 +949,6 @@ fn next_page(
     for last in sorted.iter_mut().rev() {
         let part = &parts[last.index];
         let InternalHit { ext_id, seg_idx, internal_doc, .. } = last.hit;
-        #[cfg(target_family = "wasm")]
-        let id = {
-            let _ = seg_idx;
-            if !schema.fields.has_text_ids() {
-                Value::from(ext_id)
-            } else if let Some(key) = part.l0.key_at(internal_doc) {
-                key.into()
-            } else {
-                continue;
-            }
-        };
-        #[cfg(not(target_family = "wasm"))]
         let id = if !schema.fields.has_text_ids() {
             Value::from(ext_id)
         } else if let Some(seg) = part.segments.get(seg_idx) {
@@ -1097,8 +1066,6 @@ fn rank(
     recorder: Option<&Recorder>,
 ) -> Ranked {
     let Part { segments, tombstones, l0, l0_excluded, clock, .. } = part;
-    #[cfg(target_family = "wasm")]
-    let (segments, tombstones): (&[Arc<MmapSegment>], &[SegmentTombstones]) = (&[], &[]);
     // Scorers make room for this many hits, and a caller can ask for any number. More than all documents,
     // because writes go on: a batch can come in, and a replaced document is in two places for a moment.
     let most = documents(segments, l0) + 2 * HUGE_BATCH_DOCS;
@@ -1239,7 +1206,6 @@ fn rank(
                 && !use_general;
             let can_share_thr =
                 (!req.need_exact_total || single_unfiltered_all) && !need_facets && !custom_sort;
-            #[cfg(not(target_family = "wasm"))]
             {
                 let has_many_matches = || {
                     if let Some(matches) = customer_matches.filter(|_| req.need_exact_total) {
@@ -1561,7 +1527,6 @@ fn rank(
             let sort_by = effective_sort(req);
             let by_score = sort_by == SortBy::Relevance;
             let count_all = req.need_exact_total || need_facets || !by_score;
-            #[cfg(not(target_family = "wasm"))]
             run_segments_scored(
                 segments,
                 tombstones,
@@ -1639,7 +1604,6 @@ fn rank(
                     && !need_facets
                     && !custom_sort
                     && req.field_weights.is_none();
-                #[cfg(not(target_family = "wasm"))]
                 run_segments_scored(
                     segments,
                     tombstones,
@@ -1854,7 +1818,6 @@ fn rank(
         }
 
         QueryKind::MatchAll => {
-            #[cfg(not(target_family = "wasm"))]
             run_segments_scored(
                 segments,
                 tombstones,
@@ -2062,8 +2025,6 @@ fn read_hits(
     words: &SearchedWords,
 ) -> io::Result<Vec<SearchHit>> {
     let Part { segments, l0, clock, .. } = part;
-    #[cfg(target_family = "wasm")]
-    let segments: &[Arc<MmapSegment>] = &[];
     let SearchedWords { highlight_stems, pattern_stems, combined, .. } = words;
     let SearchedWords { highlight_mode, want_highlight, total_corpus_docs, .. } = *words;
     let mut hits: Vec<SearchHit> = page
@@ -2144,10 +2105,8 @@ fn read_hits(
             ticks.look();
             let h = &page[i];
             let include_doc = req.include_docs && req.only_doc.is_none_or(|id| id == h.ext_id);
-            #[cfg(not(target_family = "wasm"))]
             let seg = segments.get(h.seg_idx);
             // The marks alone need only part of a document on disk.
-            #[cfg(not(target_family = "wasm"))]
             if let (Some(seg), true, false) = (seg, want_marks, include_doc || req.explain) {
                 let marked = seg.with_stored_texts(h.internal_doc, |title, code, body, heading| {
                     marked(title, code, body, heading, h.body_pos)
@@ -2157,9 +2116,6 @@ fn read_hits(
             if !(want_marks || include_doc || req.explain) {
                 return Ok((Marked::default(), None, None));
             }
-            #[cfg(target_family = "wasm")]
-            let (doc, averages) = (l0.doc_at(h.internal_doc), l0.avgdl_at(h.internal_doc));
-            #[cfg(not(target_family = "wasm"))]
             let (doc, averages) = match seg {
                 Some(seg) => {
                     let m = &seg.meta;
@@ -2597,7 +2553,6 @@ fn execute_expanded_multi(
                         lists().map(|list| list.iter().map(|sm| u64::from(sm.meta.df)).sum()),
                     ) >= SPARE_MATCHES
             }));
-    #[cfg(not(target_family = "wasm"))]
     run_segments_scored(
         segments,
         tombstones,
@@ -2766,7 +2721,6 @@ fn execute_infix_and_multi(
         *out = std::mem::take(&mut e.stems);
     }
 
-    #[cfg(not(target_family = "wasm"))]
     run_segments_scored(
         segments,
         tombstones,

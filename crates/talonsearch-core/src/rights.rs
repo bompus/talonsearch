@@ -35,6 +35,9 @@ pub fn take_rights(new: &Path, old: &Path) -> io::Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) use unix::has_access_list;
+
 #[cfg(unix)]
 mod unix {
     use std::fs;
@@ -73,7 +76,7 @@ mod unix {
     /// than elsewhere. On Linux both are lists, which a new folder can get from the one around it. A mode of
     /// 0700 keeps all of them out as well.
     #[cfg(target_os = "linux")]
-    fn has_access_list(dir: &Path) -> io::Result<bool> {
+    pub(crate) fn has_access_list(dir: &Path) -> io::Result<bool> {
         use std::os::unix::ffi::OsStrExt;
         // Some file systems tell the mode as a list of its three parts, which lets nobody else in.
         const ONLY_THE_MODE: isize = 4 + 3 * 8;

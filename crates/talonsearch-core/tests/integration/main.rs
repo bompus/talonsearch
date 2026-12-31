@@ -6,6 +6,7 @@ mod dir;
 
 mod accents;
 mod both_ways;
+mod bundle;
 mod damaged;
 mod export;
 mod fold_tables;

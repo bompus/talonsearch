@@ -16,11 +16,10 @@
 use crate::mapping::xxh64;
 use crate::own::file::FILE as OWN_FIELDS;
 use crate::segment::SEGMENT_FILES;
-#[cfg(unix)]
+#[cfg(all(unix, not(target_family = "wasm")))]
 use memmap2::Advice;
+#[cfg(not(target_family = "wasm"))]
 use memmap2::Mmap;
-#[cfg(not(windows))]
-use memmap2::MmapMut;
 use rayon::prelude::*;
 use std::fmt;
 use std::fs::{self, File};
@@ -108,8 +107,16 @@ pub(crate) fn whole<T>(run: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
 /// The checksums of one file.
 struct Sums {
     /// `sums.bin`, and where in it those of the file are.
+    #[cfg(not(target_family = "wasm"))]
     recorded: Arc<Mmap>,
+    #[cfg(target_family = "wasm")]
+    recorded: Arc<[u8]>,
     pieces: Range<usize>,
+    /// Whole-file length and XXH64 checksum recorded in `sums.bin`.
+    #[cfg(not(target_family = "wasm"))]
+    whole_len: u64,
+    #[cfg(not(target_family = "wasm"))]
+    whole_sum: u64,
     /// A bit for each piece that is right.
     right: Vec<AtomicU64>,
 }
@@ -135,7 +142,10 @@ pub(crate) struct SegmentSums {
     /// `None` in a segment of an earlier version, which has no checksums.
     files: Option<Vec<Recorded>>,
     /// `sums.bin`, when there is one.
+    #[cfg(not(target_family = "wasm"))]
     recorded: Option<Arc<Mmap>>,
+    #[cfg(target_family = "wasm")]
+    recorded: Option<Arc<[u8]>>,
     segment: String,
     damaged: Arc<OnceLock<Damaged>>,
 }
@@ -177,56 +187,120 @@ fn said(
     why
 }
 
-/// Zero-overhead mmap wrapper: direct `Mmap` on Unix; `Option<Mmap>` on Windows where zero-length
-/// mappings fail with `InvalidInput`.
+#[cfg(not(target_family = "wasm"))]
+enum BackingOwner {
+    Mmap(Mmap),
+    Empty,
+    Bytes(#[expect(dead_code, reason = "keeps the slice backing alive for ptr/len")] Arc<[u8]>),
+}
+
+#[cfg(not(target_family = "wasm"))]
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<BackingOwner>();
+};
+
+/// Zero-overhead segment backing: caches the immutable `(ptr, len)` directly on native so hot
+/// reads (`Checked::slice`, `Checked::raw`, `Checked::number`) are completely branchless.
+#[cfg(not(target_family = "wasm"))]
 struct Backing {
-    #[cfg(not(windows))]
-    inner: Mmap,
-    #[cfg(windows)]
-    inner: Option<Mmap>,
+    ptr: *const u8,
+    len: usize,
+    owner: BackingOwner,
+}
+
+#[cfg(not(target_family = "wasm"))]
+#[expect(
+    unsafe_code,
+    reason = "Backing is immutable after construction and owns a Send + Sync Mmap or Arc<[u8]>"
+)]
+unsafe impl Send for Backing {}
+
+#[cfg(not(target_family = "wasm"))]
+#[expect(
+    unsafe_code,
+    reason = "Backing is immutable after construction and owns a Send + Sync Mmap or Arc<[u8]>"
+)]
+unsafe impl Sync for Backing {}
+
+#[cfg(target_family = "wasm")]
+struct Backing {
+    data: Arc<[u8]>,
+    range: Range<usize>,
 }
 
 impl Backing {
+    #[cfg(not(target_family = "wasm"))]
     fn map(file: &File) -> io::Result<Self> {
-        #[cfg(windows)]
         if file.metadata()?.len() == 0 {
-            return Ok(Self { inner: None });
+            return Ok(Self::empty());
         }
         #[expect(unsafe_code, reason = "read-only mmap of an immutable segment file")]
         let mmap = unsafe { Mmap::map(file)? };
-        #[cfg(not(windows))]
-        return Ok(Self { inner: mmap });
-        #[cfg(windows)]
-        return Ok(Self { inner: Some(mmap) });
+        let ptr = mmap.as_ptr();
+        let len = mmap.len();
+        Ok(Self { ptr, len, owner: BackingOwner::Mmap(mmap) })
     }
 
-    fn empty() -> io::Result<Self> {
-        #[cfg(not(windows))]
-        return Ok(Self { inner: MmapMut::map_anon(0)?.make_read_only()? });
-        #[cfg(windows)]
-        return Ok(Self { inner: None });
+    #[cfg(not(target_family = "wasm"))]
+    const fn empty() -> Self {
+        Self { ptr: (&[] as &[u8]).as_ptr(), len: 0, owner: BackingOwner::Empty }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn bytes(data: Arc<[u8]>, range: Range<usize>) -> Self {
+        let slice = &data[range];
+        let ptr = slice.as_ptr();
+        let len = slice.len();
+        Self { ptr, len, owner: BackingOwner::Bytes(data) }
+    }
+
+    #[cfg(target_family = "wasm")]
+    fn bytes(data: Arc<[u8]>, range: Range<usize>) -> Self {
+        let _ = &data[range.clone()];
+        Self { data, range }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    const fn is_immutable_bytes(&self) -> bool {
+        matches!(self.owner, BackingOwner::Bytes(_))
     }
 
     #[inline]
     fn as_slice(&self) -> &[u8] {
-        #[cfg(not(windows))]
-        return &self.inner;
-        #[cfg(windows)]
-        return self.inner.as_deref().unwrap_or(&[]);
+        #[cfg(not(target_family = "wasm"))]
+        {
+            #[expect(
+                unsafe_code,
+                reason = "ptr/len point into the immutable Mmap or Arc<[u8]> held by self.owner"
+            )]
+            unsafe {
+                std::slice::from_raw_parts(self.ptr, self.len)
+            }
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            &self.data[self.range.clone()]
+        }
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_family = "wasm")))]
     fn advise_random(&self) {
-        let _ = self.inner.advise(Advice::Random);
+        if let BackingOwner::Mmap(mmap) = &self.owner {
+            let _ = mmap.advise(Advice::Random);
+        }
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_family = "wasm")))]
     fn advise_will_need(&self, from: usize, len: usize) {
-        let _ = self.inner.advise_range(Advice::WillNeed, from, len);
+        if let BackingOwner::Mmap(mmap) = &self.owner {
+            let _ = mmap.advise_range(Advice::WillNeed, from, len);
+        }
     }
 }
 
 /// Maps `file` when non-empty; Windows rejects mapping a zero-length file with `InvalidInput`.
+#[cfg(not(target_family = "wasm"))]
 fn map_non_empty(file: &File) -> io::Result<Option<Mmap>> {
     if file.metadata()?.len() == 0 {
         return Ok(None);
@@ -247,6 +321,7 @@ impl SegmentSums {
         Self { files: None, recorded: None, segment, damaged: Arc::default() }
     }
 
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn open(dir: &Path) -> io::Result<Self> {
         let mut sums = Self::unknown(dir);
         match crate::own_file::open_read_regular(&dir.join(SUMS)) {
@@ -261,6 +336,11 @@ impl SegmentSums {
             Err(e) => return Err(e),
         }
         Ok(sums)
+    }
+
+    #[cfg(target_family = "wasm")]
+    pub(crate) fn open(_dir: &Path) -> io::Result<Self> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "disk segments are unavailable in wasm"))
     }
 
     /// The error of a file that cannot be read, with its name and what to do.
@@ -280,6 +360,7 @@ impl SegmentSums {
 
     /// Opens a file of the segment. One that is missing or has a wrong length opens too if a merge makes it again without
     /// reading it, and then every read of it fails. So does `docstore.bin`, whose blocks fail one by one.
+    #[cfg(not(target_family = "wasm"))]
     pub(crate) fn file(&self, dir: &Path, name: &'static str) -> io::Result<Checked> {
         let at = SEGMENT_FILES.iter().position(|&n| n == name);
         let known = self.files.as_ref().and_then(|files| files.get(at?));
@@ -295,7 +376,7 @@ impl SegmentSums {
                     return Err(why.into());
                 }
                 missing = Some(why);
-                Backing::empty()?
+                Backing::empty()
             }
             Err(e) => return Err(io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
         };
@@ -305,6 +386,8 @@ impl SegmentSums {
                 Sums {
                     recorded: Arc::clone(recorded),
                     pieces: known.pieces.clone(),
+                    whole_len: known.len,
+                    whole_sum: known.whole,
                     right: (0..count.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
                 }
             }),
@@ -325,6 +408,11 @@ impl SegmentSums {
             }
         }
         Ok(file)
+    }
+
+    #[cfg(target_family = "wasm")]
+    pub(crate) fn file(&self, _dir: &Path, _name: &'static str) -> io::Result<Checked> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "disk segments are unavailable in wasm"))
     }
 
     /// The files of the segment that no document is read from, to look for damage in them. None without
@@ -425,6 +513,7 @@ fn parse(bytes: &[u8]) -> Option<Vec<Recorded>> {
 
 /// Writes `sums.bin` for the other files of a segment, which are complete. `blocks` are the checksums of
 /// those in `docstore.bin`.
+#[cfg(not(target_family = "wasm"))]
 pub(crate) fn write_sums(dir: &Path, blocks: &[u32]) -> io::Result<()> {
     let of_file = |name: &&str| -> io::Result<Option<Vec<u8>>> {
         if **name == *SUMS {
@@ -467,6 +556,11 @@ pub(crate) fn write_sums(dir: &Path, blocks: &[u32]) -> io::Result<()> {
     fs::write(dir.join(SUMS), out)
 }
 
+#[cfg(target_family = "wasm")]
+pub(crate) fn write_sums(_dir: &Path, _blocks: &[u32]) -> io::Result<()> {
+    Err(io::Error::new(io::ErrorKind::Unsupported, "disk segments are unavailable in wasm"))
+}
+
 /// A file of a segment in memory. Every read checks the pieces that no read before it has checked.
 pub(crate) struct Checked {
     mmap: Backing,
@@ -485,6 +579,17 @@ impl fmt::Debug for Checked {
 }
 
 impl Checked {
+    /// A file backed directly by a verified slice of an immutable in-memory buffer (e.g. a bundle).
+    pub(crate) fn from_bytes(
+        data: Arc<[u8]>,
+        range: Range<usize>,
+        segment: String,
+        name: &'static str,
+        damaged: Arc<OnceLock<Damaged>>,
+    ) -> Self {
+        Self { mmap: Backing::bytes(data, range), sums: None, segment, name, damaged, broken: None }
+    }
+
     /// A file without checksums.
     #[cfg(test)]
     pub(crate) fn unchecked(path: &Path) -> io::Result<Self> {
@@ -510,7 +615,7 @@ impl Checked {
         self.bytes().is_empty()
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_family = "wasm")))]
     pub(crate) fn advise_random(&self) {
         self.mmap.advise_random();
     }
@@ -596,6 +701,31 @@ impl Checked {
         self.bytes()
     }
 
+    /// Copies the file's current bytes and freshly verifies the copied bytes against the whole-file
+    /// length and XXH64 checksum recorded in `sums.bin`, ignoring cached piece bits and covering
+    /// full `docstore.bin` payloads (including `OneByOne` blocks).
+    ///
+    /// Immutable in-memory bundle slices (`Checked::from_bytes`) already passed per-entry CRC-32
+    /// verification on load and cannot be mutated externally, so their bytes are returned directly.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn copy_verified(&self) -> Result<Vec<u8>, Damaged> {
+        if let Some(why) = &self.broken {
+            return Err(why.clone());
+        }
+        if self.mmap.is_immutable_bytes() {
+            return Ok(self.bytes().to_vec());
+        }
+        let Some(sums) = &self.sums else {
+            return Err(self.why("it has no recorded checksum"));
+        };
+        let copy = self.bytes().to_vec();
+        let actual_sum = whole_sum(copy.chunks(BLOCK).map(xxh64));
+        if (copy.len() as u64, actual_sum) != (sums.whole_len, sums.whole_sum) {
+            return Err(self.why("it is not as it was written"));
+        }
+        Ok(copy)
+    }
+
     /// Whether the `nth` block of `docstore.bin` is as it was written. `bytes` are what its checksum is of.
     pub(crate) fn is_right_block(&self, nth: usize, bytes: &[u8]) -> bool {
         let Some(sums) = &self.sums else { return true };
@@ -618,7 +748,7 @@ impl Checked {
         let Some(first) = pieces.clone().find(|&piece| !is_right(piece)) else {
             return Ok(());
         };
-        #[cfg(unix)]
+        #[cfg(all(unix, not(target_family = "wasm")))]
         {
             // The file is opened for reads in random places, which would wait for each page.
             let from = first * PIECE;

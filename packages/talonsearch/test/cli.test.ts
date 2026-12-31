@@ -779,6 +779,7 @@ describe("talonsearch command", () => {
       check: [],
       import: ["--replace", "--allow-empty"],
       export: ["--force"],
+      bundle: ["--force", "--out"],
       sync: ["--rebuild", "--allow-empty"],
       serve: [],
       search: ["--limit", "--request"],
@@ -827,6 +828,38 @@ describe("talonsearch command", () => {
       expect(results["ids"]).toBe("1\n2\n");
     }
   });
+
+  test.skipIf(process.platform === "win32")(
+    "bundle --force preserves 0600 permissions under umask 022",
+    () => {
+      const dir = project("bundle-perms", { indexes: { docs: {} } });
+      fs.writeFileSync(path.join(dir, "docs.jsonl"), '{"id":1,"title":"Secret draft"}\n');
+      expect(run(dir, ["import", "docs", "docs.jsonl"]).code).toBe(0);
+
+      const restricted = path.join(dir, "restricted.tsb");
+      fs.writeFileSync(restricted, "old", { mode: 0o600 });
+      fs.chmodSync(restricted, 0o600);
+      expect(fs.statSync(restricted).mode & 0o777).toBe(0o600);
+
+      const fresh = path.join(dir, "fresh.tsb");
+      const env = { ...process.env, DATABASE_URL: "" };
+      const r1 = spawnSync(
+        "sh",
+        ["-c", 'umask 022 && "$1" bundle docs "$2" --force', "_", BIN, restricted],
+        { cwd: dir, encoding: "utf8", env },
+      );
+      expect(r1.status, r1.stderr).toBe(0);
+      expect(fs.statSync(restricted).mode & 0o777).toBe(0o600);
+
+      const r2 = spawnSync("sh", ["-c", 'umask 022 && "$1" bundle docs "$2"', "_", BIN, fresh], {
+        cwd: dir,
+        encoding: "utf8",
+        env,
+      });
+      expect(r2.status, r2.stderr).toBe(0);
+      expect(fs.statSync(fresh).mode & 0o777).toBe(0o644);
+    },
+  );
 });
 
 const OLD_INDEX = path.resolve(

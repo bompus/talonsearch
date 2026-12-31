@@ -809,6 +809,7 @@ impl EngineCore {
 
     /// Drops an open sync without deleting anything. Documents already sent stay written.
     pub fn sync_abort(&self, token: &str) -> io::Result<()> {
+        self.ensure_writable()?;
         // Waits for a commit in progress, which then leaves nothing to abort.
         let _w = self.write_lock.lock();
         let mut session = self.sync.lock();

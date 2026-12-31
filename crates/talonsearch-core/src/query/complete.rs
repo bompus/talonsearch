@@ -493,7 +493,6 @@ pub(crate) fn complete<'a>(
     filter: &FilterSpec,
     limit: usize,
 ) -> io::Result<Vec<String>> {
-    #[cfg(not(target_family = "wasm"))]
     parts.iter().flat_map(|p| p.segments).try_for_each(|s| s.check_filter(filter))?;
     let Some(clock) = parts.first().map(|p| p.clock) else { return Ok(Vec::new()) };
     if q.len() > MAX_QUERY_BYTES {
@@ -553,14 +552,9 @@ pub(crate) fn complete<'a>(
     crate::sort::unstable(&mut short);
     short.dedup();
 
-    #[cfg(target_family = "wasm")]
-    let want = MOST_NAMED;
-    #[cfg(not(target_family = "wasm"))]
-    let mut want = limit * 2;
-    #[cfg(target_family = "wasm")]
-    let (mut segments, mut named, many): (Vec<Words<'_>>, Vec<Vec<Found>>, bool) =
-        (Vec::new(), Vec::new(), false);
-    #[cfg(not(target_family = "wasm"))]
+    let has_segments = parts.iter().any(|p| !p.segments.is_empty());
+    let mut want =
+        if cfg!(target_family = "wasm") && !has_segments { MOST_NAMED } else { limit * 2 };
     let (mut segments, mut named, many): (Vec<Words<'_>>, Vec<Vec<Found>>, bool) = {
         let segments: Vec<_> = parts
             .iter()
@@ -584,11 +578,20 @@ pub(crate) fn complete<'a>(
                 let named = words.name(want);
                 (words, named)
             };
-        let many = has_work_for_threads(segments.iter().map(|(_, seg, _)| *seg));
-        let (segments, named) = if many {
-            segments.par_iter().map(|x| clock.thread(|| start(x))).unzip()
-        } else {
-            segments.iter().map(start).unzip()
+        #[cfg(target_family = "wasm")]
+        let (segments, named, many) = {
+            let (segments, named) = segments.iter().map(start).unzip();
+            (segments, named, false)
+        };
+        #[cfg(not(target_family = "wasm"))]
+        let (segments, named, many) = {
+            let many = has_work_for_threads(segments.iter().map(|(_, seg, _)| *seg));
+            let (segments, named) = if many {
+                segments.par_iter().map(|x| clock.thread(|| start(x))).unzip()
+            } else {
+                segments.iter().map(start).unzip()
+            };
+            (segments, named, many)
         };
         (segments, named, many)
     };
@@ -667,7 +670,6 @@ pub(crate) fn complete<'a>(
             }
         }
         debug_assert!(counts <= MOST_COUNTS);
-        #[cfg(not(target_family = "wasm"))]
         {
             let count = |(stem, known, left): &mut (&String, &mut Known, Vec<usize>)| {
                 let ticks = Ticks::new(clock);
@@ -678,6 +680,9 @@ pub(crate) fn complete<'a>(
                     known.add(n, places);
                 }
             };
+            #[cfg(target_family = "wasm")]
+            ask.iter_mut().for_each(count);
+            #[cfg(not(target_family = "wasm"))]
             if ask.iter().map(|(_, _, left)| left.len()).sum::<usize>() >= PARALLEL_COUNTS {
                 ask.par_iter_mut().for_each(|x| clock.thread(|| count(x)));
             } else {
@@ -710,12 +715,6 @@ pub(crate) fn complete<'a>(
                 }
                 let ticks = Ticks::new(clock);
                 ticks.look();
-                #[cfg(target_family = "wasm")]
-                let doc = {
-                    let _ = segment;
-                    parts[index].l0.doc_at(doc)
-                };
-                #[cfg(not(target_family = "wasm"))]
                 let doc = match parts[index].segments.get(segment) {
                     Some(segment) => Some(segment.get_doc_by_internal_id(doc)?),
                     None => parts[index].l0.doc_at(doc),
@@ -740,15 +739,15 @@ pub(crate) fn complete<'a>(
         if last || out.len() == limit {
             return Ok(out);
         }
+        want = (want * 4).min(MOST_NAMED);
+        let name = |words: &mut Words<'_>| words.name(want);
         #[cfg(target_family = "wasm")]
         {
-            let _ = (want, many, &mut segments);
-            return Ok(out);
+            let _ = many;
+            named = segments.iter_mut().map(name).collect();
         }
         #[cfg(not(target_family = "wasm"))]
         {
-            want = (want * 4).min(MOST_NAMED);
-            let name = |words: &mut Words<'_>| words.name(want);
             named = if many {
                 segments.par_iter_mut().map(|x| clock.thread(|| name(x))).collect()
             } else {

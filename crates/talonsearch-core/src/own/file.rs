@@ -407,6 +407,11 @@ pub(crate) struct OwnFile {
 }
 
 impl OwnFile {
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) const fn file(&self) -> &Checked {
+        &self.file
+    }
+
     pub(crate) fn open(file: Checked, fields: usize, docs: u32) -> Result<Self, Damaged> {
         let head = file.try_slice(0, HEAD)?;
         let number = |at: usize| u32::from_le_bytes(head[at..at + 4].try_into().unwrap());

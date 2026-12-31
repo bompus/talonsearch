@@ -230,7 +230,6 @@ pub(super) fn read_scores(
 /// The first documents of one segment or of one table in memory. They are few numbers, and their texts are
 /// read once it is their turn.
 enum List<'a> {
-    #[cfg(not(target_family = "wasm"))]
     Segment(SegmentOrder<'a>, usize, std::vec::IntoIter<u32>),
     /// The slots. No list keeps the lock of its memory, because a search that waits for a second one while it
     /// has the first can stop two writers and itself for ever.
@@ -240,7 +239,6 @@ enum List<'a> {
 impl List<'_> {
     fn next(&mut self) -> Option<(InternalHit, Vec<SortValue>)> {
         match self {
-            #[cfg(not(target_family = "wasm"))]
             Self::Segment(in_order, at, docs) => {
                 let doc = docs.next()?;
                 Some((hit(in_order.seg.external_id(doc), *at, doc), in_order.values(doc)))
@@ -297,9 +295,6 @@ impl Eq for Head<'_> {}
 /// The first `count` hits. Only the last has values.
 fn first(parts: &[Part<'_>], found: &[Matched], order: Order<'_>, count: usize) -> Vec<SortedHit> {
     let Some(clock) = parts.first().map(|part| part.clock) else { return Vec::new() };
-    #[cfg(target_family = "wasm")]
-    let mut lists: Vec<(usize, List<'_>)> = Vec::new();
-    #[cfg(not(target_family = "wasm"))]
     let mut lists: Vec<(usize, List<'_>)> = {
         let of_segment = |(index, at, docs): (usize, usize, &RoaringBitmap)| {
             let seg = &parts[index].segments[at];
@@ -314,12 +309,19 @@ fn first(parts: &[Part<'_>], found: &[Matched], order: Order<'_>, count: usize) 
             .flat_map(|(index, m)| m.segments.iter().map(move |(at, docs)| (index, *at, docs)))
             .filter(|(.., docs)| !docs.is_empty())
             .collect();
-        let docs: u64 = segments.iter().map(|(.., docs)| docs.len()).sum();
-        if docs < PARALLEL_DOCS {
+        #[cfg(target_family = "wasm")]
+        {
             segments.into_iter().filter_map(of_segment).collect()
-        } else {
-            let of_segment = |segment| clock.thread(|| of_segment(segment));
-            segments.into_par_iter().filter_map(of_segment).collect()
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let docs: u64 = segments.iter().map(|(.., docs)| docs.len()).sum();
+            if docs < PARALLEL_DOCS {
+                segments.into_iter().filter_map(of_segment).collect()
+            } else {
+                let of_segment = |segment| clock.thread(|| of_segment(segment));
+                segments.into_par_iter().filter_map(of_segment).collect()
+            }
         }
     };
     let after = order.values_after();
@@ -411,7 +413,7 @@ fn order_equal_ones(
             let rank = |hit: &SortedHit| ranked.get(&place(hit.index, &hit.hit));
             let mut order: Vec<(u64, u64)> =
                 same.iter().map(|hit| rank(hit).map_or(0, |&at| at as u64 + 1)).zip(0..).collect();
-            order.sort_unstable();
+            crate::sort::unstable(&mut order);
             for at in 0..same.len() {
                 // Where the hit is that belongs here, which earlier ones may have moved.
                 let mut from = order[at].1 as usize;
@@ -427,7 +429,6 @@ fn order_equal_ones(
         let mut only = only_none(parts);
         for (index, ((part, matched), only)) in parts.iter().zip(found).zip(&mut only).enumerate() {
             let order = Order { index, ..order };
-            #[cfg(not(target_family = "wasm"))]
             for (at, docs) in &matched.segments {
                 if let Some(in_order) = SegmentOrder::new(&part.segments[*at], order, part.clock) {
                     only.segments[*at] = in_order.equal(&values, docs);
@@ -451,13 +452,6 @@ pub(super) fn read_values(last: &mut SortedHit, part: &Part<'_>, req: &SearchReq
         return;
     }
     let (order, doc) = (order_of(req), last.hit.internal_doc);
-    #[cfg(target_family = "wasm")]
-    let read = {
-        let tables = part.l0.read();
-        let found = tables.at(doc);
-        found.map(|(table, place)| values_in(&table.own, order, place as u32))
-    };
-    #[cfg(not(target_family = "wasm"))]
     let read = if let Some(seg) = part.segments.get(last.hit.seg_idx) {
         SegmentOrder::new(seg, order, part.clock).map(|own| own.values(doc))
     } else {

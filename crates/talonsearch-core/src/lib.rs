@@ -40,6 +40,7 @@ pub mod analyzer;
 mod answer;
 mod block_zstd;
 mod body;
+pub mod bundle;
 mod checked;
 mod clock;
 pub mod codec;
@@ -132,6 +133,7 @@ pub use crate::answer::write_answer;
 #[cfg(not(target_family = "wasm"))]
 pub use crate::block_zstd::frames::{unpack_frames, FramePacker};
 pub use crate::body::{CompleteBody, SearchBody};
+pub use crate::bundle::BundleStats;
 pub use crate::checked::is_damaged;
 pub use crate::clock::{
     is_answer_too_large, is_search_timeout, is_search_too_large, Deadline,
@@ -250,6 +252,9 @@ struct EngineManifest {
     /// Only of an index with text IDs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     id_key: Option<IdKey>,
+    /// `true` for the internal `<index>/private` companion view of an index with `private` fields.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    private_companion: bool,
 }
 
 impl EngineManifest {
@@ -637,6 +642,8 @@ pub struct EngineCore {
     _writer_flock: Option<File>,
     shm_writer: Option<ShmWriter>,
     shm_reader: Option<ShmReader>,
+    read_only_bundle: bool,
+    is_private_companion: bool,
     maintenance: Maintenance,
     /// The manifest on disk is newer than the snapshot in memory, because the step after it failed.
     /// Publishing again would give two different manifests the same generation.
@@ -668,6 +675,7 @@ impl fmt::Debug for EngineCore {
         f.debug_struct("TalonEngine")
             .field("root_dir", &self.root_dir)
             .field("read_only_live", &self.shm_reader.is_some())
+            .field("read_only_bundle", &self.read_only_bundle)
             .field("schema", &self.schema)
             .finish_non_exhaustive()
     }
@@ -747,6 +755,7 @@ impl TalonEngine {
         id_key: Option<IdKey>,
         seg_names: Vec<String>,
         writer_flock: File,
+        private_companion: bool,
     ) -> std::io::Result<Self> {
         let next_seg_id = 1 + seg_names.len() as u64;
         let segments = seg_names
@@ -763,6 +772,7 @@ impl TalonEngine {
                 wal_avgdl: None,
                 complete: None,
                 id_key,
+                private_companion,
             },
         )?;
         Self::open_with_held_lock(root_dir, Some(writer_flock))
@@ -875,6 +885,8 @@ impl TalonEngine {
             _writer_flock: None,
             shm_writer: None,
             shm_reader: None,
+            read_only_bundle: false,
+            is_private_companion: false,
             maintenance: Maintenance::new(1),
             half_published: AtomicBool::new(false),
             complete: Mutex::new(None),
@@ -924,10 +936,26 @@ impl TalonEngine {
         schema: IndexSchema,
         id_key: Option<IdKey>,
     ) -> std::io::Result<Self> {
+        Self::create_with_key_and_role(root_dir, schema, id_key, false)
+    }
+
+    fn create_with_key_and_role(
+        root_dir: &Path,
+        schema: IndexSchema,
+        id_key: Option<IdKey>,
+        private_companion: bool,
+    ) -> std::io::Result<Self> {
         schema.validate().map_err(invalid_input)?;
         let writer_flock = Self::claim_new(root_dir)?;
         build_empty_segment(&root_dir.join("seg_1"), &schema)?;
-        Self::bootstrap_and_open(root_dir, schema, id_key, vec!["seg_1".to_owned()], writer_flock)
+        Self::bootstrap_and_open(
+            root_dir,
+            schema,
+            id_key,
+            vec!["seg_1".to_owned()],
+            writer_flock,
+            private_companion,
+        )
     }
 
     /// Open an existing index in read-write mode, or create a new empty one if absent. Fails when
@@ -980,7 +1008,8 @@ impl TalonEngine {
             build_segments_from_jsonl(jsonl_path, root_dir, 1, &schema, mapper, num_threads)?;
         let names: Vec<String> = built.into_iter().map(|(name, _)| name).collect();
         if names.len() <= 1 {
-            let eng = Self::bootstrap_and_open(root_dir, schema, id_key, names, writer_flock)?;
+            let eng =
+                Self::bootstrap_and_open(root_dir, schema, id_key, names, writer_flock, false)?;
             let meta = eng.meta();
             return Ok((eng, meta));
         }
@@ -1041,6 +1070,7 @@ impl TalonEngine {
                 wal_avgdl: None,
                 complete: None,
                 id_key,
+                private_companion: false,
             },
         )?;
         let eng = Self::open_with_held_lock(root_dir, Some(writer_flock))?;
@@ -1077,7 +1107,8 @@ impl TalonEngine {
             num_threads,
             None,
         )?;
-        let eng = Self::bootstrap_and_open(root_dir, schema, id_key, vec![first], writer_flock)?;
+        let eng =
+            Self::bootstrap_and_open(root_dir, schema, id_key, vec![first], writer_flock, false)?;
         Ok((eng, meta))
     }
 
@@ -1138,6 +1169,8 @@ impl TalonEngine {
         let private_synced =
             if private.is_some() && writable { Some(primary_version) } else { None };
 
+        let is_private_companion =
+            manifest.private_companion || bundle::is_private_companion_dir(root_dir);
         let core = Arc::new_cyclic(|me| EngineCore {
             root_dir: root_dir.clone(),
             mapper: Arc::new(mapper),
@@ -1148,6 +1181,8 @@ impl TalonEngine {
             _writer_flock: writer_flock,
             shm_writer,
             shm_reader,
+            read_only_bundle: false,
+            is_private_companion,
             maintenance: Maintenance::new(next_seg_id),
             half_published: AtomicBool::new(false),
             complete: Mutex::new(manifest.complete),
@@ -1189,7 +1224,7 @@ impl TalonEngine {
             }
             let _ = delete_index(&priv_dir);
         }
-        let eng = Self::create_with_key(&priv_dir, full_schema, id_key)?;
+        let eng = Self::create_with_key_and_role(&priv_dir, full_schema, id_key, true)?;
         if primary_docs > 0 {
             let stored = StoredDocs::open(root_dir)?;
             let mut batch = Vec::with_capacity(4096);
@@ -1223,26 +1258,12 @@ impl TalonEngine {
 impl EngineSnapshot {
     #[inline]
     pub(crate) fn segments(&self) -> &[Arc<MmapSegment>] {
-        #[cfg(target_family = "wasm")]
-        {
-            &[]
-        }
-        #[cfg(not(target_family = "wasm"))]
-        {
-            &self.segments
-        }
+        &self.segments
     }
 
     #[inline]
     pub(crate) fn tombstones(&self) -> &[SegmentTombstones] {
-        #[cfg(target_family = "wasm")]
-        {
-            &[]
-        }
-        #[cfg(not(target_family = "wasm"))]
-        {
-            &self.tombstones
-        }
+        &self.tombstones
     }
 
     /// Checks the IDs of all documents on disk. Comes before every write, which must not stop halfway.
@@ -1479,10 +1500,10 @@ impl EngineCore {
     /// Returns once every write that finished before the call survives a power loss. Writes and
     /// searches go on meanwhile.
     pub fn sync_wal(&self) -> std::io::Result<()> {
+        self.ensure_writable()?;
         if cfg!(target_family = "wasm") {
             return Ok(());
         }
-        self.ensure_writable()?;
         #[cfg(test)]
         if maintenance::tests::fail_this_sync() {
             return Err(std::io::Error::other("injected"));
@@ -1670,7 +1691,21 @@ impl EngineCore {
     }
 
     pub fn is_read_only(&self) -> bool {
-        self.shm_reader.is_some()
+        self.shm_reader.is_some() || self.read_only_bundle
+    }
+
+    /// Whether any live document in this index has a numeric external ID strictly above `limit`.
+    pub fn has_numeric_id_above(&self, limit: u64) -> std::io::Result<bool> {
+        checked::whole(|| {
+            self.maybe_refresh_reader()?;
+            let snap = self.snap.load();
+            for (seg, dead) in snap.segments.iter().zip(&snap.tombstones) {
+                if seg.has_live_id_above(limit, dead) {
+                    return Ok(true);
+                }
+            }
+            Ok(snap.l0.live_docs().into_iter().any(|doc| doc.id > limit))
+        })
     }
 
     /// Fast ~1 ns check for `read_only_live` readers against `state.shm`.
@@ -1782,6 +1817,12 @@ impl EngineCore {
     }
 
     fn ensure_writable(&self) -> std::io::Result<()> {
+        if self.read_only_bundle {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "bundle index is read-only",
+            ));
+        }
         if cfg!(target_family = "wasm") {
             return Ok(());
         }
@@ -1941,6 +1982,7 @@ impl EngineCore {
                 wal_avgdl: Some(wal_avgdl),
                 complete: self.complete.lock().clone(),
                 id_key: self.mapper.id_key(),
+                private_companion: self.is_private_companion,
             },
         );
         if let Err(e) = written {

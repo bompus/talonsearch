@@ -100,15 +100,8 @@ fn cost(typed: &[u8], near: &[u8]) -> f32 {
 /// How many documents have a stem, deleted ones and those that a filter leaves out included.
 fn documents(parts: &[Part<'_>], stem: &str) -> u64 {
     let of = |part: &Part<'_>| {
-        #[cfg(target_family = "wasm")]
-        {
-            u64::from(part.l0.term_df(stem))
-        }
-        #[cfg(not(target_family = "wasm"))]
-        {
-            let saved = part.segments.iter().filter_map(|s| s.dict().lookup_term(stem));
-            saved.map(|(_, m)| u64::from(m.df)).sum::<u64>() + u64::from(part.l0.term_df(stem))
-        }
+        let saved = part.segments.iter().filter_map(|s| s.dict().lookup_term(stem));
+        saved.map(|(_, m)| u64::from(m.df)).sum::<u64>() + u64::from(part.l0.term_df(stem))
     };
     parts.iter().map(of).sum()
 }
@@ -116,32 +109,18 @@ fn documents(parts: &[Part<'_>], stem: &str) -> u64 {
 /// Whether some document has `word` in just this form. `apparal` has the stem of `apparent`, but can be in none.
 fn is_written(parts: &[Part<'_>], word: &str) -> bool {
     parts.iter().any(|p| {
-        #[cfg(target_family = "wasm")]
-        {
-            p.l0.has_word(word)
-        }
-        #[cfg(not(target_family = "wasm"))]
-        {
-            p.segments.iter().any(|s| s.infix().lookup(word.as_bytes()).is_some())
-                || p.l0.has_word(word)
-        }
+        p.segments.iter().any(|s| s.infix().lookup(word.as_bytes()).is_some())
+            || p.l0.has_word(word)
     })
 }
 
 /// Whether some document has `word` with accents, or `None` when none has it in this form.
 fn accents_of(parts: &[Part<'_>], word: &str) -> Option<bool> {
     let of_part = |p: &Part<'_>| {
-        #[cfg(target_family = "wasm")]
-        {
-            p.l0.accents_of(word)
-        }
-        #[cfg(not(target_family = "wasm"))]
-        {
-            let of_segment =
-                |s: &Arc<MmapSegment>| Some(s.infix().lookup(word.as_bytes())?.has_accents());
-            let in_segments = p.segments.iter().filter_map(of_segment);
-            in_segments.chain(p.l0.accents_of(word)).reduce(|a, b| a | b)
-        }
+        let of_segment =
+            |s: &Arc<MmapSegment>| Some(s.infix().lookup(word.as_bytes())?.has_accents());
+        let in_segments = p.segments.iter().filter_map(of_segment);
+        in_segments.chain(p.l0.accents_of(word)).reduce(|a, b| a | b)
     };
     parts.iter().filter_map(of_part).reduce(|a, b| a | b)
 }
@@ -204,12 +183,6 @@ impl Counts<'_> {
 
     /// In about how many live documents in segments a stem is.
     fn in_segments(&self, stem: &str) -> u64 {
-        #[cfg(target_family = "wasm")]
-        {
-            let _ = stem;
-            0
-        }
-        #[cfg(not(target_family = "wasm"))]
         {
             if self.filter.is_empty() {
                 let segments = self.parts.iter().flat_map(|part| {

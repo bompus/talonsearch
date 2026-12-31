@@ -52,6 +52,9 @@ COMMANDS:
   export <index> [file]      Write every document as a line of JSON to stdout or a new file, packed with
                              zstd if its name ends with .zst. `import` makes the same index from it.
                              Takes the folder of an index too, also one that an earlier version made
+  bundle <index> <file>      Write a single-file read-only binary bundle (.tsb) for
+                             `talonsearch/browser` (`TalonBrowserIndex.openBundle`).
+                             Takes the folder of an index too
   sync [index...]            Make indexes match their database source once
   serve                      Create the indexes, keep sources in sync, and serve HTTP
   search <index> <query>     Run one search and print the result
@@ -70,6 +73,8 @@ OPTIONS:
   --force                    init: replace an existing config file
                              restore: replace an existing index
                              export: replace an existing file, by one that only you can read
+                             bundle: replace an existing bundle file
+  --out <file>               bundle: output bundle path (same as positional <file>; also -o)
   --keep <n>                 backup: of each index, delete those older than the newest n
   --at <time>                restore: the newest backup up to this time in UTC, such as 2026-12-22
                              or 2026-12-22T17:00
@@ -92,6 +97,7 @@ const EXAMPLES: &[(&str, &str)] = &[
     ("check", "talonsearch check products"),
     ("import", "talonsearch import products products.jsonl"),
     ("export", "talonsearch export products products.jsonl.zst"),
+    ("bundle", "talonsearch bundle products index.tsb"),
     ("sync", "talonsearch sync products"),
     ("serve", "talonsearch serve"),
     (
@@ -108,7 +114,8 @@ const EXAMPLES: &[(&str, &str)] = &[
 /// The commands that use each option. The others refuse it.
 const USED_BY: &[(&str, &[&str])] = &[
     ("--url", &["init"]),
-    ("--force", &["init", "restore", "export"]),
+    ("--force", &["init", "restore", "export", "bundle"]),
+    ("--out", &["bundle"]),
     ("--keep", &["backup"]),
     ("--at", &["restore"]),
     ("--replace", &["import"]),
@@ -166,6 +173,7 @@ struct Args {
     request: Option<String>,
     keep: Option<usize>,
     at: Option<String>,
+    out: Option<String>,
     force: bool,
     replace: bool,
     rebuild: bool,
@@ -213,6 +221,11 @@ fn parse_args() -> io::Result<Args> {
                 })?);
             }
             "--at" => out.at = Some(value()?),
+            "--out" | "-o" => {
+                out.out = Some(value()?);
+                given.push("--out".to_owned());
+                continue;
+            }
             // Or `--force=false` would mean `--force`.
             "--force" | "--replace" | "--rebuild" | "--allow-empty" if inline.is_some() => {
                 return Err(fail(format!("{flag} takes no value; leave it out to turn it off")));
@@ -267,6 +280,14 @@ struct Exported<'a, F> {
     settings: &'a talonsearch_core::IndexSchema,
 }
 
+/// The answer of `bundle`.
+#[derive(Serialize)]
+struct Bundled<'a> {
+    documents: usize,
+    bytes: u64,
+    file: &'a str,
+}
+
 fn print_json(v: &impl Serialize) {
     let mut out = io::stdout().lock();
     let _ = serde_json::to_writer_pretty(&mut out, v);
@@ -296,6 +317,7 @@ fn main() -> ExitCode {
             Some("check") => cmd_check(&Config::load(&path)?, rest),
             Some("import") => cmd_import(&args, &Config::load(&path)?, rest),
             Some("export") => cmd_export(&args, &path, rest),
+            Some("bundle") => cmd_bundle(&args, &path, rest),
             Some("sync") => cmd_sync(&args, &Config::load(&path)?, rest),
             Some("serve") => cmd_serve(&Config::load(&path)?),
             Some("search") => cmd_search(&args, &Config::load(&path)?, rest),
@@ -705,6 +727,65 @@ fn cmd_export(args: &Args, config: &Path, words: &[String]) -> io::Result<()> {
     Err(fail(format!(
         "the export is not complete, or may not be, as said above: {written} documents were written, and {lost} are damaged or cannot be written as they are. A backup may have the rest"
     )))
+}
+
+fn cmd_bundle(args: &Args, config: &Path, words: &[String]) -> io::Result<()> {
+    let (name, file) = match (words, args.out.as_deref()) {
+        ([name, file], None) => (name.as_str(), file.as_str()),
+        ([name], Some(file)) => (name.as_str(), file),
+        ([_, _], Some(_)) => {
+            return Err(fail(
+                "give the output bundle path either as <file> or with --out/-o, not both",
+            ));
+        }
+        _ => return Err(fail("usage: talonsearch bundle <index> <file>")),
+    };
+    if file.is_empty() || file == "-" {
+        return Err(fail(
+            "`talonsearch bundle` writes a binary file and needs an output file path",
+        ));
+    }
+    let to = Path::new(file);
+    let exists = || fail(format!("{file} already exists; use --force to replace it"));
+    if to.exists() {
+        if !to.is_file() {
+            return Err(fail(format!("{file} is not a file")));
+        }
+        if !args.force {
+            return Err(exists());
+        }
+    }
+    let dir = index_dir(args, config, name)?;
+    let cannot = |e: io::Error| io::Error::new(e.kind(), format!("cannot write {file}: {e}"));
+    let (staged, out_file) = talonsearch_core::bundle::create_staged_file(to).map_err(cannot)?;
+    let stats = (|| -> io::Result<talonsearch_core::BundleStats> {
+        let mut writer = io::BufWriter::with_capacity(256 * 1024, out_file);
+        let stats = talonsearch_core::bundle::write_bundle_from_dir(&dir, &mut writer)?;
+        writer.flush().map_err(cannot)?;
+        let file = writer.into_inner().map_err(|e| cannot(e.into_error()))?;
+        staged.finish(file).map_err(cannot)?;
+        let claimed = !args.force;
+        if claimed {
+            fs::OpenOptions::new().write(true).create_new(true).open(&staged.dest).map_err(
+                |e| match e.kind() {
+                    io::ErrorKind::AlreadyExists => exists(),
+                    _ => cannot(e),
+                },
+            )?;
+        }
+        fs::rename(&staged.path, &staged.dest).map_err(cannot).inspect_err(|_| {
+            if claimed {
+                let _ = fs::remove_file(&staged.dest);
+            }
+        })?;
+        talonsearch_core::sync_dir(folder_of(&staged.dest)).map_err(cannot)?;
+        Ok(stats)
+    })()
+    .inspect_err(|_| {
+        let _ = fs::remove_file(&staged.path);
+    })?;
+    print_json(&Bundled { documents: stats.documents, bytes: stats.bytes, file });
+    Ok(())
 }
 
 fn folder_of(file: &Path) -> &Path {
@@ -1569,5 +1650,78 @@ mod tests {
         assert_eq!(fs::read_to_string(&fill_marker).unwrap(), "someone else's note");
 
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn cmd_bundle_writes_verifiable_bundle_and_respects_force() {
+        let dir = std::env::temp_dir().join(format!("talon_cli_bundle_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let idx_dir = dir.join("docs");
+        let eng =
+            TalonEngine::create_empty(&idx_dir, talonsearch_core::IndexSchema::default()).unwrap();
+        eng.upsert_batch_live(vec![
+            DocInput {
+                id: 1,
+                title: "Pre-built browser bundle".into(),
+                body: "Zero re-indexing on page load".into(),
+                ..DocInput::default()
+            },
+            DocInput {
+                id: 2,
+                title: "Static site guide".into(),
+                body: "Ship a single compact .tsb file".into(),
+                ..DocInput::default()
+            },
+        ])
+        .unwrap();
+        drop(eng);
+
+        let out_file = dir.join("index.tsb");
+        let cfg = dir.join("missing-talonsearch.json");
+
+        // Positional output path.
+        let args = Args::default();
+        cmd_bundle(
+            &args,
+            &cfg,
+            &[idx_dir.to_string_lossy().into_owned(), out_file.to_string_lossy().into_owned()],
+        )
+        .unwrap();
+        assert!(out_file.is_file());
+
+        // Refuses to overwrite without --force.
+        let err = cmd_bundle(
+            &args,
+            &cfg,
+            &[idx_dir.to_string_lossy().into_owned(), out_file.to_string_lossy().into_owned()],
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("--force"), "{err}");
+
+        // Succeeds via --out + --force.
+        let args_out = Args {
+            out: Some(out_file.to_string_lossy().into_owned()),
+            force: true,
+            ..Args::default()
+        };
+        cmd_bundle(&args_out, &cfg, &[idx_dir.to_string_lossy().into_owned()]).unwrap();
+
+        // Refuses giving both positional and --out.
+        assert!(cmd_bundle(
+            &args_out,
+            &cfg,
+            &[idx_dir.to_string_lossy().into_owned(), out_file.to_string_lossy().into_owned()],
+        )
+        .is_err());
+
+        // Verify the produced file opens cleanly and searches accurately.
+        let loaded = TalonEngine::from_bundle(fs::read(&out_file).unwrap()).unwrap();
+        assert_eq!(loaded.sizes().documents, 2);
+        let hits = loaded.search_parsed("bundle", 5).unwrap().hits;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, 1);
+
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
