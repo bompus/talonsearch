@@ -4878,3 +4878,536 @@ fn cjk_synonym_does_not_second_hop_when_typo_correction_fires() {
         assert_eq!(from_pages, [1, 2], "first_hits must exclude second-hop hangul flush={flush}");
     }
 }
+
+#[test]
+fn cjk_fuzzy_compound_preserves_exact_and_near_matches_past_256_dictionary_combos() {
+    let dir = temp_dir("cjk_fuzzy_past_256_combos");
+    let engine = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
+    // Index 25 standalone letters `a`..`y` so `z東京z~2` has > 256 dictionary combinations
+    // lexically preceding `z`, plus exact `z東京z` and valid near compounds.
+    let mut batch: Vec<DocInput> = (b'a'..=b'y')
+        .enumerate()
+        .map(|(i, b)| {
+            let s = (b as char).to_string();
+            doc(i as u64 + 1, &s, "", &s)
+        })
+        .collect();
+    batch.push(doc(100, "z東京z", "", "z東京z"));
+    batch.push(doc(101, "a東京z", "", "a東京z"));
+    batch.push(doc(102, "y東京y", "", "y東京y"));
+    // Deleting both `z`s from `z東京z` is distance 2 (`東京`), whereas `z 東 京 z` is > 2 bytes away.
+    batch.push(doc(103, "z 東 京 z", "", "z 東 京 z"));
+    engine.upsert_batch_live(batch).unwrap();
+
+    for flush in [false, true] {
+        if flush {
+            engine.flush_l0(1).unwrap();
+        }
+        let req =
+            ParsedSearchRequest { query: "z東京z~2".into(), ..ParsedSearchRequest::default() }
+                .into_search_request(engine.mapper())
+                .unwrap();
+        let mut from_search: Vec<u64> =
+            engine.search(&req).unwrap().hits.into_iter().map(|h| h.id).collect();
+        from_search.sort_unstable();
+        let mut from_ids = Vec::new();
+        let mut reader = engine.search_ids(&req, None).unwrap();
+        while reader.left() > 0 {
+            reader.read_numbers(&mut from_ids);
+        }
+        from_ids.sort_unstable();
+        assert_eq!(from_search, [100, 101, 102], "search flush={flush}");
+        assert_eq!(from_ids, [100, 101, 102], "search_ids flush={flush}");
+    }
+}
+
+#[test]
+fn cjk_fuzzy_compound_matches_boundary_changing_edits_at_dist_1_only() {
+    let run_case =
+        |name: &str, docs: Vec<DocInput>, term: &str, d0: &[u64], d1: &[u64], d2: &[u64]| {
+            let dir = temp_dir(name);
+            let engine = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
+            engine.upsert_batch_live(docs).unwrap();
+            for flush in [false, true] {
+                if flush {
+                    engine.flush_l0(1).unwrap();
+                }
+                for (dist, expected) in [(0u8, d0), (1, d1), (2, d2)] {
+                    let req = SearchRequest {
+                        query: QueryKind::Fuzzy {
+                            term: term.to_owned(),
+                            max_dist: dist,
+                            field_mask: FieldMask::All,
+                            highlight: true,
+                        },
+                        ..SearchRequest::default()
+                    };
+                    let mut from_search: Vec<u64> =
+                        engine.search(&req).unwrap().hits.into_iter().map(|h| h.id).collect();
+                    from_search.sort_unstable();
+                    let mut from_ids = Vec::new();
+                    let mut reader = engine.search_ids(&req, None).unwrap();
+                    while reader.left() > 0 {
+                        reader.read_numbers(&mut from_ids);
+                    }
+                    from_ids.sort_unstable();
+                    assert_eq!(from_search, expected, "{name} {term}~{dist} search flush={flush}");
+                    assert_eq!(from_ids, expected, "{name} {term}~{dist} search_ids flush={flush}");
+                }
+            }
+        };
+
+    // 1. Deleting trailing 1-byte Latin token drops a slot (`東京x~1` -> `東京`).
+    run_case(
+        "cjk_fuzzy_drop_slot",
+        vec![doc(1, "東京", "", "東京"), doc(2, "大阪", "", "大阪")],
+        "東京x",
+        &[],
+        &[1],
+        &[1],
+    );
+    // 2. Deleting intervening 1-byte Latin token merges two CJK runs (`東京x駅~1` -> `東京駅`).
+    run_case(
+        "cjk_fuzzy_merge_runs",
+        vec![doc(1, "東京駅", "", "東京駅"), doc(2, "東京 駅", "", "東京 駅")],
+        "東京x駅",
+        &[],
+        &[1],
+        &[1],
+    );
+    // 3. Inserting 1- or 2-byte Latin token inside a CJK run (`東京駅~1` -> `東京x駅`, `~2` -> `東京xy駅`).
+    run_case(
+        "cjk_fuzzy_split_run",
+        vec![
+            doc(1, "東京x駅", "", "東京x駅"),
+            doc(2, "東京 x 駅", "", "東京 x 駅"),
+            doc(3, "東京xy駅", "", "東京xy駅"),
+        ],
+        "東京駅",
+        &[],
+        &[1],
+        &[1, 3],
+    );
+}
+
+#[test]
+fn cjk_fuzzy_mixed_compound_uses_surface_spelling_under_english_stemming() {
+    let dir = temp_dir("cjk_fuzzy_surface_stemming");
+    let schema = IndexSchema { language: StemmerMode::English, ..IndexSchema::default() };
+    let engine = TalonEngine::create_empty(&dir.0, schema).unwrap();
+    engine
+        .upsert_batch_live(vec![
+            doc(1, "leaving東京", "", "leaving東京"),
+            doc(2, "leave東京", "", "leave東京"),
+            doc(3, "leaving 東京", "", "leaving 東京"),
+            doc(4, "other東京", "", "other東京"),
+        ])
+        .unwrap();
+
+    for flush in [false, true] {
+        if flush {
+            engine.flush_l0(1).unwrap();
+        }
+        let text_req = ParsedSearchRequest {
+            query: "leavinx東京~1".into(),
+            ..ParsedSearchRequest::default()
+        }
+        .into_search_request(engine.mapper())
+        .unwrap();
+        let mut from_search: Vec<u64> =
+            engine.search(&text_req).unwrap().hits.into_iter().map(|h| h.id).collect();
+        from_search.sort_unstable();
+        let mut from_ids = Vec::new();
+        let mut reader = engine.search_ids(&text_req, None).unwrap();
+        while reader.left() > 0 {
+            reader.read_numbers(&mut from_ids);
+        }
+        from_ids.sort_unstable();
+        assert_eq!(from_search, [1, 2], "search leavinx東京~1 flush={flush}");
+        assert_eq!(from_ids, [1, 2], "search_ids leavinx東京~1 flush={flush}");
+
+        let d0_req = SearchRequest {
+            query: QueryKind::Fuzzy {
+                term: "leavinx東京".into(),
+                max_dist: 0,
+                field_mask: FieldMask::All,
+                highlight: false,
+            },
+            ..SearchRequest::default()
+        };
+        assert!(engine.search(&d0_req).unwrap().hits.is_empty(), "d0 flush={flush}");
+    }
+}
+
+#[test]
+fn cjk_complete_heavy_hitter_ranks_first_past_512_distinct_singletons() {
+    use talonsearch_core::{CompleteRequest, SeveralIndexes};
+
+    let make_singletons = |count: usize, start_id: u64| -> Vec<DocInput> {
+        (0..count)
+            .map(|i| {
+                // Distinct Han suffixes starting at U+4E00 so every doc has a unique spelling.
+                let ch = char::from_u32(0x4E00 + i as u32).unwrap();
+                let s = format!("東京{ch}案");
+                doc(start_id + i as u64, &s, "", &s)
+            })
+            .collect()
+    };
+
+    // 1. Multi-segment in both orders across 511, 512, and 513 distinct earlier singletons.
+    for count in [511usize, 512, 513] {
+        for singletons_first in [true, false] {
+            let dir = temp_dir(&format!("cjk_hh_{count}_{singletons_first}"));
+            let engine = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
+            let singles = make_singletons(count, 1);
+            let dominant: Vec<DocInput> =
+                (2000..2500).map(|id| doc(id, "東京大学", "", "東京大学")).collect();
+            if singletons_first {
+                engine.upsert_batch_live(singles).unwrap();
+                engine.flush_l0(1).unwrap();
+                engine.upsert_batch_live(dominant).unwrap();
+                engine.flush_l0(2).unwrap();
+            } else {
+                engine.upsert_batch_live(dominant).unwrap();
+                engine.flush_l0(1).unwrap();
+                engine.upsert_batch_live(singles).unwrap();
+                engine.flush_l0(2).unwrap();
+            }
+            let got = engine.complete(&CompleteRequest::new("東京")).unwrap().completions;
+            assert_eq!(
+                got.first().map(String::as_str),
+                Some("東京大学"),
+                "count={count} singletons_first={singletons_first}: {got:?}"
+            );
+        }
+    }
+
+    // 2. Across SeveralIndexes: index A has 513 distinct singletons, index B has 500 `東京大学`.
+    let dir_a = temp_dir("cjk_hh_several_a");
+    let dir_b = temp_dir("cjk_hh_several_b");
+    let eng_a = TalonEngine::create_empty(&dir_a.0, IndexSchema::default()).unwrap();
+    let eng_b = TalonEngine::create_empty(&dir_b.0, IndexSchema::default()).unwrap();
+    eng_a.upsert_batch_live(make_singletons(513, 1)).unwrap();
+    eng_a.flush_l0(1).unwrap();
+    let dom: Vec<DocInput> = (1..=500).map(|id| doc(id, "東京大学", "", "東京大学")).collect();
+    eng_b.upsert_batch_live(dom).unwrap();
+    eng_b.flush_l0(1).unwrap();
+    let several = SeveralIndexes::new(vec![("a", &eng_a), ("b", &eng_b)]).unwrap();
+    let got = several.complete(&CompleteRequest::new("東京")).unwrap().completions;
+    assert_eq!(got.first().map(String::as_str), Some("東京大学"), "several: {got:?}");
+}
+
+#[test]
+fn cjk_complete_samples_dominant_tail_past_16384_earlier_matches() {
+    use talonsearch_core::CompleteRequest;
+
+    // After Phase 1 (128 helpful docs), test 16_383, 16_384, and 16_385 earlier `東京駅` docs
+    // followed by 20_000 tail `東京大学` docs, in both L0 (memory) and flushed segment (disk).
+    for after_p1 in [16_383usize, 16_384, 16_385] {
+        let dir = temp_dir(&format!("cjk_complete_tail_{after_p1}"));
+        let engine = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
+        let earlier = 128 + after_p1;
+        let tail = 20_000usize;
+        let mut batch = Vec::with_capacity(earlier + tail);
+        for id in 1..=(earlier as u64) {
+            batch.push(doc(id, "東京駅", "", ""));
+        }
+        for id in 1..=(tail as u64) {
+            batch.push(doc(earlier as u64 + id, "東京大学", "", ""));
+        }
+        engine.upsert_batch_live(batch).unwrap();
+
+        for flush in [false, true] {
+            if flush {
+                engine.flush_l0(1).unwrap();
+            }
+            let got = engine.complete(&CompleteRequest::new("東京")).unwrap().completions;
+            assert_eq!(
+                got.first().map(String::as_str),
+                Some("東京大学"),
+                "after_p1={after_p1} flush={flush}: {got:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn cjk_aggregate_phrase_and_part_limits_agree_across_all_entry_points() {
+    let dir = temp_dir("cjk_aggregate_limits");
+    let engine = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
+    engine.upsert_batch_live(vec![doc(1, "rust", "", "rust")]).unwrap();
+
+    let check_all = |req: &SearchRequest, ok: bool, label: &str| {
+        assert_eq!(req.check_size().is_ok(), ok, "check_size {label}");
+        assert_eq!(engine.search(req).is_ok(), ok, "search {label}");
+        assert_eq!(engine.search_ids(req, None).is_ok(), ok, "search_ids {label}");
+        assert_eq!(engine.search_ids_scored(req, None).is_ok(), ok, "search_ids_scored {label}");
+        assert_eq!(engine.first_hits(req.clone(), Some(5)).is_ok(), ok, "first_hits {label}");
+    };
+
+    // 1. Aggregate phrase totals 255 / 256 / 257 across query phrase + CJK compound exclude.
+    for (total, ok) in [(255usize, true), (256, true), (257, false)] {
+        let ascii_words: Vec<String> = (0..(total - 2)).map(|i| format!("w{i}")).collect();
+        let text_q = format!("\"{}\" -東京都", ascii_words.join(" "));
+        let text_res = ParsedSearchRequest { query: text_q, ..ParsedSearchRequest::default() }
+            .into_search_request(engine.mapper());
+        assert_eq!(text_res.is_ok(), ok, "text aggregate phrase {total}");
+
+        let struct_excl = SearchRequest {
+            query: QueryKind::Phrase {
+                terms: ascii_words.clone(),
+                slop: 0,
+                cjk_cont: Vec::new(),
+                open_start: false,
+                open_end: false,
+                field_mask: FieldMask::All,
+                highlight: false,
+            },
+            exclude_terms: vec!["東京都".into()],
+            ..SearchRequest::default()
+        };
+        check_all(&struct_excl, ok, &format!("phrase + exclude_terms total={total}"));
+
+        let struct_none = SearchRequest {
+            query: QueryKind::Combined {
+                all: vec![QueryKind::Phrase {
+                    terms: ascii_words,
+                    slop: 0,
+                    cjk_cont: Vec::new(),
+                    open_start: false,
+                    open_end: false,
+                    field_mask: FieldMask::All,
+                    highlight: false,
+                }],
+                any: Vec::new(),
+                none: vec![QueryKind::Terms {
+                    terms: vec!["東京都".into()],
+                    require_all: false,
+                    field_mask: FieldMask::All,
+                    highlight: false,
+                }],
+                prefer: Vec::new(),
+                highlight: false,
+            },
+            ..SearchRequest::default()
+        };
+        check_all(&struct_none, ok, &format!("combined phrase + none total={total}"));
+    }
+
+    // 2. Generated part counts 31 / 32 / 33 (1 query part + 30/31/32 excluded CJK compounds).
+    for (parts, ok) in [(31usize, true), (32, true), (33, false)] {
+        let excl_count = parts - 1;
+        let compounds: Vec<String> = vec!["東京都".into(); excl_count];
+
+        let text_q = format!("rust {}", vec!["-東京都"; excl_count].join(" "));
+        let text_res = ParsedSearchRequest { query: text_q, ..ParsedSearchRequest::default() }
+            .into_search_request(engine.mapper());
+        assert_eq!(text_res.is_ok(), ok, "text parts={parts}");
+
+        let struct_excl = SearchRequest {
+            query: QueryKind::Terms {
+                terms: vec!["rust".into()],
+                require_all: true,
+                field_mask: FieldMask::All,
+                highlight: false,
+            },
+            exclude_terms: compounds.clone(),
+            ..SearchRequest::default()
+        };
+        check_all(&struct_excl, ok, &format!("exclude_terms parts={parts}"));
+
+        let struct_none = SearchRequest {
+            query: QueryKind::Combined {
+                all: vec![QueryKind::Terms {
+                    terms: vec!["rust".into()],
+                    require_all: true,
+                    field_mask: FieldMask::All,
+                    highlight: false,
+                }],
+                any: Vec::new(),
+                none: vec![QueryKind::Terms {
+                    terms: compounds,
+                    require_all: false,
+                    field_mask: FieldMask::All,
+                    highlight: false,
+                }],
+                prefer: Vec::new(),
+                highlight: false,
+            },
+            ..SearchRequest::default()
+        };
+        check_all(&struct_none, ok, &format!("combined.none parts={parts}"));
+    }
+
+    // 3. Compound synonym expansion is bounded during expansion without penalizing ASCII groups.
+    let dir_syn = temp_dir("cjk_syn_phrase_budget");
+    let mut syn_group = vec!["trigger".to_owned()];
+    for i in 0..33u32 {
+        let ch = char::from_u32(0x4E00 + i).unwrap();
+        syn_group.push(format!("東京{ch}"));
+    }
+    let syn_schema: IndexSchema = serde_json::from_value(serde_json::json!({
+        "synonyms": [syn_group],
+        "fields": { "title": "title", "body": "text" }
+    }))
+    .unwrap();
+    let syn_eng = TalonEngine::create_empty(&dir_syn.0, syn_schema).unwrap();
+    syn_eng.upsert_batch_live(vec![doc(1, "trigger", "", "trigger")]).unwrap();
+    let trig_req = SearchRequest {
+        query: QueryKind::Terms {
+            terms: vec!["trigger".into()],
+            require_all: true,
+            field_mask: FieldMask::All,
+            highlight: false,
+        },
+        ..SearchRequest::default()
+    };
+    assert_eq!(syn_eng.search(&trig_req).unwrap_err().kind(), std::io::ErrorKind::InvalidInput);
+    assert_eq!(
+        syn_eng.search_ids(&trig_req, None).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        syn_eng.search_ids_scored(&trig_req, None).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        syn_eng.first_hits(trig_req, Some(5)).unwrap_err().kind(),
+        std::io::ErrorKind::InvalidInput
+    );
+}
+
+#[test]
+fn cjk_prefix_last_term_preserves_mixed_script_synonyms_and_distinguishes_spaced() {
+    use talonsearch_core::DefaultOperator;
+
+    let dir = temp_dir("cjk_prefix_last_term_mixed_syn");
+    let schema: IndexSchema = serde_json::from_value(serde_json::json!({
+        "synonyms": [["東京tower", "landmark"]],
+        "fields": { "title": "title", "body": "text" }
+    }))
+    .unwrap();
+    let engine = TalonEngine::create_empty(&dir.0, schema).unwrap();
+    let docs = serde_json::json!([
+        { "id": 1, "title": "東京tower", "body": "東京tower 観光" },
+        { "id": 2, "title": "東京towering", "body": "東京towering 高層" },
+        { "id": 3, "title": "famous landmark", "body": "city landmark" },
+        { "id": 4, "title": "東京案内", "body": "東京の地図" },
+        { "id": 5, "title": "towering sky", "body": "towering clouds" },
+    ]);
+    let parsed = engine.mapper().parse_docs(&serde_json::to_vec(&docs).unwrap()).unwrap();
+    engine.upsert_batch_live(parsed).unwrap();
+
+    for flush in [false, true] {
+        if flush {
+            engine.flush_l0(1).unwrap();
+        }
+        let run = |q: &str, op: DefaultOperator, allow_typos: bool| -> Vec<u64> {
+            let req = ParsedSearchRequest {
+                query: q.into(),
+                default_operator: op,
+                prefix_last_term: true,
+                allow_typos,
+                ..ParsedSearchRequest::default()
+            }
+            .into_search_request(engine.mapper())
+            .unwrap();
+            let mut ids: Vec<u64> =
+                engine.search(&req).unwrap().hits.into_iter().map(|h| h.id).collect();
+            ids.sort_unstable();
+            ids
+        };
+
+        for allow_typos in [false, true] {
+            // Contiguous `東京tower` matches exact, longer prefix (`東京towering`), AND synonym (`landmark`).
+            assert_eq!(
+                run("東京tower", DefaultOperator::And, allow_typos),
+                [1, 2, 3],
+                "contiguous AND typos={allow_typos} flush={flush}"
+            );
+            assert_eq!(
+                run("@title 東京tower", DefaultOperator::And, allow_typos),
+                [1, 2, 3],
+                "field-scoped contiguous AND typos={allow_typos} flush={flush}"
+            );
+            assert_eq!(
+                run("東京tower", DefaultOperator::Or, allow_typos),
+                [1, 2, 3, 4, 5],
+                "contiguous OR typos={allow_typos} flush={flush}"
+            );
+            // Explicitly spaced `東京 tower` stays distinct and does NOT trigger `landmark`.
+            assert_eq!(
+                run("東京 tower", DefaultOperator::And, allow_typos),
+                [1, 2],
+                "spaced AND typos={allow_typos} flush={flush}"
+            );
+            assert_eq!(
+                run("東京 tower", DefaultOperator::Or, allow_typos),
+                [1, 2, 4, 5],
+                "spaced OR typos={allow_typos} flush={flush}"
+            );
+        }
+    }
+}
+
+#[test]
+fn cjk_default_and_preserved_across_explicit_or_and_parentheses() {
+    use talonsearch_core::DefaultOperator;
+
+    let dir = temp_dir("cjk_default_and_or_parens");
+    let schema: IndexSchema = serde_json::from_value(serde_json::json!({
+        "synonyms": [["Rust検索", "finder"]],
+        "fields": { "title": "title", "body": "text" }
+    }))
+    .unwrap();
+    let engine = TalonEngine::create_empty(&dir.0, schema).unwrap();
+    let docs = serde_json::json!([
+        { "id": 1, "title": "東京都庁", "body": "東京都の案内" },
+        { "id": 2, "title": "東京", "body": "東京のみ" },
+        { "id": 3, "title": "Osaka", "body": "Osaka guide" },
+        { "id": 4, "title": "Rust検索", "body": "Rust検索エンジン" },
+        { "id": 5, "title": "Rust", "body": "Rust language only" },
+        { "id": 6, "title": "finder", "body": "fast finder utility" },
+    ]);
+    let parsed = engine.mapper().parse_docs(&serde_json::to_vec(&docs).unwrap()).unwrap();
+    engine.upsert_batch_live(parsed).unwrap();
+
+    for flush in [false, true] {
+        if flush {
+            engine.flush_l0(1).unwrap();
+        }
+        let check = |q: &str, expected: &[u64]| {
+            let req = ParsedSearchRequest {
+                query: q.into(),
+                default_operator: DefaultOperator::And,
+                ..ParsedSearchRequest::default()
+            }
+            .into_search_request(engine.mapper())
+            .unwrap();
+            let mut from_search: Vec<u64> =
+                engine.search(&req).unwrap().hits.into_iter().map(|h| h.id).collect();
+            from_search.sort_unstable();
+            let mut from_ids = Vec::new();
+            let mut reader = engine.search_ids(&req, None).unwrap();
+            while reader.left() > 0 {
+                reader.read_numbers(&mut from_ids);
+            }
+            from_ids.sort_unstable();
+            let mut from_scored = Vec::new();
+            let mut scored_reader = engine.search_ids_scored(&req, None).unwrap();
+            while scored_reader.left() > 0 {
+                scored_reader.read_numbers(&mut from_scored);
+            }
+            from_scored.sort_unstable();
+            assert_eq!(from_search, expected, "search `{q}` flush={flush}");
+            assert_eq!(from_ids, expected, "search_ids `{q}` flush={flush}");
+            assert_eq!(from_scored, expected, "search_ids_scored `{q}` flush={flush}");
+        };
+
+        check("東京都 OR Osaka", &[1, 3]);
+        check("(東京都) OR Osaka", &[1, 3]);
+        check("((東京都)) OR Osaka", &[1, 3]);
+        check("Rust検索 OR Osaka", &[3, 4, 6]);
+        check("(Rust検索) OR Osaka", &[3, 4, 6]);
+    }
+}

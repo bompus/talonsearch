@@ -936,29 +936,10 @@ impl SearchRequest {
         let different = |needles: &[String]| {
             needles.iter().map(|n| lowercase(n)).collect::<KeyedSet<_>>().len()
         };
-        let mut extra_phrase_words = 0usize;
+        let mut size = combined::size_of(&self.query)?;
         let (words, most, what) = match &self.query {
-            QueryKind::Terms { terms, .. } => {
-                let count: usize = terms.iter().map(|t| cjk_expanded_len(t)).sum();
-                (count, MAX_QUERY_WORDS, "words")
-            }
-            QueryKind::Phrase { terms, cjk_cont, .. } => {
-                if !cjk_cont.is_empty() && cjk_cont.len() != terms.len() {
-                    return Err(format!(
-                        "invalid search: `cjk_cont` has {} flags for {} phrase words",
-                        cjk_cont.len(),
-                        terms.len()
-                    ));
-                }
-                let count: usize = terms.iter().map(|t| cjk_expanded_len(t)).sum();
-                (count, MAX_PHRASE_WORDS, "words in one phrase")
-            }
+            QueryKind::Phrase { .. } => (size.words, MAX_PHRASE_WORDS, "words in one phrase"),
             QueryKind::InfixTerms { needles, require_all, .. } => {
-                for needle in needles {
-                    if is_cjk_compound(needle) {
-                        extra_phrase_words += cjk_expanded_len(needle);
-                    }
-                }
                 let count = different(needles);
                 if *require_all {
                     (count, MAX_REQUIRED_SUBSTRINGS, "substrings that must all match")
@@ -966,51 +947,54 @@ impl SearchRequest {
                     (count, MAX_QUERY_WORDS, "substrings")
                 }
             }
-            QueryKind::Prefix { prefix, .. } => {
-                if is_cjk_compound(prefix) {
-                    let count = cjk_expanded_len(prefix);
-                    (count, MAX_PHRASE_WORDS, "words in one phrase")
+            QueryKind::Prefix { prefix, .. } if is_cjk_compound(prefix) => {
+                if size.phrase_words > 0 {
+                    (size.phrase_words, MAX_PHRASE_WORDS, "words in one phrase")
                 } else {
-                    (1, MAX_QUERY_WORDS, "words")
+                    (size.words, MAX_QUERY_WORDS, "words")
                 }
             }
-            QueryKind::Infix { needle, .. } => {
-                if is_cjk_compound(needle) {
-                    let count = cjk_expanded_len(needle);
-                    (count, MAX_PHRASE_WORDS, "words in one phrase")
-                } else {
-                    (1, MAX_QUERY_WORDS, "words")
-                }
+            QueryKind::Infix { needle, .. } if is_cjk_compound(needle) => {
+                (size.phrase_words, MAX_PHRASE_WORDS, "words in one phrase")
             }
-            QueryKind::Fuzzy { term, .. } => {
-                if is_cjk_compound(term) {
-                    let count = cjk_expanded_len(term);
-                    (count, MAX_PHRASE_WORDS, "words in one phrase")
-                } else {
-                    (1, MAX_QUERY_WORDS, "words")
-                }
+            QueryKind::Fuzzy { term, .. } if is_cjk_compound(term) => {
+                (size.phrase_words, MAX_PHRASE_WORDS, "words in one phrase")
             }
-            QueryKind::Combined { .. } => {
-                (combined::words_in(&self.query)?, MAX_QUERY_WORDS, "words")
-            }
-            QueryKind::MatchAll => (0, MAX_QUERY_WORDS, "words"),
+            QueryKind::Terms { .. }
+            | QueryKind::MatchAll
+            | QueryKind::Prefix { .. }
+            | QueryKind::Infix { .. }
+            | QueryKind::Fuzzy { .. }
+            | QueryKind::Combined { .. } => (size.words, MAX_QUERY_WORDS, "words"),
         };
         if words > most {
             return Err(format!("invalid search: it has {words} {what}; the most is {most}"));
         }
         let mut excluded_words = 0usize;
+        let mut compound_excludes = 0usize;
         for term in &self.exclude_terms {
             if is_cjk_compound(term) {
                 let len = cjk_expanded_len(term);
-                extra_phrase_words += len;
+                size.phrase_words += len;
+                size.parts += 1;
                 excluded_words += len;
+                compound_excludes += 1;
             } else {
                 excluded_words += 1;
             }
         }
-        if extra_phrase_words > MAX_PHRASE_WORDS {
+        let check_parts = matches!(self.query, QueryKind::Combined { .. }) || compound_excludes > 0;
+        if check_parts && size.parts > combined::MAX_PARTS {
             return Err(format!(
-                "invalid search: it has {extra_phrase_words} words in phrases; the most is {MAX_PHRASE_WORDS}"
+                "invalid search: it has {} parts; the most is {}. A phrase, a pattern or a list of words is one part, and an end of a phrase cut with `*` to three letters or fewer is several",
+                size.parts,
+                combined::MAX_PARTS
+            ));
+        }
+        if size.phrase_words > MAX_PHRASE_WORDS {
+            return Err(format!(
+                "invalid search: it has {} words in phrases; the most is {MAX_PHRASE_WORDS}",
+                size.phrase_words
             ));
         }
         for tag in [&self.highlight_pre, &self.highlight_post].into_iter().flatten() {

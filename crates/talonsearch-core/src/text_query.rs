@@ -706,21 +706,53 @@ impl<'q> Reader<'q> {
             if let Some(last) = found.pop() {
                 if let Some((head, tail)) = split_trailing_prefix(last, end) {
                     self.use_field();
-                    if !head.is_empty() {
-                        found.push(head);
+                    if head.is_empty() {
+                        if !found.is_empty() {
+                            self.words.extend(found.iter().copied());
+                            let words = found.into_iter().map(as_typed).collect();
+                            self.put(Item::Words { fields, words, group: false });
+                        }
+                        let tree = QueryKind::Prefix {
+                            prefix: as_typed(tail),
+                            field_mask: fields,
+                            highlight: false,
+                            prefer_exact: true,
+                        };
+                        self.put(Item::Other { tree, required: false });
+                        return;
                     }
-                    if !found.is_empty() {
-                        self.words.extend(found.iter().copied());
-                        let words = found.into_iter().map(as_typed).collect();
-                        self.put(Item::Words { fields, words, group: false });
-                    }
-                    let tree = QueryKind::Prefix {
-                        prefix: as_typed(tail),
+                    // Mixed-script trailing compound (e.g. `東京tower` / `東京tow`): preserve the
+                    // contiguous spelling in a `Prefix { prefer_exact: true }` node so exact
+                    // compound synonyms resolve alongside the split trailing-prefix match while
+                    // staying distinguishable from spaced `東京 tower`.
+                    let default_and = self.list().runs.last().is_some_and(|r| r.and);
+                    self.words.extend(found.iter().copied());
+                    self.words.push(last);
+                    let contiguous = QueryKind::Prefix {
+                        prefix: as_typed(last),
                         field_mask: fields,
                         highlight: false,
                         prefer_exact: true,
                     };
-                    self.put(Item::Other { tree, required: false });
+                    if default_and {
+                        if !found.is_empty() {
+                            let words = found.into_iter().map(as_typed).collect();
+                            self.put(Item::Words { fields, words, group: false });
+                        }
+                        self.put(Item::Other { tree: contiguous, required: false });
+                    } else {
+                        found.push(head);
+                        let words = found.into_iter().map(as_typed).collect();
+                        self.put(Item::Words { fields, words, group: false });
+                        let tail_prefix = QueryKind::Prefix {
+                            prefix: as_typed(tail),
+                            field_mask: fields,
+                            highlight: false,
+                            prefer_exact: true,
+                        };
+                        self.put(Item::Other { tree: tail_prefix, required: false });
+                        self.put(Item::Other { tree: contiguous, required: false });
+                    }
                     return;
                 }
             }
@@ -972,7 +1004,7 @@ impl<'q> Reader<'q> {
             None => return self.note(open, NOTHING_INSIDE),
             Some(QueryKind::MatchAll) => return self.star(open),
             Some(QueryKind::Terms { terms, require_all, field_mask, .. })
-                if !require_all || terms.len() == 1 =>
+                if !require_all || (terms.len() == 1 && !is_cjk_compound(&terms[0])) =>
             {
                 Item::Words { fields: field_mask, words: terms, group: true }
             }
@@ -996,7 +1028,10 @@ fn finish(mut list: List<'_>) -> Option<QueryKind> {
     if list.runs.len() > 1 {
         let mut items = Vec::new();
         for run in list.runs {
-            let splits = |item: &Item| matches!(item, Item::Words { words, group: false, .. } if words.len() > 1);
+            let splits = |item: &Item| {
+                matches!(item, Item::Words { words, group: false, .. }
+                    if words.len() > 1 || words.iter().any(|w| is_cjk_compound(w)))
+            };
             if run.and && (run.items.len() > 1 || run.items.iter().any(splits)) {
                 let required = run.items.iter().any(Item::is_required);
                 let all = parts_of(run.items, true);
@@ -1101,32 +1136,72 @@ fn read_by<'q>(
             if let Some((head, tail)) =
                 words.last().copied().and_then(|w| split_trailing_prefix(w, text_end))
             {
-                words.pop();
-                if !head.is_empty() {
-                    words.push(head);
+                let last = words.pop().unwrap();
+                if head.is_empty() {
+                    let prefix = QueryKind::Prefix {
+                        prefix: as_typed(tail),
+                        field_mask: FieldMask::All,
+                        highlight: false,
+                        prefer_exact: true,
+                    };
+                    let tree = if words.is_empty() {
+                        prefix
+                    } else {
+                        let terms = words.iter().map(|w| as_typed(w)).collect();
+                        let before = QueryKind::Terms {
+                            terms,
+                            require_all: default_and,
+                            field_mask: FieldMask::All,
+                            highlight: false,
+                        };
+                        if default_and {
+                            combine(Lists { all: vec![before, prefix], ..Lists::default() })
+                        } else {
+                            combine(Lists { any: vec![before, prefix], ..Lists::default() })
+                        }
+                    };
+                    return Read { words, ..Read::without(tree, None) };
                 }
-                let prefix = QueryKind::Prefix {
-                    prefix: as_typed(tail),
+                let contiguous = QueryKind::Prefix {
+                    prefix: as_typed(last),
                     field_mask: FieldMask::All,
                     highlight: false,
                     prefer_exact: true,
                 };
-                let tree = if words.is_empty() {
-                    prefix
+                let tree = if default_and {
+                    if words.is_empty() {
+                        contiguous
+                    } else {
+                        let terms = words.iter().map(|w| as_typed(w)).collect();
+                        let before = QueryKind::Terms {
+                            terms,
+                            require_all: true,
+                            field_mask: FieldMask::All,
+                            highlight: false,
+                        };
+                        combine(Lists { all: vec![before, contiguous], ..Lists::default() })
+                    }
                 } else {
-                    let terms = words.iter().map(|w| as_typed(w)).collect();
+                    let mut terms: Vec<String> = words.iter().map(|w| as_typed(w)).collect();
+                    terms.push(as_typed(head));
                     let before = QueryKind::Terms {
                         terms,
-                        require_all: default_and,
+                        require_all: false,
                         field_mask: FieldMask::All,
                         highlight: false,
                     };
-                    if default_and {
-                        combine(Lists { all: vec![before, prefix], ..Lists::default() })
-                    } else {
-                        combine(Lists { any: vec![before, prefix], ..Lists::default() })
-                    }
+                    let tail_prefix = QueryKind::Prefix {
+                        prefix: as_typed(tail),
+                        field_mask: FieldMask::All,
+                        highlight: false,
+                        prefer_exact: true,
+                    };
+                    combine(Lists {
+                        any: vec![before, tail_prefix, contiguous],
+                        ..Lists::default()
+                    })
                 };
+                words.push(last);
                 return Read { words, ..Read::without(tree, None) };
             }
         }

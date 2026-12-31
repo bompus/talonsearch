@@ -2,7 +2,7 @@
 
 use crate::analyzer::{
     as_typed, cjk_cluster_len, cjk_expanded_len, is_cjk_compound, is_cjk_start, lowercase, words,
-    words_with_cont,
+    words_grouped_cjk, words_with_cont,
 };
 use crate::doc::{FieldMask, QueryKind, SearchRequest, MAX_PHRASE_WORDS};
 use crate::fold::is_mark;
@@ -33,10 +33,42 @@ impl Lists {
 }
 
 #[derive(Default)]
-struct Size {
-    parts: usize,
-    words: usize,
-    phrase_words: usize,
+pub(crate) struct Size {
+    pub(crate) parts: usize,
+    pub(crate) words: usize,
+    pub(crate) phrase_words: usize,
+}
+
+/// If `word` is a mixed-script compound ending in a non-CJK tail of at least 2 folded characters
+/// (such as `"東京tower"` or `"東京tow"`), returns `Some((head, tail))`.
+pub(crate) fn split_mixed_prefix_tail(word: &str) -> Option<(&str, &str)> {
+    if !is_cjk_compound(word) {
+        return None;
+    }
+    let tail = words_grouped_cjk(word).last()?;
+    if tail.as_ptr().addr() + tail.len() != word.as_ptr().addr() + word.len() {
+        return None;
+    }
+    if tail.chars().next().is_some_and(is_cjk_start) {
+        return None;
+    }
+    lowercase(tail).chars().nth(1).is_some().then(|| (&word[..word.len() - tail.len()], tail))
+}
+
+/// Part cost of a CJK compound that expands into `cjk_compound_phrase_open`, including cut-end
+/// weight when the opening or closing token is not a 2-cluster CJK bigram.
+fn cjk_open_phrase_parts(text: &str, want_open_start: bool, want_open_end: bool) -> usize {
+    let mut first: Option<&str> = None;
+    let mut last: Option<&str> = None;
+    for (w, _) in words_with_cont(text) {
+        if first.is_none() {
+            first = Some(w);
+        }
+        last = Some(w);
+    }
+    let start = first.filter(|t| want_open_start && !is_cjk_bigram(t)).map_or(0, cut_end);
+    let end = last.filter(|t| want_open_end && !is_cjk_bigram(t)).map_or(0, cut_end);
+    (start + end).max(1)
 }
 
 /// How many parts a cut end of a phrase counts as. Few letters stand for so many words that each search
@@ -49,7 +81,7 @@ fn cut_end(letters: &str) -> usize {
     }
 }
 
-fn add_up(query: &QueryKind, depth: usize, size: &mut Size) -> Result<(), String> {
+fn add_up(query: &QueryKind, depth: usize, in_none: bool, size: &mut Size) -> Result<(), String> {
     if depth > 0 && query.highlights() {
         return Err(
             "invalid search: `highlight` belongs in the outermost `combined`, for all parts"
@@ -73,50 +105,94 @@ fn add_up(query: &QueryKind, depth: usize, size: &mut Size) -> Result<(), String
             size.parts += 1;
             return Ok(());
         }
-        let words = match query {
-            QueryKind::Terms { terms, .. } | QueryKind::Phrase { terms, .. } => {
-                terms.iter().map(|t| cjk_expanded_len(t)).sum()
-            }
-            QueryKind::Prefix { prefix, .. } => cjk_expanded_len(prefix),
-            QueryKind::Infix { needle, .. } => cjk_expanded_len(needle),
-            QueryKind::Fuzzy { term, .. } => cjk_expanded_len(term),
-            QueryKind::InfixTerms { needles, .. } => {
-                needles.iter().map(|n| cjk_expanded_len(n)).sum()
-            }
-            _ => query.word_count(),
-        };
-        size.words += words;
-        // Each substring reads lists of its own, and so does each cut end of a phrase.
-        size.parts += match query {
-            QueryKind::InfixTerms { needles, .. } => needles.len().max(1),
-            QueryKind::Phrase { terms, open_start, open_end, .. } => {
-                let start = terms.first().filter(|_| *open_start).map_or(0, |t| cut_end(t));
-                start + terms.last().filter(|_| *open_end).map_or(0, |t| cut_end(t))
-            }
-            .max(1),
-            _ => 1,
-        };
         match query {
-            QueryKind::Phrase { .. } => size.phrase_words += words,
-            QueryKind::Prefix { prefix, .. } if is_cjk_compound(prefix) => {
-                size.phrase_words += words;
+            QueryKind::MatchAll => return Ok(()),
+            QueryKind::Terms { terms, .. } => {
+                let words: usize = terms.iter().map(|t| cjk_expanded_len(t)).sum();
+                size.words += words;
+                if in_none {
+                    let mut compounds = 0usize;
+                    for t in terms {
+                        if is_cjk_compound(t) {
+                            compounds += 1;
+                            size.phrase_words += cjk_expanded_len(t);
+                        }
+                    }
+                    let plain = terms.len() - compounds;
+                    size.parts += (compounds + usize::from(plain > 0)).max(1);
+                } else {
+                    size.parts += 1;
+                }
+                return Ok(());
             }
-            QueryKind::Infix { needle, .. } if is_cjk_compound(needle) => {
+            QueryKind::Phrase { terms, open_start, open_end, .. } => {
+                let words: usize = terms.iter().map(|t| cjk_expanded_len(t)).sum();
+                size.words += words;
                 size.phrase_words += words;
+                let start = terms.first().filter(|_| *open_start).map_or(0, |t| cut_end(t));
+                let end = terms.last().filter(|_| *open_end).map_or(0, |t| cut_end(t));
+                size.parts += (start + end).max(1);
+                return Ok(());
             }
-            QueryKind::Fuzzy { term, .. } if is_cjk_compound(term) => {
-                size.phrase_words += words;
+            QueryKind::Prefix { prefix, prefer_exact, .. } => {
+                if is_cjk_compound(prefix) {
+                    let words = cjk_expanded_len(prefix);
+                    size.words += words;
+                    if *prefer_exact && split_mixed_prefix_tail(prefix).is_some() {
+                        size.parts += 2;
+                    } else {
+                        size.phrase_words += words;
+                        size.parts += cjk_open_phrase_parts(prefix, false, true);
+                    }
+                } else {
+                    size.words += 1;
+                    size.parts += 1;
+                }
+                return Ok(());
+            }
+            QueryKind::Infix { needle, .. } => {
+                if is_cjk_compound(needle) {
+                    let words = cjk_expanded_len(needle);
+                    size.words += words;
+                    size.phrase_words += words;
+                    size.parts += cjk_open_phrase_parts(needle, true, true);
+                } else {
+                    size.words += 1;
+                    size.parts += 1;
+                }
+                return Ok(());
             }
             QueryKind::InfixTerms { needles, .. } => {
+                let mut words = 0usize;
+                let mut parts = 0usize;
                 for n in needles {
                     if is_cjk_compound(n) {
-                        size.phrase_words += cjk_expanded_len(n);
+                        let len = cjk_expanded_len(n);
+                        words += len;
+                        size.phrase_words += len;
+                        parts += cjk_open_phrase_parts(n, true, true);
+                    } else {
+                        words += 1;
+                        parts += 1;
                     }
                 }
+                size.words += words;
+                size.parts += parts.max(1);
+                return Ok(());
             }
-            _ => {}
+            QueryKind::Fuzzy { term, .. } => {
+                if is_cjk_compound(term) {
+                    let words = cjk_expanded_len(term);
+                    size.words += words;
+                    size.phrase_words += words;
+                } else {
+                    size.words += 1;
+                }
+                size.parts += 1;
+                return Ok(());
+            }
+            QueryKind::Combined { .. } => unreachable!(),
         }
-        return Ok(());
     };
     if depth == MAX_DEPTH {
         return Err(format!(
@@ -129,24 +205,21 @@ fn add_up(query: &QueryKind, depth: usize, size: &mut Size) -> Result<(), String
                 .to_owned(),
         );
     }
-    let mut parts = all.iter().chain(any).chain(none).chain(prefer);
-    parts.try_for_each(|p| add_up(p, depth + 1, size))
+    for p in all.iter().chain(any).chain(prefer) {
+        add_up(p, depth + 1, in_none, size)?;
+    }
+    for p in none {
+        add_up(p, depth + 1, true, size)?;
+    }
+    Ok(())
 }
 
-/// How many words a combined search has, unless it is larger than one can be.
-pub(crate) fn words_in(query: &QueryKind) -> Result<usize, String> {
+/// Computes the aggregate parts, words, and phrase words of `query`, checking structural validity
+/// (depth, empty groups, highlight placement, `cjk_cont` length).
+pub(crate) fn size_of(query: &QueryKind) -> Result<Size, String> {
     let mut size = Size::default();
-    add_up(query, 0, &mut size)?;
-    let Size { parts, words, phrase_words } = size;
-    if parts > MAX_PARTS {
-        return Err(format!("invalid search: it has {parts} parts; the most is {MAX_PARTS}. A phrase, a pattern or a list of words is one part, and an end of a phrase cut with `*` to three letters or fewer is several"));
-    }
-    if phrase_words > MAX_PHRASE_WORDS {
-        return Err(format!(
-            "invalid search: it has {phrase_words} words in phrases; the most is {MAX_PHRASE_WORDS}"
-        ));
-    }
-    Ok(words)
+    add_up(query, 0, false, &mut size)?;
+    Ok(size)
 }
 
 /// How many `combined` are inside each other.
@@ -332,20 +405,18 @@ fn prepare_request_other(
             return Ok(Some(Box::new(PreparedRequest { req: out, schema_without_synonyms })));
         }
     }
-    if query_has_oversized_cjk_phrase(&req.query) {
+    if query_has_cjk_cont_phrase(&req.query) {
         req.check_size().map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
     }
     Ok(simplified_with(req, typed_on)
         .map(|req| Box::new(PreparedRequest { req, schema_without_synonyms: None })))
 }
 
-fn query_has_oversized_cjk_phrase(query: &QueryKind) -> bool {
+fn query_has_cjk_cont_phrase(query: &QueryKind) -> bool {
     match query {
-        QueryKind::Phrase { terms, cjk_cont, .. } => {
-            !cjk_cont.is_empty() && terms.len() > MAX_PHRASE_WORDS
-        }
+        QueryKind::Phrase { cjk_cont, .. } => !cjk_cont.is_empty(),
         QueryKind::Combined { all, any, none, prefer, .. } => {
-            all.iter().chain(any).chain(none).chain(prefer).any(query_has_oversized_cjk_phrase)
+            all.iter().chain(any).chain(none).chain(prefer).any(query_has_cjk_cont_phrase)
         }
         _ => false,
     }
@@ -419,12 +490,37 @@ fn cjk_compound_phrase(text: &str, field_mask: FieldMask) -> QueryKind {
     cjk_compound_phrase_open(text, field_mask, false, false)
 }
 
+fn charge_synonym_phrase(budget: &mut Size, syn: &str) -> io::Result<()> {
+    budget.parts += 1;
+    budget.phrase_words += cjk_expanded_len(syn);
+    if budget.parts > MAX_PARTS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "invalid search: it has {} parts after compound synonym expansion; the most is {MAX_PARTS}",
+                budget.parts
+            ),
+        ));
+    }
+    if budget.phrase_words > MAX_PHRASE_WORDS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "invalid search: it has {} words in phrases after compound synonym expansion; the most is {MAX_PHRASE_WORDS}",
+                budget.phrase_words
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn normalize_query(
     query: &QueryKind,
     schema: &IndexSchema,
     scored: bool,
     skip_synonyms: &mut KeyedSet<String>,
-) -> Option<QueryKind> {
+    syn_budget: &mut Size,
+) -> io::Result<Option<QueryKind>> {
     match query {
         QueryKind::Phrase {
             terms,
@@ -457,7 +553,7 @@ fn normalize_query(
                 }
             });
             if !any_expand {
-                return None;
+                return Ok(None);
             }
             let mut new_terms = Vec::with_capacity(terms.len() + 2);
             let mut new_conts = Vec::with_capacity(terms.len() + 2);
@@ -492,7 +588,7 @@ fn normalize_query(
                 }
             }
             let new_cjk_cont = if new_conts.iter().any(|&c| c) { new_conts } else { Vec::new() };
-            Some(QueryKind::Phrase {
+            Ok(Some(QueryKind::Phrase {
                 terms: new_terms,
                 slop: *slop,
                 cjk_cont: new_cjk_cont,
@@ -500,7 +596,7 @@ fn normalize_query(
                 open_end: *open_end,
                 field_mask: *field_mask,
                 highlight: *highlight,
-            })
+            }))
         }
         QueryKind::Terms { terms, require_all, field_mask, highlight } => {
             let check_syns = scored && schema.synonyms.has_cjk_compounds();
@@ -545,6 +641,7 @@ fn normalize_query(
                 }
                 for syn in schema.synonyms.words(&low).into_iter().skip(1) {
                     if is_cjk_compound(&syn) {
+                        charge_synonym_phrase(syn_budget, &syn)?;
                         syn_phrases.push(cjk_compound_phrase(&syn, *field_mask));
                     } else if !syn.is_empty() && seen_single.insert(syn.clone()) {
                         skip_synonyms.insert(syn.clone());
@@ -606,15 +703,15 @@ fn normalize_query(
                 }
             }
             if !changed {
-                return None;
+                return Ok(None);
             }
             if expanded.is_empty() {
-                return Some(QueryKind::Terms {
+                return Ok(Some(QueryKind::Terms {
                     terms: plain,
                     require_all: *require_all,
                     field_mask: *field_mask,
                     highlight: *highlight,
-                });
+                }));
             }
             let mut out = if *require_all {
                 let mut all = Vec::with_capacity(expanded.len() + 1);
@@ -642,7 +739,7 @@ fn normalize_query(
                 combine(Lists { any, ..Lists::default() })
             };
             out.set_highlight(*highlight);
-            Some(out)
+            Ok(Some(out))
         }
         QueryKind::Prefix { prefix, field_mask, highlight, prefer_exact } => {
             let compound = is_cjk_compound(prefix);
@@ -652,10 +749,30 @@ fn normalize_query(
                 && schema.synonyms.has_cjk_compounds()
                 && schema.synonyms.has_compound_in_group(&low);
             if !compound && !has_syn {
-                return None;
+                return Ok(None);
             }
             let base = if compound {
-                cjk_compound_phrase_open(prefix, *field_mask, false, true)
+                if *prefer_exact {
+                    if let Some((head, tail)) = split_mixed_prefix_tail(prefix) {
+                        let head_terms = QueryKind::Terms {
+                            terms: words(head).map(as_typed).collect(),
+                            require_all: true,
+                            field_mask: *field_mask,
+                            highlight: false,
+                        };
+                        let tail_prefix = QueryKind::Prefix {
+                            prefix: as_typed(tail),
+                            field_mask: *field_mask,
+                            highlight: false,
+                            prefer_exact: true,
+                        };
+                        combine(Lists { all: vec![head_terms, tail_prefix], ..Lists::default() })
+                    } else {
+                        cjk_compound_phrase_open(prefix, *field_mask, false, true)
+                    }
+                } else {
+                    cjk_compound_phrase_open(prefix, *field_mask, false, true)
+                }
             } else {
                 QueryKind::Prefix {
                     prefix: prefix.clone(),
@@ -667,7 +784,7 @@ fn normalize_query(
             if !has_syn {
                 let mut out = base;
                 out.set_highlight(*highlight);
-                return Some(out);
+                return Ok(Some(out));
             }
             let mut any = vec![base];
             let mut syn_single = Vec::new();
@@ -678,6 +795,7 @@ fn normalize_query(
             }
             for syn in schema.synonyms.words(&low).into_iter().skip(1) {
                 if is_cjk_compound(&syn) {
+                    charge_synonym_phrase(syn_budget, &syn)?;
                     any.push(cjk_compound_phrase(&syn, *field_mask));
                 } else if !syn.is_empty() && seen_single.insert(syn.clone()) {
                     skip_synonyms.insert(syn.clone());
@@ -694,19 +812,19 @@ fn normalize_query(
             }
             let mut out = combine(Lists { any, ..Lists::default() });
             out.set_highlight(*highlight);
-            Some(out)
+            Ok(Some(out))
         }
         QueryKind::Infix { needle, field_mask, highlight } => {
             if !is_cjk_compound(needle) {
-                return None;
+                return Ok(None);
             }
             let mut out = cjk_compound_phrase_open(needle, *field_mask, true, true);
             out.set_highlight(*highlight);
-            Some(out)
+            Ok(Some(out))
         }
         QueryKind::InfixTerms { needles, require_all, field_mask, highlight } => {
             if !needles.iter().any(|n| is_cjk_compound(n)) {
-                return None;
+                return Ok(None);
             }
             let mut plain = Vec::new();
             let mut phrases = Vec::new();
@@ -733,45 +851,46 @@ fn normalize_query(
                 combine(Lists { any: parts, ..Lists::default() })
             };
             out.set_highlight(*highlight);
-            Some(out)
+            Ok(Some(out))
         }
         QueryKind::Fuzzy { term, max_dist, field_mask, highlight } => {
             // `max_dist > 0` on a CJK compound is planned directly by `Planner::fuzzy_cjk_compound`
             // so edit distance (0, 1, or 2 UTF-8 bytes) is honored across L0 and segments.
             if *max_dist > 0 || !is_cjk_compound(term) {
-                return None;
+                return Ok(None);
             }
             let mut out = cjk_compound_phrase(term, *field_mask);
             out.set_highlight(*highlight);
-            Some(out)
+            Ok(Some(out))
         }
         QueryKind::Combined { all, any, none, prefer, highlight } => {
-            let mut norm_list = |list: &[QueryKind], scored: bool| -> (Vec<QueryKind>, bool) {
-                let mut changed = false;
-                let out = list
-                    .iter()
-                    .map(|q| match normalize_query(q, schema, scored, skip_synonyms) {
-                        Some(n) => {
-                            changed = true;
-                            n
+            let mut norm_list =
+                |list: &[QueryKind], scored: bool| -> io::Result<(Vec<QueryKind>, bool)> {
+                    let mut changed = false;
+                    let mut out = Vec::with_capacity(list.len());
+                    for q in list {
+                        match normalize_query(q, schema, scored, skip_synonyms, syn_budget)? {
+                            Some(n) => {
+                                changed = true;
+                                out.push(n);
+                            }
+                            None => out.push(q.clone()),
                         }
-                        None => q.clone(),
-                    })
-                    .collect();
-                (out, changed)
-            };
-            let (all, c1) = norm_list(all, scored);
-            let (any, c2) = norm_list(any, scored);
-            let (none, c3) = norm_list(none, false);
-            let (prefer, c4) = norm_list(prefer, scored);
+                    }
+                    Ok((out, changed))
+                };
+            let (all, c1) = norm_list(all, scored)?;
+            let (any, c2) = norm_list(any, scored)?;
+            let (none, c3) = norm_list(none, false)?;
+            let (prefer, c4) = norm_list(prefer, scored)?;
             if !(c1 || c2 || c3 || c4) {
-                return None;
+                return Ok(None);
             }
             let mut out = combine(Lists { all, any, none, prefer });
             out.set_highlight(*highlight);
-            Some(out)
+            Ok(Some(out))
         }
-        QueryKind::MatchAll => None,
+        QueryKind::MatchAll => Ok(None),
     }
 }
 
@@ -782,12 +901,19 @@ fn normalize_cjk_and_synonyms(
     schema: &IndexSchema,
 ) -> io::Result<Option<(SearchRequest, KeyedSet<String>)>> {
     // Enforce user query & expanded CJK size budgets up front before allocating expanded trees
-    // (and without penalizing large configured synonym groups).
-    if has_user_cjk_compound(req) {
+    // (and without penalizing large configured single-token synonym groups).
+    if has_user_cjk_compound(req) || query_has_cjk_cont_phrase(&req.query) {
         req.check_size().map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
     }
+    let mut syn_budget = size_of(&req.query).unwrap_or_default();
+    for term in &req.exclude_terms {
+        if is_cjk_compound(term) {
+            syn_budget.parts += 1;
+            syn_budget.phrase_words += cjk_expanded_len(term);
+        }
+    }
     let mut skip_synonyms: KeyedSet<String> = KeyedSet::default();
-    let query_opt = normalize_query(&req.query, schema, true, &mut skip_synonyms);
+    let query_opt = normalize_query(&req.query, schema, true, &mut skip_synonyms, &mut syn_budget)?;
     let has_compound_exclude = req.exclude_terms.iter().any(|t| is_cjk_compound(t));
     if query_opt.is_none() && !has_compound_exclude {
         return Ok(None);
