@@ -12,7 +12,9 @@ use std::ops::Deref;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
+use talonsearch_core::freeze::create_private_dir;
 use talonsearch_core::mapping::{xxh64, MAX_KEY_BYTES};
+use talonsearch_core::own::MAX_TEXT_VALUE_BYTES;
 use talonsearch_core::{FieldList, IndexSchema, StemmerMode, TalonEngine};
 
 /// Maximum bytes read from any single HTML or Markdown file (16 MiB).
@@ -184,7 +186,6 @@ pub(crate) fn run(opts: &SiteOptions) -> io::Result<Option<SiteSummary>> {
 
     if opts.json {
         let mut out = io::BufWriter::new(io::stdout().lock());
-        writeln!(out, "[")?;
         let mut first = true;
         let stats = stream_site_docs(
             &site_root,
@@ -193,18 +194,22 @@ pub(crate) fn run(opts: &SiteOptions) -> io::Result<Option<SiteSummary>> {
             opts.sections,
             MAX_FILE_BYTES,
             |doc| {
-                if !first {
+                if first {
+                    writeln!(out, "[")?;
+                    first = false;
+                } else {
                     writeln!(out, ",")?;
                 }
-                first = false;
                 serde_json::to_writer_pretty(&mut out, &doc).map_err(io::Error::other)?;
                 Ok(())
             },
         )?;
-        if !first {
+        if first {
+            writeln!(out, "[]")?;
+        } else {
             writeln!(out)?;
+            writeln!(out, "]")?;
         }
-        writeln!(out, "]")?;
         out.flush()?;
         let ms = began.elapsed().as_millis();
         let unit = if opts.sections { "sections" } else { "documents" };
@@ -316,10 +321,71 @@ fn normalize_target_path(path: &Path) -> PathBuf {
     path.components().collect()
 }
 
-/// Validates `<site-dir>` without following a symlink at the root itself (including `link/`,
-/// `link/.`, and `link/./`).
+/// Returns the number of leading components in an absolute path that belong to trusted
+/// environment/OS roots (`current_dir`, `temp_dir`, or macOS `/var`, `/tmp`, `/etc`), always
+/// leaving at least the final component unchecked so the target itself is always inspected.
+fn trusted_ancestor_depth(normalized: &Path) -> usize {
+    let total = normalized.components().count();
+    let max_skip = total.saturating_sub(1);
+    let mut skip = 0usize;
+
+    if let Ok(cwd) = std::env::current_dir() {
+        let cwd_norm = normalize_target_path(&cwd);
+        if normalized.starts_with(&cwd_norm) {
+            skip = skip.max(cwd_norm.components().count());
+        }
+    }
+    let tmp_norm = normalize_target_path(&std::env::temp_dir());
+    if normalized.starts_with(&tmp_norm) {
+        skip = skip.max(tmp_norm.components().count());
+    }
+    #[cfg(target_os = "macos")]
+    for os_alias in [Path::new("/var"), Path::new("/tmp"), Path::new("/etc")] {
+        if normalized.starts_with(os_alias) {
+            skip = skip.max(2);
+        }
+    }
+
+    skip.min(max_skip)
+}
+
+/// Refuses any symbolic link component along `normalized` (both intermediate existing prefixes and
+/// the final component itself). For relative paths, every component prefix is inspected; for
+/// absolute paths, OS/environment ancestor prefixes above `current_dir` / `temp_dir` are skipped
+/// while the target itself is always inspected.
+fn refuse_symlink_components(normalized: &Path, display: &Path) -> io::Result<()> {
+    let skip_depth = if normalized.is_absolute() { trusted_ancestor_depth(normalized) } else { 0 };
+    let mut prefix = PathBuf::new();
+    for (idx, comp) in normalized.components().enumerate() {
+        prefix.push(comp.as_os_str());
+        let depth = idx + 1;
+        if matches!(comp, Component::Prefix(_) | Component::RootDir | Component::CurDir) {
+            continue;
+        }
+        if depth <= skip_depth {
+            continue;
+        }
+        match fs::symlink_metadata(&prefix) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(fail(format!(
+                    "{} contains a symbolic link ({}); pass a real directory",
+                    display.display(),
+                    prefix.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Validates `<site-dir>` without following any symlink at the root or in its parent path
+/// (including `link/`, `link/.`, `link/./`, and `link/sub`).
 fn validate_site_dir(site_dir: &Path) -> io::Result<PathBuf> {
     let normalized = normalize_target_path(site_dir);
+    refuse_symlink_components(&normalized, site_dir)?;
     let meta = fs::symlink_metadata(&normalized)
         .map_err(|e| fail(format!("cannot read site directory {}: {e}", site_dir.display())))?;
     if meta.file_type().is_symlink() {
@@ -365,38 +431,52 @@ fn stream_site_docs(
     let mut files: Vec<(String, PathBuf, FileKind)> = Vec::new();
     walk_dir(site_dir, "", &rules, &mut files)?;
 
-    let mut stats = WalkStats::default();
-    let mut seen_ids: HashMap<String, usize> = HashMap::new();
-
+    // Validate all encoded page URLs against `MAX_TEXT_VALUE_BYTES` (4096) up front so `--out`,
+    // `--ndjson`, and `--json` enforce the exact same filter-value limit before emitting anything.
+    let mut planned: Vec<(String, PathBuf, FileKind, String)> = Vec::with_capacity(files.len());
     for (rel_path, abs_path, kind) in files {
+        let page_url = build_page_url(&rel_path, kind, base_url);
+        if page_url.len() > MAX_TEXT_VALUE_BYTES {
+            return Err(fail(format!(
+                "encoded page URL for /{rel_path} is {} bytes, exceeding TalonSearch's {MAX_TEXT_VALUE_BYTES}-byte filter limit",
+                page_url.len()
+            )));
+        }
+        planned.push((rel_path, abs_path, kind, page_url));
+    }
+
+    let mut stats = WalkStats::default();
+    let mut seen_id_hashes: HashSet<u64> = HashSet::new();
+
+    for (rel_path, abs_path, kind, page_url) in planned {
         let Some(text) = read_file_capped(&abs_path, &rel_path, max_file_bytes)? else {
             stats.skipped_large += 1;
             continue;
         };
         stats.pages += 1;
-        let page_url = build_page_url(&rel_path, kind, base_url);
         let stem = fallback_title_from_rel(&rel_path);
-        let extracted = match kind {
-            FileKind::Html => extract_html(&text, &page_url, &stem, sections),
-            FileKind::Markdown => extract_markdown(&text, &page_url, &stem, sections),
-        };
-        for mut doc in extracted {
-            if let Some(prev_count) = seen_ids.get(&doc.id).copied() {
+        let mut emit = |mut doc: SiteDoc| -> io::Result<()> {
+            let hash = xxh64(doc.id.as_bytes());
+            if !seen_id_hashes.insert(hash) {
                 let base_id = doc.id.clone();
-                let mut suffix = prev_count;
-                let mut candidate = bounded_doc_id(&format!("{base_id}-{suffix}"));
-                while seen_ids.contains_key(&candidate) {
+                let mut suffix = 1usize;
+                loop {
+                    let candidate = bounded_doc_id(&format!("{base_id}-{suffix}"));
+                    if seen_id_hashes.insert(xxh64(candidate.as_bytes())) {
+                        doc.id = candidate;
+                        break;
+                    }
                     suffix += 1;
-                    candidate = bounded_doc_id(&format!("{base_id}-{suffix}"));
                 }
-                seen_ids.insert(base_id, suffix + 1);
-                seen_ids.insert(candidate.clone(), 1);
-                doc.id = candidate;
-            } else {
-                seen_ids.insert(doc.id.clone(), 1);
             }
             stats.documents += 1;
-            on_doc(doc)?;
+            on_doc(doc)
+        };
+        match kind {
+            FileKind::Html => stream_html_docs(&text, &page_url, &stem, sections, &mut emit)?,
+            FileKind::Markdown => {
+                stream_markdown_docs(&text, &page_url, &stem, sections, &mut emit)?;
+            }
         }
     }
 
@@ -440,14 +520,10 @@ impl ExcludeRule {
         if has_wild && !cleaned.contains('/') {
             return Some(Self::NameGlob(cleaned));
         }
-        let trimmed = cleaned.trim_end_matches('/');
-        let norm = if trimmed.is_empty() {
-            "/".to_owned()
-        } else if trimmed.starts_with('/') {
-            trimmed.to_owned()
-        } else {
-            format!("/{trimmed}")
-        };
+        // Normalize `.` segments and repeated `/` so `./drafts` and `./drafts/**/*.md` match
+        // identically to `drafts` and `drafts/**/*.md`.
+        let segs: Vec<&str> = cleaned.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
+        let norm = if segs.is_empty() { "/".to_owned() } else { format!("/{}", segs.join("/")) };
         if has_wild {
             Some(Self::PathGlob(norm))
         } else {
@@ -809,18 +885,20 @@ fn bounded_doc_id(raw: &str) -> String {
 // HTML extraction
 // ---------------------------------------------------------------------------
 
+#[derive(Debug, Clone)]
+enum SectionAnchor {
+    /// Raw `id` attribute from an HTML heading (encoded & deduplicated in `PageEmitter`).
+    RawHtml(String),
+    /// Pre-allocated unique GitHub-style slug from Markdown (already deduplicated across H1..H6).
+    PreallocatedSlug(String),
+}
+
 #[derive(Debug, Default)]
 struct SectionDraft {
-    anchor: Option<String>,
+    anchor: Option<SectionAnchor>,
     section: String,
     body: String,
     code: String,
-}
-
-impl SectionDraft {
-    fn is_empty(&self) -> bool {
-        self.body.trim().is_empty() && self.code.trim().is_empty()
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -901,6 +979,15 @@ const fn is_raw_text_tag(name: &str) -> bool {
     matches!(name.as_bytes(), b"script" | b"style")
 }
 
+const fn is_rcdata_tag(name: &str) -> bool {
+    matches!(name.as_bytes(), b"textarea" | b"title")
+}
+
+/// Foreign elements where HTML5 honors a standalone trailing `/` as self-closing.
+const fn is_foreign_self_closing_tag(name: &str) -> bool {
+    matches!(name.as_bytes(), b"svg" | b"math")
+}
+
 /// Linear-time scanner over HTML comments, declarations, tags, and text slices.
 struct HtmlCursor<'a> {
     html: &'a str,
@@ -976,12 +1063,12 @@ impl<'a> HtmlCursor<'a> {
             name_end += 1;
         }
         let name = self.html[name_start..name_end].to_ascii_lowercase();
-        let raw_attrs = self.html[name_end..tag_end - 1].trim_ascii();
-        let (self_closing, attrs) = if !is_end && raw_attrs.ends_with('/') {
-            (true, raw_attrs[..raw_attrs.len() - 1].trim_ascii_end())
-        } else {
-            (false, raw_attrs)
-        };
+        let attrs = self.html[name_end..tag_end - 1].trim_ascii();
+        // Only treat a standalone `/` outside any attribute value as self-closing, and per HTML5
+        // never self-close ordinary non-void HTML elements (such as `div` or `h2`).
+        let self_closing = !is_end
+            && (is_void_tag(&name)
+                || (is_foreign_self_closing_tag(&name) && scan_attrs(attrs, |_, _| ())));
         self.pos = tag_end;
         Some(HtmlToken::Tag(ParsedTag { name, is_end, self_closing, attrs }, start))
     }
@@ -1036,13 +1123,16 @@ impl<'a> HtmlCursor<'a> {
         None
     }
 
-    /// Advances past the matching raw-text closing tag (`</script>` or `</style>`), or to EOF.
-    fn skip_raw_text(&mut self, tag_name: &str) {
+    /// Consumes raw-text (`<script>`, `<style>`) or RCDATA (`<textarea>`, `<title>`) content up
+    /// to the matching closing tag (or EOF), returning the inner slice before the closing tag.
+    fn consume_until_close(&mut self, tag_name: &str) -> &'a str {
+        let start = self.pos;
         let bytes = self.html.as_bytes();
         let name_bytes = tag_name.as_bytes();
-        let mut at = self.pos;
+        let mut at = start;
         while let Some(off) = bytes[at..].iter().position(|&b| b == b'<') {
-            at += off + 1;
+            let tag_start = at + off;
+            at = tag_start + 1;
             let Some(after_slash) = bytes[at..].strip_prefix(b"/") else {
                 continue;
             };
@@ -1054,10 +1144,11 @@ impl<'a> HtmlCursor<'a> {
             {
                 let close_start = at + 1 + name_bytes.len();
                 self.pos = self.find_tag_end(close_start).unwrap_or(close_start);
-                return;
+                return &self.html[start..tag_start];
             }
         }
         self.pos = bytes.len();
+        &self.html[start..]
     }
 }
 
@@ -1068,16 +1159,28 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-/// Parses HTML attributes from the slice inside `<tag ...>` and calls `on_attr(name, value)`.
-fn parse_attrs(raw: &str, mut on_attr: impl FnMut(&str, Option<&str>)) {
+/// Parses HTML attributes from the slice inside `<tag ...>`, calling `on_attr(name, value)` and
+/// returning `true` iff a standalone `/` self-closing marker appeared after all attributes.
+/// Per HTML5, `/` inside an unquoted attribute value (such as `data-url=/docs/` or `id=api/`)
+/// belongs to that value rather than closing the tag.
+fn scan_attrs(raw: &str, mut on_attr: impl FnMut(&str, Option<&str>)) -> bool {
     let bytes = raw.as_bytes();
     let mut i = 0;
+    let mut trailing_slash = false;
     while i < bytes.len() {
-        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'/') {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
         if i >= bytes.len() {
             break;
+        }
+        if bytes[i] == b'/' {
+            i += 1;
+            if raw[i..].trim_ascii().is_empty() {
+                trailing_slash = true;
+                break;
+            }
+            continue;
         }
         let name_start = i;
         while i < bytes.len()
@@ -1124,11 +1227,12 @@ fn parse_attrs(raw: &str, mut on_attr: impl FnMut(&str, Option<&str>)) {
             on_attr(name, None);
         }
     }
+    trailing_slash
 }
 
 fn get_attr(attrs: &str, wanted: &str) -> Option<String> {
     let mut found = None;
-    parse_attrs(attrs, |name, val| {
+    let _ = scan_attrs(attrs, |name, val| {
         if found.is_none() && name.eq_ignore_ascii_case(wanted) {
             found = Some(decode_entities(val.unwrap_or("")));
         }
@@ -1138,7 +1242,7 @@ fn get_attr(attrs: &str, wanted: &str) -> Option<String> {
 
 fn has_ignore_attr(attrs: &str) -> bool {
     let mut ignored = false;
-    parse_attrs(attrs, |name, val| {
+    let _ = scan_attrs(attrs, |name, val| {
         if (name.eq_ignore_ascii_case("data-pagefind-ignore")
             || name.eq_ignore_ascii_case("data-talonsearch-ignore"))
             && !val.is_some_and(|v| v.trim().eq_ignore_ascii_case("false"))
@@ -1149,26 +1253,59 @@ fn has_ignore_attr(attrs: &str) -> bool {
     ignored
 }
 
+struct SkipState {
+    tag: String,
+    depth: usize,
+    container_depth: usize,
+}
+
 #[derive(Default)]
-struct SkipTag(Option<(String, usize)>);
+struct SkipTag(Option<SkipState>);
 
 impl SkipTag {
     const fn is_active(&self) -> bool {
         self.0.is_some()
     }
 
+    /// Consumes a tag while inside an ignored subtree. Returns `true` if the tag was swallowed by
+    /// the ignored subtree, or `false` if an HTML5 optional-end-tag rule implicitly closed the
+    /// ignored element so the caller must process `tag` normally.
     fn consume(&mut self, tag: &ParsedTag<'_>) -> bool {
-        let Some((ref stag, ref mut depth)) = self.0 else {
+        let Some(ref mut state) = self.0 else {
             return false;
         };
-        if tag.name == *stag {
+
+        // Track nested containers (e.g. `<ul>` inside `<li data-pagefind-ignore>`) so inner items
+        // do not prematurely trigger sibling/parent implied closures of the outer ignored element.
+        if is_nested_container_for(&state.tag, &tag.name) {
             if tag.is_end {
-                *depth -= 1;
-                if *depth == 0 {
+                if state.container_depth > 0 {
+                    state.container_depth -= 1;
+                    return true;
+                }
+            } else if !tag.self_closing && !is_void_tag(&tag.name) {
+                state.container_depth += 1;
+                return true;
+            }
+        }
+
+        // Handle HTML5 implied end tags when at depth 1 and outside any nested container.
+        if state.depth == 1
+            && state.container_depth == 0
+            && is_implied_close(&state.tag, &tag.name, tag.is_end)
+        {
+            self.0 = None;
+            return false;
+        }
+
+        if tag.name == state.tag {
+            if tag.is_end {
+                state.depth -= 1;
+                if state.depth == 0 {
                     self.0 = None;
                 }
             } else if !tag.self_closing && !is_void_tag(&tag.name) {
-                *depth += 1;
+                state.depth += 1;
             }
         }
         true
@@ -1176,8 +1313,87 @@ impl SkipTag {
 
     fn enter(&mut self, tag: &ParsedTag<'_>) {
         if !tag.self_closing && !is_void_tag(&tag.name) {
-            self.0 = Some((tag.name.clone(), 1));
+            self.0 = Some(SkipState { tag: tag.name.clone(), depth: 1, container_depth: 0 });
         }
+    }
+}
+
+fn is_nested_container_for(skipped: &str, tag: &str) -> bool {
+    match skipped {
+        "li" => matches!(tag, "ul" | "ol" | "menu"),
+        "dt" | "dd" => tag == "dl",
+        "tr" | "td" | "th" => tag == "table",
+        "option" => matches!(tag, "select" | "datalist"),
+        _ => false,
+    }
+}
+
+fn is_implied_close(skipped: &str, tag: &str, is_end: bool) -> bool {
+    match (skipped, is_end) {
+        ("li", false) => tag == "li",
+        ("li", true) => matches!(tag, "ul" | "ol" | "menu"),
+        ("dt" | "dd", false) => matches!(tag, "dt" | "dd"),
+        ("dt" | "dd", true) => tag == "dl",
+        ("option", false) => matches!(tag, "option" | "optgroup"),
+        ("option", true) => matches!(tag, "select" | "optgroup" | "datalist"),
+        ("tr", false) => tag == "tr",
+        ("tr", true) => matches!(tag, "table" | "tbody" | "thead" | "tfoot"),
+        ("td" | "th", false) => matches!(tag, "td" | "th" | "tr"),
+        ("td" | "th", true) => matches!(tag, "tr" | "table" | "tbody" | "thead" | "tfoot"),
+        ("p", false) => matches!(
+            tag,
+            "address"
+                | "article"
+                | "aside"
+                | "blockquote"
+                | "details"
+                | "dialog"
+                | "div"
+                | "dl"
+                | "fieldset"
+                | "figcaption"
+                | "figure"
+                | "footer"
+                | "form"
+                | "h1"
+                | "h2"
+                | "h3"
+                | "h4"
+                | "h5"
+                | "h6"
+                | "header"
+                | "hgroup"
+                | "hr"
+                | "main"
+                | "menu"
+                | "nav"
+                | "ol"
+                | "p"
+                | "pre"
+                | "search"
+                | "section"
+                | "table"
+                | "ul"
+        ),
+        ("p", true) => matches!(
+            tag,
+            "div"
+                | "section"
+                | "main"
+                | "article"
+                | "aside"
+                | "header"
+                | "footer"
+                | "blockquote"
+                | "li"
+                | "dd"
+                | "dt"
+                | "td"
+                | "th"
+                | "body"
+                | "html"
+        ),
+        _ => false,
     }
 }
 
@@ -1205,57 +1421,56 @@ fn track_region(
 }
 
 /// Extracts `<title>` and `<meta name="description" content="...">` from an HTML document,
-/// applying the same skipped-element, raw-text, and `data-*-ignore` subtree rules as content
-/// extraction.
+/// applying the same skipped-element, raw-text/RCDATA, and `data-*-ignore` subtree rules as
+/// content extraction.
 fn extract_html_meta(html: &str) -> (String, String) {
     let mut cursor = HtmlCursor::new(html);
     let mut title = String::new();
     let mut description = String::new();
-    let mut in_title = false;
     let mut skip = SkipTag::default();
 
     while let Some(tok) = cursor.next_token() {
-        match tok {
-            HtmlToken::Text(t) => {
-                if in_title && !skip.is_active() {
-                    title.push_str(&decode_entities(t));
-                }
+        let HtmlToken::Tag(tag, _) = tok else {
+            continue;
+        };
+        // Always consume raw-text (`<script>`, `<style>`) and RCDATA (`<textarea>`, `<title>`)
+        // to their closing tag, even inside an ignored subtree, so inner `<...>` (such as `</div>`
+        // inside JS/CSS/textarea or `< b` in `<title>`) are never tokenized as HTML tags.
+        if !tag.is_end && is_raw_text_tag(&tag.name) {
+            let _ = cursor.consume_until_close(&tag.name);
+            continue;
+        }
+        if !tag.is_end && is_rcdata_tag(&tag.name) {
+            let raw = cursor.consume_until_close(&tag.name);
+            if tag.name == "title"
+                && title.is_empty()
+                && !skip.is_active()
+                && !has_ignore_attr(tag.attrs)
+            {
+                title = collapse_ws(&decode_entities(raw));
             }
-            HtmlToken::Tag(tag, _) => {
-                // Always scan raw-text `<script>` / `<style>` to their closing tag, even inside
-                // an ignored subtree, so `</div>` in JS/CSS strings cannot end skipping early.
-                if !tag.is_end && is_raw_text_tag(&tag.name) {
-                    cursor.skip_raw_text(&tag.name);
-                    continue;
-                }
-                if skip.consume(&tag) {
-                    continue;
-                }
-                if !tag.is_end && (is_always_skipped_tag(&tag.name) || has_ignore_attr(tag.attrs)) {
-                    skip.enter(&tag);
-                    continue;
-                }
-                if tag.name == "title" {
-                    if tag.is_end {
-                        in_title = false;
-                    } else if title.is_empty() && !tag.self_closing {
-                        in_title = true;
-                    }
-                } else if !tag.is_end
-                    && tag.name == "meta"
-                    && description.is_empty()
-                    && get_attr(tag.attrs, "name")
-                        .is_some_and(|n| n.trim().eq_ignore_ascii_case("description"))
-                {
-                    if let Some(content) = get_attr(tag.attrs, "content") {
-                        description = collapse_ws(&content);
-                    }
-                }
+            continue;
+        }
+        if skip.consume(&tag) {
+            continue;
+        }
+        if !tag.is_end && (is_always_skipped_tag(&tag.name) || has_ignore_attr(tag.attrs)) {
+            skip.enter(&tag);
+            continue;
+        }
+        if !tag.is_end
+            && tag.name == "meta"
+            && description.is_empty()
+            && get_attr(tag.attrs, "name")
+                .is_some_and(|n| n.trim().eq_ignore_ascii_case("description"))
+        {
+            if let Some(content) = get_attr(tag.attrs, "content") {
+                description = collapse_ws(&content);
             }
         }
     }
 
-    (collapse_ws(&title), description)
+    (title, description)
 }
 
 /// Finds primary content slices: `<main>` if present, else `<article>`(s) if present,
@@ -1275,8 +1490,8 @@ fn select_html_regions(html: &str) -> Vec<&str> {
         let HtmlToken::Tag(tag, tag_start) = tok else {
             continue;
         };
-        if !tag.is_end && is_raw_text_tag(&tag.name) {
-            cursor.skip_raw_text(&tag.name);
+        if !tag.is_end && (is_raw_text_tag(&tag.name) || is_rcdata_tag(&tag.name)) {
+            let _ = cursor.consume_until_close(&tag.name);
             continue;
         }
         if skip.consume(&tag) {
@@ -1328,33 +1543,119 @@ fn select_html_regions(html: &str) -> Vec<&str> {
     vec![html]
 }
 
+/// Lightweight scan for the first visible `<h1>` inside `regions` when `<title>` is absent,
+/// so the page title is known up front and sections can stream in O(1) memory.
+fn find_first_html_h1(regions: &[&str]) -> String {
+    for region in regions {
+        let mut cursor = HtmlCursor::new(region);
+        let mut skip = SkipTag::default();
+        let mut in_h1 = false;
+        let mut text = String::new();
+
+        while let Some(tok) = cursor.next_token() {
+            match tok {
+                HtmlToken::Text(raw) => {
+                    if in_h1 && !skip.is_active() {
+                        text.push_str(&decode_entities(raw));
+                    }
+                }
+                HtmlToken::Tag(tag, _) => {
+                    if !tag.is_end && (is_raw_text_tag(&tag.name) || is_rcdata_tag(&tag.name)) {
+                        let raw = cursor.consume_until_close(&tag.name);
+                        if in_h1
+                            && tag.name == "textarea"
+                            && !skip.is_active()
+                            && !has_ignore_attr(tag.attrs)
+                        {
+                            push_word_sep(&mut text);
+                            text.push_str(&decode_entities(raw));
+                            push_word_sep(&mut text);
+                        }
+                        continue;
+                    }
+                    if skip.consume(&tag) {
+                        continue;
+                    }
+                    if !tag.is_end
+                        && (is_always_skipped_tag(&tag.name)
+                            || tag.name == "head"
+                            || has_ignore_attr(tag.attrs))
+                    {
+                        skip.enter(&tag);
+                        continue;
+                    }
+                    if tag.name == "h1" {
+                        if !tag.is_end && !tag.self_closing && !in_h1 {
+                            in_h1 = true;
+                            text.clear();
+                        } else if tag.is_end && in_h1 {
+                            in_h1 = false;
+                            let clean = collapse_ws(&text);
+                            if !clean.is_empty() {
+                                return clean;
+                            }
+                        }
+                    } else if in_h1 && !is_inline_tag(&tag.name) {
+                        push_word_sep(&mut text);
+                    }
+                }
+            }
+        }
+        if in_h1 {
+            let clean = collapse_ws(&text);
+            if !clean.is_empty() {
+                return clean;
+            }
+        }
+    }
+    String::new()
+}
+
+fn stream_html_docs(
+    html: &str,
+    page_url: &str,
+    fallback_title: &str,
+    split_sections: bool,
+    on_doc: &mut impl FnMut(SiteDoc) -> io::Result<()>,
+) -> io::Result<()> {
+    let (meta_title, meta_description) = extract_html_meta(html);
+    let regions = select_html_regions(html);
+
+    let page_title = if meta_title.is_empty() {
+        let h1 = find_first_html_h1(&regions);
+        if h1.is_empty() {
+            fallback_title.to_owned()
+        } else {
+            h1
+        }
+    } else {
+        meta_title
+    };
+
+    let mut emitter =
+        PageEmitter::new(page_url, &page_title, &meta_description, split_sections, on_doc);
+    let mut current = SectionDraft::default();
+
+    for region in regions {
+        parse_html_region(region, split_sections, &mut current, &mut emitter)?;
+    }
+    emitter.finish(current)
+}
+
+#[cfg(test)]
 fn extract_html(
     html: &str,
     page_url: &str,
     fallback_title: &str,
     split_sections: bool,
 ) -> Vec<SiteDoc> {
-    let (meta_title, meta_description) = extract_html_meta(html);
-    let regions = select_html_regions(html);
-
-    let mut sections: Vec<SectionDraft> = Vec::new();
-    let mut current = SectionDraft::default();
-    let mut first_h1 = String::new();
-
-    for region in regions {
-        parse_html_region(region, split_sections, &mut first_h1, &mut sections, &mut current);
-    }
-    sections.push(current);
-
-    let page_title = if !meta_title.is_empty() {
-        meta_title
-    } else if !first_h1.is_empty() {
-        first_h1
-    } else {
-        fallback_title.to_owned()
-    };
-
-    finalize_sections(page_url, &page_title, &meta_description, sections, split_sections)
+    let mut docs = Vec::new();
+    stream_html_docs(html, page_url, fallback_title, split_sections, &mut |doc| {
+        docs.push(doc);
+        Ok(())
+    })
+    .unwrap();
+    docs
 }
 
 struct ActiveHeading {
@@ -1363,13 +1664,12 @@ struct ActiveHeading {
     text: String,
 }
 
-fn parse_html_region(
+fn parse_html_region<F: FnMut(SiteDoc) -> io::Result<()>>(
     region: &str,
     split_sections: bool,
-    first_h1: &mut String,
-    sections: &mut Vec<SectionDraft>,
     current: &mut SectionDraft,
-) {
+    emitter: &mut PageEmitter<'_, F>,
+) -> io::Result<()> {
     let mut cursor = HtmlCursor::new(region);
     let mut skip = SkipTag::default();
     let mut code_depth = 0usize;
@@ -1392,7 +1692,25 @@ fn parse_html_region(
             }
             HtmlToken::Tag(tag, _) => {
                 if !tag.is_end && is_raw_text_tag(&tag.name) {
-                    cursor.skip_raw_text(&tag.name);
+                    let _ = cursor.consume_until_close(&tag.name);
+                    continue;
+                }
+                if !tag.is_end && is_rcdata_tag(&tag.name) {
+                    let raw = cursor.consume_until_close(&tag.name);
+                    if tag.name == "textarea" && !skip.is_active() && !has_ignore_attr(tag.attrs) {
+                        let decoded = decode_entities(raw);
+                        if let Some(ref mut h) = heading {
+                            push_word_sep(&mut h.text);
+                            h.text.push_str(&decoded);
+                            push_word_sep(&mut h.text);
+                        } else if code_depth > 0 {
+                            current.code.push_str(&decoded);
+                        } else {
+                            push_word_sep(&mut current.body);
+                            current.body.push_str(&decoded);
+                            push_word_sep(&mut current.body);
+                        }
+                    }
                     continue;
                 }
                 if skip.consume(&tag) {
@@ -1428,13 +1746,10 @@ fn parse_html_region(
                     } else if tag.is_end {
                         if let Some(finished) = heading.take_if(|h| h.level == level) {
                             let clean = collapse_ws(&finished.text);
-                            if level == 1 && first_h1.is_empty() && !clean.is_empty() {
-                                first_h1.clone_from(&clean);
-                            }
                             if let Some(anchor) = finished.anchor {
                                 if !clean.is_empty() {
-                                    sections.push(std::mem::take(current));
-                                    current.anchor = Some(anchor);
+                                    emitter.emit_draft(std::mem::take(current), true)?;
+                                    current.anchor = Some(SectionAnchor::RawHtml(anchor));
                                     current.section = clean;
                                     continue;
                                 }
@@ -1488,14 +1803,12 @@ fn parse_html_region(
     // Flush any unclosed heading at EOF cleanly.
     if let Some(finished) = heading.take() {
         let clean = collapse_ws(&finished.text);
-        if finished.level == 1 && first_h1.is_empty() && !clean.is_empty() {
-            first_h1.clone_from(&clean);
-        }
         if !clean.is_empty() {
             push_word_sep(&mut current.body);
             current.body.push_str(&clean);
         }
     }
+    Ok(())
 }
 
 fn push_word_sep(buf: &mut String) {
@@ -1650,19 +1963,59 @@ fn decode_entity_at(after_amp: &str) -> Option<(String, usize)> {
 // Markdown extraction
 // ---------------------------------------------------------------------------
 
-fn extract_markdown(
+/// Lightweight scan for the first ATX `# ` heading in Markdown (skipping HTML comments and
+/// fenced code blocks) when YAML frontmatter has no `title:`.
+fn find_first_markdown_h1(body_md: &str) -> String {
+    let mut fence: Option<(u8, usize)> = None;
+    let mut in_html_comment = false;
+    for raw_line in body_md.lines() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if let Some((fch, flen)) = fence {
+            if is_closing_fence(line, fch, flen) {
+                fence = None;
+            }
+            continue;
+        }
+        let clean_line = strip_md_html_comments(line, &mut in_html_comment);
+        if let Some(open) = parse_opening_fence(&clean_line) {
+            fence = Some(open);
+            continue;
+        }
+        if let Some((1, heading_raw)) = parse_atx_heading(&clean_line) {
+            let heading = collapse_ws(&strip_inline_markdown(heading_raw));
+            if !heading.is_empty() {
+                return heading;
+            }
+        }
+    }
+    String::new()
+}
+
+fn stream_markdown_docs(
     raw: &str,
     page_url: &str,
     fallback_title: &str,
     split_sections: bool,
-) -> Vec<SiteDoc> {
+    on_doc: &mut impl FnMut(SiteDoc) -> io::Result<()>,
+) -> io::Result<()> {
     let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     let (fm_title, fm_description, body_md) = parse_frontmatter(raw);
 
-    let mut sections: Vec<SectionDraft> = Vec::new();
+    let page_title = if fm_title.is_empty() {
+        let h1 = find_first_markdown_h1(body_md);
+        if h1.is_empty() {
+            fallback_title.to_owned()
+        } else {
+            h1
+        }
+    } else {
+        fm_title.clone()
+    };
+
+    let mut emitter =
+        PageEmitter::new(page_url, &page_title, &fm_description, split_sections, on_doc);
     let mut current = SectionDraft::default();
-    let mut first_h1 = String::new();
-    let mut seen_slugs: HashMap<String, usize> = HashMap::new();
+    let mut used_slugs: HashSet<String> = HashSet::new();
 
     // Active fenced code block state: (fence_char, fence_len).
     let mut fence: Option<(u8, usize)> = None;
@@ -1704,10 +2057,11 @@ fn extract_markdown(
             if heading.is_empty() {
                 continue;
             }
+            // Allocate & reserve every heading's GitHub slug ONCE in rendered order across all
+            // levels (H1..H6) so `# Setup` followed by `## Setup` produces `#setup-1`, and
+            // `## Foo`, `## Foo-1`, `## Foo` produces `#foo`, `#foo-1`, `#foo-2`.
+            let slug = allocate_unique_slug(&github_slug(&heading), &mut used_slugs);
             if level == 1 {
-                if first_h1.is_empty() {
-                    first_h1.clone_from(&heading);
-                }
                 // Keep H1 searchable in body if frontmatter supplied a different title.
                 if !fm_title.is_empty() && fm_title != heading {
                     push_word_sep(&mut current.body);
@@ -1716,9 +2070,8 @@ fn extract_markdown(
                 continue;
             }
             if split_sections && (level == 2 || level == 3) {
-                let slug = unique_slug(&github_slug(&heading), &mut seen_slugs);
-                sections.push(std::mem::take(&mut current));
-                current.anchor = Some(slug);
+                emitter.emit_draft(std::mem::take(&mut current), true)?;
+                current.anchor = Some(SectionAnchor::PreallocatedSlug(slug));
                 current.section = heading;
                 continue;
             }
@@ -1734,17 +2087,102 @@ fn extract_markdown(
             current.body.push_str(&prose);
         }
     }
-    sections.push(current);
 
-    let page_title = if !fm_title.is_empty() {
-        fm_title
-    } else if !first_h1.is_empty() {
-        first_h1
-    } else {
-        fallback_title.to_owned()
+    emitter.finish(current)
+}
+
+#[cfg(test)]
+fn extract_markdown(
+    raw: &str,
+    page_url: &str,
+    fallback_title: &str,
+    split_sections: bool,
+) -> Vec<SiteDoc> {
+    let mut docs = Vec::new();
+    stream_markdown_docs(raw, page_url, fallback_title, split_sections, &mut |doc| {
+        docs.push(doc);
+        Ok(())
+    })
+    .unwrap();
+    docs
+}
+
+/// Returns `true` if `raw` is a YAML block scalar header (`|`, `|-`, `|+`, `>`, `>-`, `>+`,
+/// with optional explicit indentation digit and optional `# comment`).
+fn is_yaml_block_indicator(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let Some(first) = trimmed.as_bytes().first() else {
+        return false;
     };
+    if !matches!(first, b'|' | b'>') {
+        return false;
+    }
+    let after = &trimmed[1..];
+    let header = match after.find([' ', '\t']) {
+        Some(ws) => {
+            let rest = after[ws..].trim_start();
+            if !rest.is_empty() && !rest.starts_with('#') {
+                return false;
+            }
+            &after[..ws]
+        }
+        None => after,
+    };
+    let mut saw_chomp = false;
+    let mut saw_indent = false;
+    for b in header.bytes() {
+        if matches!(b, b'-' | b'+') && !saw_chomp {
+            saw_chomp = true;
+        } else if (b'1'..=b'9').contains(&b) && !saw_indent {
+            saw_indent = true;
+        } else {
+            return false;
+        }
+    }
+    true
+}
 
-    finalize_sections(page_url, &page_title, &fm_description, sections, split_sections)
+/// Reads an indented YAML block scalar starting at `pos` inside `input`, returning
+/// `(collapsed_text, next_pos_at_first_non_indented_line)`.
+fn read_yaml_block_scalar(input: &str, mut pos: usize) -> (String, usize) {
+    let mut lines: Vec<&str> = Vec::new();
+    let mut block_indent: Option<usize> = None;
+
+    while pos <= input.len() {
+        let rest = &input[pos..];
+        let (line_len, next_pos) = match rest.find('\n') {
+            Some(nl) => (nl, pos + nl + 1),
+            None => (rest.len(), input.len() + 1),
+        };
+        let line = rest[..line_len].strip_suffix('\r').unwrap_or(&rest[..line_len]);
+        let trimmed_end = line.trim_end_matches([' ', '\t']);
+        if trimmed_end == "---" || trimmed_end == "..." {
+            break;
+        }
+        if line.trim().is_empty() {
+            lines.push("");
+            pos = next_pos;
+            continue;
+        }
+        let indent = line.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
+        if indent == 0 {
+            break;
+        }
+        let base = *block_indent.get_or_insert(indent);
+        let strip = indent.min(base);
+        lines.push(&line[strip..]);
+        pos = next_pos;
+    }
+
+    let mut combined = String::new();
+    for line in lines {
+        let piece = line.trim();
+        if !piece.is_empty() {
+            push_word_sep(&mut combined);
+            combined.push_str(piece);
+        }
+    }
+    (collapse_ws(&combined), pos)
 }
 
 /// Strips optional YAML frontmatter (`--- ... ---`), returning `(title, description, rest)`.
@@ -1777,10 +2215,21 @@ fn parse_frontmatter(input: &str) -> (String, String, &str) {
         if !line.starts_with([' ', '\t']) {
             if let Some((k, v)) = line.split_once(':') {
                 let key = k.trim();
-                if key == "title" && title.is_empty() {
-                    title = collapse_ws(&unquote_yaml_scalar(v));
-                } else if key == "description" && description.is_empty() {
-                    description = collapse_ws(&unquote_yaml_scalar(v));
+                if (key == "title" && title.is_empty())
+                    || (key == "description" && description.is_empty())
+                {
+                    let (value, advanced) = if is_yaml_block_indicator(v) {
+                        read_yaml_block_scalar(input, next_pos)
+                    } else {
+                        (collapse_ws(&unquote_yaml_scalar(v)), next_pos)
+                    };
+                    if key == "title" {
+                        title = value;
+                    } else {
+                        description = value;
+                    }
+                    pos = advanced;
+                    continue;
                 }
             }
         }
@@ -1900,13 +2349,45 @@ fn is_link_reference_def(trimmed: &str) -> bool {
     close > 1 && !trimmed[1..close].contains('[')
 }
 
+/// Maps each backtick run's start index to `(close_start, close_end)` of the immediately
+/// following backtick run of the exact same length, in strictly O(N) time and space.
+fn precompute_backtick_spans<T: Copy + PartialEq>(
+    seq: &[T],
+    tick: T,
+) -> HashMap<usize, (usize, usize)> {
+    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0usize;
+    while i < seq.len() {
+        if seq[i] == tick {
+            let start = i;
+            while i < seq.len() && seq[i] == tick {
+                i += 1;
+            }
+            runs.push((start, i - start));
+        } else {
+            i += 1;
+        }
+    }
+    let mut next_of_len: HashMap<usize, usize> = HashMap::new();
+    let mut spans: HashMap<usize, (usize, usize)> = HashMap::new();
+    for (start, len) in runs.into_iter().rev() {
+        if let Some(&close_start) = next_of_len.get(&len) {
+            spans.insert(start, (close_start, close_start + len));
+        }
+        next_of_len.insert(len, start);
+    }
+    spans
+}
+
 /// Strips HTML comments (`<!-- ... -->`, including multi-line comments) from a Markdown line
-/// while leaving inline backtick code spans (such as `` `<!-- example -->` ``) intact.
+/// while leaving inline backtick code spans (such as `` `<!-- example -->` ``) intact, in O(N).
 fn strip_md_html_comments(line: &str, in_comment: &mut bool) -> String {
     if !*in_comment && !line.contains("<!--") {
         return line.to_owned();
     }
     let bytes = line.as_bytes();
+    let spans =
+        if bytes.contains(&b'`') { precompute_backtick_spans(bytes, b'`') } else { HashMap::new() };
     let mut out = String::with_capacity(line.len());
     let mut i = 0usize;
     while i < bytes.len() {
@@ -1918,31 +2399,16 @@ fn strip_md_html_comments(line: &str, in_comment: &mut bool) -> String {
                 break;
             }
         } else if bytes[i] == b'`' {
-            // Preserve inline code spans verbatim so `` `<!-- ... -->` `` is not treated as a comment.
+            // Preserve matched inline code spans verbatim in O(1); advance past unmatched runs in O(run).
             let start = i;
-            let mut ticks = 0usize;
-            while i < bytes.len() && bytes[i] == b'`' {
-                ticks += 1;
-                i += 1;
-            }
-            let mut j = i;
-            let mut closed = None;
-            while j < bytes.len() {
-                if bytes[j] == b'`' {
-                    let mut k = 0usize;
-                    while j + k < bytes.len() && bytes[j + k] == b'`' {
-                        k += 1;
-                    }
-                    if k == ticks {
-                        closed = Some(j + k);
-                        break;
-                    }
-                    j += k;
-                } else {
-                    j += 1;
+            let end = if let Some(&(_, after)) = spans.get(&start) {
+                after
+            } else {
+                while i < bytes.len() && bytes[i] == b'`' {
+                    i += 1;
                 }
-            }
-            let end = closed.unwrap_or(i);
+                i
+            };
             out.push_str(&line[start..end]);
             i = end;
         } else if bytes[i..].starts_with(b"<!--") {
@@ -1994,15 +2460,16 @@ struct InlinePairs {
 }
 
 /// Precomputes matching `[`/`]`, `(`/`)`, and backtick code spans in strictly O(N) time so
-/// [`strip_inline_markdown`] never backtracks quadratically on unmatched brackets or parens.
+/// [`strip_inline_markdown`] never backtracks quadratically on unmatched brackets, parens, or
+/// distinct-length backtick runs.
 fn precompute_inline_pairs(chars: &[char]) -> InlinePairs {
+    let raw_spans = precompute_backtick_spans(chars, '`');
     let mut close_bracket: HashMap<usize, usize> = HashMap::new();
     let mut close_paren: HashMap<usize, usize> = HashMap::new();
     let mut code_spans: HashMap<usize, (usize, usize)> = HashMap::new();
 
     let mut bracket_stack: Vec<usize> = Vec::new();
     let mut paren_stack: Vec<usize> = Vec::new();
-    let mut unclosed_ticks: HashSet<usize> = HashSet::new();
 
     let mut i = 0usize;
     while i < chars.len() {
@@ -2011,39 +2478,13 @@ fn precompute_inline_pairs(chars: &[char]) -> InlinePairs {
                 i += 2;
             }
             '`' => {
-                let start = i;
-                let mut ticks = 0usize;
-                while i + ticks < chars.len() && chars[i + ticks] == '`' {
-                    ticks += 1;
-                }
-                let content_start = i + ticks;
-                if unclosed_ticks.contains(&ticks) {
-                    i = content_start;
-                    continue;
-                }
-                let mut j = content_start;
-                let mut found = None;
-                while j < chars.len() {
-                    if chars[j] == '`' {
-                        let mut k = 0usize;
-                        while j + k < chars.len() && chars[j + k] == '`' {
-                            k += 1;
-                        }
-                        if k == ticks {
-                            found = Some((j, j + k));
-                            break;
-                        }
-                        j += k;
-                    } else {
-                        j += 1;
-                    }
-                }
-                if let Some((end, after)) = found {
-                    code_spans.insert(start, (end, after));
+                if let Some(&(end, after)) = raw_spans.get(&i) {
+                    code_spans.insert(i, (end, after));
                     i = after;
                 } else {
-                    unclosed_ticks.insert(ticks);
-                    i = content_start;
+                    while i < chars.len() && chars[i] == '`' {
+                        i += 1;
+                    }
                 }
             }
             '[' => {
@@ -2196,93 +2637,143 @@ fn github_slug(heading: &str) -> String {
     }
 }
 
-fn unique_slug(base: &str, seen: &mut HashMap<String, usize>) -> String {
-    let count = seen.entry(base.to_owned()).or_insert(0);
-    let result = if *count == 0 { base.to_owned() } else { format!("{base}-{}", *count) };
-    *count += 1;
-    result
+/// Allocates a unique slug against `used` (which records every assigned slug in the document),
+/// returning `base` if free, else the lowest `base-1`, `base-2`, ... not already in `used`.
+fn allocate_unique_slug(base: &str, used: &mut HashSet<String>) -> String {
+    if used.insert(base.to_owned()) {
+        return base.to_owned();
+    }
+    let mut n = 1usize;
+    loop {
+        let candidate = format!("{base}-{n}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        n += 1;
+    }
 }
 
 // ---------------------------------------------------------------------------
 // Finalizing documents per page
 // ---------------------------------------------------------------------------
 
-fn finalize_sections(
-    page_url: &str,
-    page_title: &str,
-    meta_description: &str,
-    mut drafts: Vec<SectionDraft>,
+/// Streams finalized `SiteDoc`s one section at a time so pages with long URLs and thousands
+/// of headings never retain a `Vec<SiteDoc>` of all section URLs in memory simultaneously.
+struct PageEmitter<'a, F> {
+    page_url: SharedStr,
+    page_title: SharedStr,
+    meta_description: &'a str,
     split_sections: bool,
-) -> Vec<SiteDoc> {
-    if !meta_description.is_empty() {
-        if let Some(root) = drafts.first_mut() {
-            let clean_root = collapse_ws(&root.body);
-            if !clean_root.contains(meta_description) {
-                if clean_root.is_empty() {
-                    meta_description.clone_into(&mut root.body);
-                } else {
-                    root.body = format!("{meta_description} {clean_root}");
-                }
-            }
+    used_anchors: HashSet<String>,
+    is_root: bool,
+    emitted_any: bool,
+    on_doc: F,
+}
+
+impl<'a, F: FnMut(SiteDoc) -> io::Result<()>> PageEmitter<'a, F> {
+    fn new(
+        page_url: &str,
+        page_title: &str,
+        meta_description: &'a str,
+        split_sections: bool,
+        on_doc: F,
+    ) -> Self {
+        Self {
+            page_url: SharedStr::new(page_url),
+            page_title: SharedStr::new(truncate_utf8(page_title, MAX_TITLE_BYTES)),
+            meta_description,
+            split_sections,
+            used_anchors: HashSet::new(),
+            is_root: true,
+            emitted_any: false,
+            on_doc,
         }
     }
 
-    let shared_title = SharedStr::new(truncate_utf8(page_title, MAX_TITLE_BYTES));
-    let shared_page_url = SharedStr::new(page_url);
+    fn emit_draft(&mut self, mut draft: SectionDraft, has_following_split: bool) -> io::Result<()> {
+        let was_root = self.is_root;
+        self.is_root = false;
 
-    let has_named_sections = split_sections && drafts.iter().skip(1).any(|d| d.anchor.is_some());
-    let mut seen_anchors: HashMap<String, usize> = HashMap::new();
-    let mut docs = Vec::with_capacity(drafts.len());
+        if was_root && !self.meta_description.is_empty() {
+            let clean_root = collapse_ws(&draft.body);
+            if !clean_root.contains(self.meta_description) {
+                if clean_root.is_empty() {
+                    self.meta_description.clone_into(&mut draft.body);
+                } else {
+                    draft.body = format!("{} {clean_root}", self.meta_description);
+                }
+            }
+        }
 
-    for (idx, draft) in drafts.into_iter().enumerate() {
         let body = collapse_ws(&draft.body);
         let code = clean_code(&draft.code);
         let section_raw = collapse_ws(&draft.section);
         let section = truncate_utf8(&section_raw, MAX_TITLE_BYTES).to_owned();
 
         // Skip an empty root intro when the page starts straight with a split heading.
-        if idx == 0 && has_named_sections && body.is_empty() && code.is_empty() {
-            continue;
+        if was_root
+            && self.split_sections
+            && has_following_split
+            && body.is_empty()
+            && code.is_empty()
+        {
+            return Ok(());
         }
         // Skip empty trailing/duplicate sections that have no heading and no content.
-        if idx > 0 && draft.is_empty() && section.is_empty() {
-            continue;
+        if !was_root && body.is_empty() && code.is_empty() && section.is_empty() {
+            return Ok(());
         }
 
-        let url = match draft.anchor {
-            Some(anchor) => {
+        let full_url = match draft.anchor {
+            Some(SectionAnchor::RawHtml(anchor)) => {
                 let encoded = percent_encode_component(&anchor);
-                let unique = unique_slug(&encoded, &mut seen_anchors);
-                format!("{page_url}#{unique}")
+                let unique = allocate_unique_slug(&encoded, &mut self.used_anchors);
+                format!("{}#{unique}", self.page_url.as_str())
             }
-            None => page_url.to_owned(),
+            Some(SectionAnchor::PreallocatedSlug(slug)) => {
+                let encoded = percent_encode_component(&slug);
+                format!("{}#{encoded}", self.page_url.as_str())
+            }
+            None => self.page_url.as_str().to_owned(),
         };
 
-        docs.push(SiteDoc {
-            id: bounded_doc_id(&url),
-            title: shared_title.clone(),
+        // Keep unique deterministic `id` derived from `full_url`, and enforce `MAX_TEXT_VALUE_BYTES`
+        // (4096) on the `url` filter field identically across `--out`, `--ndjson`, and `--json`.
+        let id = bounded_doc_id(&full_url);
+        let url = if full_url.len() <= MAX_TEXT_VALUE_BYTES {
+            full_url
+        } else {
+            self.page_url.as_str().to_owned()
+        };
+
+        self.emitted_any = true;
+        (self.on_doc)(SiteDoc {
+            id,
+            title: self.page_title.clone(),
             section,
             code,
             body,
             url,
-            page_url: shared_page_url.clone(),
-        });
+            page_url: self.page_url.clone(),
+        })
     }
 
-    // Ensure every page yields at least one document when it has a title.
-    if docs.is_empty() && !shared_title.is_empty() {
-        docs.push(SiteDoc {
-            id: bounded_doc_id(page_url),
-            title: shared_title,
-            section: String::new(),
-            code: String::new(),
-            body: meta_description.to_owned(),
-            url: page_url.to_owned(),
-            page_url: shared_page_url,
-        });
+    fn finish(mut self, last_draft: SectionDraft) -> io::Result<()> {
+        self.emit_draft(last_draft, false)?;
+        if !self.emitted_any && !self.page_title.is_empty() {
+            let url = self.page_url.as_str().to_owned();
+            (self.on_doc)(SiteDoc {
+                id: bounded_doc_id(&url),
+                title: self.page_title,
+                section: String::new(),
+                code: String::new(),
+                body: self.meta_description.to_owned(),
+                url,
+                page_url: self.page_url,
+            })?;
+        }
+        Ok(())
     }
-
-    docs
 }
 
 // ---------------------------------------------------------------------------
@@ -2332,9 +2823,10 @@ fn paths_overlap(a: &Path, b: &Path) -> bool {
 }
 
 /// Validates normalized `--out` and `--ndjson` destinations before anything is created or written.
-/// Both targets must be new (non-existent) and non-overlapping.
+/// Both targets must be new (non-existent), free of symlink path components, and non-overlapping.
 fn validate_output_destinations(out_dir: Option<&Path>, ndjson: Option<&Path>) -> io::Result<()> {
     if let Some(out) = out_dir {
+        refuse_symlink_components(out, out)?;
         match fs::symlink_metadata(out) {
             Ok(_) => {
                 return Err(fail(format!(
@@ -2348,6 +2840,7 @@ fn validate_output_destinations(out_dir: Option<&Path>, ndjson: Option<&Path>) -
     }
 
     if let Some(path) = ndjson.filter(|p| *p != Path::new("-")) {
+        refuse_symlink_components(path, path)?;
         match fs::symlink_metadata(path) {
             Ok(_) => {
                 return Err(fail(format!("{} already exists", path.display())));
@@ -2379,11 +2872,14 @@ fn validate_output_destinations(out_dir: Option<&Path>, ndjson: Option<&Path>) -
     Ok(())
 }
 
-/// Streaming index writer that builds exclusively into a brand-new `--out` directory created via
-/// atomic `fs::create_dir`, never touching or removing any pre-existing directory.
+/// Streaming index writer that builds inside a private (mode `0700`) sibling staging directory
+/// and publishes into the absent `--out` path only after compaction succeeds, never exposing a
+/// half-built index at `--out` or removing any pre-existing directory.
 struct FreshIndex {
     out: PathBuf,
     parent: PathBuf,
+    staging: PathBuf,
+    published: bool,
     engine: Option<TalonEngine>,
     batch: Vec<talonsearch_core::DocInput>,
     batch_bytes: usize,
@@ -2391,23 +2887,37 @@ struct FreshIndex {
 
 impl FreshIndex {
     fn create(out: &Path, language: StemmerMode) -> io::Result<Self> {
+        match fs::symlink_metadata(out) {
+            Ok(_) => {
+                return Err(fail(format!(
+                    "{} already exists; choose a new directory or remove it first",
+                    out.display()
+                )));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+
         let parent =
             out.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")).to_owned();
         fs::create_dir_all(&parent)?;
-        fs::create_dir(out).map_err(|e| match e.kind() {
-            io::ErrorKind::AlreadyExists => fail(format!(
-                "{} already exists; choose a new directory or remove it first",
-                out.display()
-            )),
-            _ => e,
-        })?;
+        let name = out.file_name().unwrap_or_default().to_string_lossy();
+        let pid = std::process::id();
+        let mut n = 0usize;
+        let staging = loop {
+            let candidate = parent.join(format!(".{name}.index-site-{pid}-{n}.tmp"));
+            match create_private_dir(&candidate) {
+                Ok(()) => break candidate,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => n += 1,
+                Err(e) => return Err(e),
+            }
+        };
 
         let schema = site_schema(language);
-        let engine = match TalonEngine::create_empty(out, schema) {
+        let engine = match TalonEngine::create_empty(&staging, schema) {
             Ok(eng) => eng,
             Err(e) => {
-                // Safe: `out` was just created exclusively by our `fs::create_dir` above.
-                let _ = fs::remove_dir_all(out);
+                let _ = fs::remove_dir_all(&staging);
                 return Err(e);
             }
         };
@@ -2415,6 +2925,8 @@ impl FreshIndex {
         Ok(Self {
             out: out.to_owned(),
             parent,
+            staging,
+            published: false,
             engine: Some(engine),
             batch: Vec::new(),
             batch_bytes: 0,
@@ -2453,25 +2965,50 @@ impl FreshIndex {
     }
 
     fn commit(mut self) -> io::Result<()> {
-        if let Err(e) = self.flush_batch() {
-            self.abort();
-            return Err(e);
-        }
+        self.flush_batch()?;
         let eng = self.engine.take().expect("engine open until commit");
-        let compacted = eng.compact(1);
+        eng.compact(1)?;
         drop(eng);
-        if let Err(e) = compacted {
-            let _ = fs::remove_dir_all(&self.out);
-            return Err(e);
+
+        // Refuse to clobber a competing destination created while we were building.
+        match fs::symlink_metadata(&self.out) {
+            Ok(_) => {
+                return Err(fail(format!(
+                    "{} already exists; choose a new directory or remove it first",
+                    self.out.display()
+                )));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
         }
-        let _ = talonsearch_core::sync_dir(&self.parent);
+
+        fs::rename(&self.staging, &self.out).map_err(|e| match e.kind() {
+            io::ErrorKind::AlreadyExists | io::ErrorKind::DirectoryNotEmpty => fail(format!(
+                "{} already exists; choose a new directory or remove it first",
+                self.out.display()
+            )),
+            _ => e,
+        })?;
+        self.published = true;
+        talonsearch_core::sync_dir(&self.parent)?;
         Ok(())
     }
 
     fn abort(mut self) {
         drop(self.engine.take());
-        // Safe: `self.out` was exclusively created by `FreshIndex::create`.
-        let _ = fs::remove_dir_all(&self.out);
+        if !self.published {
+            let _ = fs::remove_dir_all(&self.staging);
+            self.published = true;
+        }
+    }
+}
+
+impl Drop for FreshIndex {
+    fn drop(&mut self) {
+        drop(self.engine.take());
+        if !self.published {
+            let _ = fs::remove_dir_all(&self.staging);
+        }
     }
 }
 
@@ -2555,7 +3092,7 @@ impl StagedNdjson {
                     let _ = fs::remove_file(&part);
                     return Err(e);
                 }
-                let _ = talonsearch_core::sync_dir(&parent);
+                talonsearch_core::sync_dir(&parent)?;
                 Ok(())
             }
         }
@@ -3094,22 +3631,47 @@ echo "real_code_output"
         symlink(&site, &link_site).unwrap();
         symlink(&real_out_target, &link_out).unwrap();
 
-        // Symlinked `<site-dir>` root is refused with no suffix, `/`, `/.`, and `/./`.
-        for candidate in [
+        // Symlinked `<site-dir>` root is refused with no suffix, `/`, `/.`, `/./`, nested `link/sub`,
+        // and relative `link/sub`.
+        fs::create_dir_all(site.join("public")).unwrap();
+        fs::write(site.join("public/index.html"), "<title>Nested</title><p>Sub</p>").unwrap();
+        let nested_abs = link_site.join("public");
+        let mut candidates = vec![
             link_site.clone(),
             PathBuf::from(format!("{}/", link_site.display())),
             PathBuf::from(format!("{}/.", link_site.display())),
             PathBuf::from(format!("{}/./", link_site.display())),
-        ] {
+            nested_abs.clone(),
+        ];
+        if let Ok(cwd) = std::env::current_dir() {
+            // Build a thread-safe relative path from `cwd` to `link_site/public` without mutating cwd.
+            let cwd_comps: Vec<_> = cwd.components().collect();
+            let target_comps: Vec<_> = nested_abs.components().collect();
+            let common =
+                cwd_comps.iter().zip(target_comps.iter()).take_while(|(a, b)| a == b).count();
+            if common > 0 {
+                let mut rel = PathBuf::new();
+                for _ in common..cwd_comps.len() {
+                    rel.push("..");
+                }
+                for comp in &target_comps[common..] {
+                    rel.push(comp.as_os_str());
+                }
+                candidates.push(rel);
+            }
+        }
+        for candidate in candidates {
             let err = collect_site_docs(&candidate, None, &[], true, MAX_FILE_BYTES).unwrap_err();
             assert!(err.to_string().contains("symbolic link"), "{}: {err}", candidate.display());
         }
 
-        // Symlinked `--out` (including `out-link/.` and `out-link/./`) is refused without writing.
+        // Symlinked `--out` (including `out-link/.`, `out-link/./`, and nested `out-link/new-idx`)
+        // is refused without writing.
         for out_candidate in [
             link_out.clone(),
             PathBuf::from(format!("{}/.", link_out.display())),
             PathBuf::from(format!("{}/./", link_out.display())),
+            link_out.join("new-idx"),
         ] {
             let opts = SiteOptions {
                 site_dir: site.clone(),
@@ -3127,11 +3689,139 @@ echo "real_code_output"
 
         // Real root skips internal symlinks cleanly.
         let extracted = collect_site_docs(&site, None, &[], true, MAX_FILE_BYTES).unwrap();
-        assert_eq!(extracted.pages, 1);
-        assert_eq!(extracted.docs.len(), 1);
-        assert_eq!(extracted.docs[0].title, "Root");
+        assert_eq!(extracted.pages, 2);
+        assert_eq!(extracted.docs.len(), 2);
+        assert!(extracted.docs.iter().any(|d| d.title == "Root"));
+        assert!(extracted.docs.iter().any(|d| d.title == "Nested"));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unquoted_trailing_slash_attributes_do_not_self_close_html_elements() {
+        let html = r"<main>
+            <div data-talonsearch-ignore data-url=/docs/>draft text</div>
+            <p>visible</p>
+        </main>";
+        let docs = extract_html(html, "/page.html", "page", true);
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0].body, "visible");
+        assert!(!docs[0].body.contains("draft text"));
+
+        let html_id = r"<main><h2 id=api/>Heading</h2><p>Details</p></main>";
+        let docs = extract_html(html_id, "/page.html", "page", true);
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0].url, "/page.html#api%2F");
+        assert_eq!(docs[0].section, "Heading");
+        assert_eq!(docs[0].body, "Details");
+
+        // Foreign `<svg ... />` with standalone `/` outside attribute values still self-closes.
+        let svg_html = r#"<main><svg viewBox="0 0 10 10" /><p>after svg</p></main>"#;
+        let docs = extract_html(svg_html, "/svg.html", "svg", true);
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0].body, "after svg");
+    }
+
+    #[test]
+    fn rcdata_textarea_and_title_do_not_tokenize_inner_angle_brackets() {
+        let html = r#"<!doctype html>
+<html>
+<head>
+  <div data-talonsearch-ignore>
+    <title></div></title>
+    <meta name="description" content="leaked secret meta">
+  </div>
+  <title>a < b &amp; c</title>
+</head>
+<body>
+  <main>
+    <div data-talonsearch-ignore><textarea></div></textarea><p>draft note</p></div>
+    <p>visible</p>
+  </main>
+</body>
+</html>"#;
+
+        let docs = extract_html(html, "/rcdata.html", "fallback", true);
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0].title, "a < b & c");
+        assert_eq!(docs[0].body, "visible");
+        assert!(!docs[0].body.contains("draft note"));
+        assert!(!docs[0].body.contains("leaked secret meta"));
+    }
+
+    #[test]
+    fn site_relative_dot_slash_excludes_normalize_prefix_and_globs() {
+        let site = temp_dir("dot_slash_excludes");
+        fs::create_dir_all(site.join("drafts/sub")).unwrap();
+        fs::create_dir_all(site.join("drafts-guide")).unwrap();
+
+        fs::write(site.join("index.html"), "<title>Home</title><p>Hello</p>").unwrap();
+        fs::write(site.join("drafts/a.md"), "# Draft A").unwrap();
+        fs::write(site.join("drafts/sub/b.md"), "# Draft B").unwrap();
+        fs::write(site.join("drafts/keep.html"), "<title>Draft HTML</title><p>Keep</p>").unwrap();
+        fs::write(site.join("drafts-guide/index.html"), "<title>Drafts Guide</title><p>Keep</p>")
+            .unwrap();
+
+        // Prefix rule `./drafts` skips `/drafts/...` while keeping `/drafts-guide/index.html`.
+        let extracted =
+            collect_site_docs(&site, None, &["./drafts".to_owned()], true, MAX_FILE_BYTES).unwrap();
+        let urls: Vec<&str> = extracted.docs.iter().map(|d| d.url.as_str()).collect();
+        assert_eq!(urls, vec!["/drafts-guide/", "/"]);
+
+        // Glob rule `./drafts/**/*.md` skips nested Markdown under `/drafts` while keeping HTML
+        // and `/drafts-guide/index.html`.
+        let extracted2 =
+            collect_site_docs(&site, None, &["./drafts/**/*.md".to_owned()], true, MAX_FILE_BYTES)
+                .unwrap();
+        let urls2: Vec<&str> = extracted2.docs.iter().map(|d| d.url.as_str()).collect();
+        assert_eq!(urls2, vec!["/drafts/keep.html", "/drafts-guide/", "/"]);
+
+        let _ = fs::remove_dir_all(&site);
+    }
+
+    #[test]
+    fn streams_thousands_of_sections_with_long_page_url_without_buffering_vec() {
+        use std::fmt::Write as _;
+
+        let long_url = format!("/{}", "segment/".repeat(300));
+        assert!(long_url.len() > 2_000);
+
+        // HTML streaming: 3,000 headings, verify `PageEmitter` emits one `SiteDoc` at a time
+        // without retaining prior sections (`Arc::strong_count == 2`: emitter + current doc).
+        let mut html = String::from("<html><head><title>Large Page</title></head><body><main>");
+        for i in 0..3_000 {
+            let _ = write!(html, "<h2 id=\"s{i}\">Section {i}</h2><p>Body {i}</p>");
+        }
+        html.push_str("</main></body></html>");
+
+        let mut html_count = 0usize;
+        stream_html_docs(&html, &long_url, "large", true, &mut |doc| {
+            assert_eq!(Arc::strong_count(&doc.page_url.0), 2);
+            assert_eq!(Arc::strong_count(&doc.title.0), 2);
+            assert!(doc.url.starts_with(&long_url));
+            assert!(doc.id.len() <= MAX_KEY_BYTES);
+            html_count += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(html_count, 3_000);
+
+        // Markdown streaming: 3,000 headings, same O(1) live `SiteDoc` invariant.
+        let mut md = String::from("# Large Markdown\n\n");
+        for i in 0..3_000 {
+            let _ = write!(md, "## Section {i}\n\nBody {i}\n\n");
+        }
+        let mut md_count = 0usize;
+        stream_markdown_docs(&md, &long_url, "large", true, &mut |doc| {
+            assert_eq!(Arc::strong_count(&doc.page_url.0), 2);
+            assert_eq!(Arc::strong_count(&doc.title.0), 2);
+            assert!(doc.url.starts_with(&long_url));
+            assert!(doc.id.len() <= MAX_KEY_BYTES);
+            md_count += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(md_count, 3_000);
     }
 
     #[test]
@@ -3377,5 +4067,268 @@ const idx = await TalonBrowserIndex.openOrCreate("docs", { schema });
         drop(eng2);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fresh_index_stages_in_private_dir_and_refuses_competing_target() {
+        let root = temp_dir("fresh_staging");
+        let out = root.join("published-idx");
+
+        // Staging build keeps `out` absent and uses mode 0700 on Unix.
+        let staged = FreshIndex::create(&out, StemmerMode::English).unwrap();
+        assert!(!out.exists(), "out must not exist before commit");
+        let staging_path = staged.staging.clone();
+        assert!(staging_path.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&staging_path).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+        staged.abort();
+        assert!(!staging_path.exists());
+        assert!(!out.exists());
+
+        // Competing destination created mid-build is preserved and staging is cleaned up.
+        let staged2 = FreshIndex::create(&out, StemmerMode::English).unwrap();
+        let staging_path2 = staged2.staging.clone();
+        fs::create_dir(&out).unwrap();
+        fs::write(out.join("keep.txt"), "do-not-clobber").unwrap();
+        let err = staged2.commit().unwrap_err();
+        assert!(err.to_string().contains("already exists"), "{err}");
+        assert_eq!(fs::read_to_string(out.join("keep.txt")).unwrap(), "do-not-clobber");
+        assert!(!staging_path2.exists());
+
+        // Clean build publishes with mode 0700 and no staging leftovers.
+        let out2 = root.join("clean-idx");
+        let staged3 = FreshIndex::create(&out2, StemmerMode::English).unwrap();
+        let staging_path3 = staged3.staging.clone();
+        staged3.commit().unwrap();
+        assert!(out2.join("manifest.json").exists());
+        assert!(!staging_path3.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&out2).unwrap().permissions().mode() & 0o777, 0o700);
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn html_implied_end_tags_close_ignored_elements_cleanly() {
+        let html = r"<main><ul><li data-pagefind-ignore>draft<li>published</ul><p>installation instructions</p></main>";
+        let docs = extract_html(html, "/list.html", "list", true);
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0].body, "published installation instructions");
+        assert!(!docs[0].body.contains("draft"));
+
+        // Nested list inside an ignored `<li>` stays skipped until the outer sibling `<li>`.
+        let nested = r"<main><ul><li data-pagefind-ignore>outer<ul><li>nested</li></ul>tail<li>visible</ul></main>";
+        let docs2 = extract_html(nested, "/nested.html", "nested", true);
+        assert_eq!(docs2.len(), 1);
+        assert_eq!(docs2[0].body, "visible");
+
+        // Implied closes on `<p>`, `<dt>`, and `<td>`.
+        let others = r"<main><p data-talonsearch-ignore>ignored para<div>kept div</div><dl><dt data-pagefind-ignore>secret term<dd>kept def</dl><table><tr><td data-talonsearch-ignore>hidden cell<td>kept cell</table></main>";
+        let docs3 = extract_html(others, "/others.html", "others", true);
+        assert_eq!(docs3.len(), 1);
+        assert_eq!(docs3[0].body, "kept div kept def kept cell");
+    }
+
+    #[test]
+    fn markdown_heading_slugs_reserve_all_levels_and_prevent_suffix_collisions() {
+        let md = r"# Setup
+
+## Setup
+Second setup heading.
+
+## Disk & memory profile
+Profile details.
+
+## Foo
+First foo.
+
+## Foo-1
+Explicit foo-1.
+
+## Foo
+Second foo must become foo-2, not foo-1-1.
+
+#### Notes
+Deep notes heading.
+
+## Notes
+Later H2 notes must become notes-1.
+";
+        let docs = extract_markdown(md, "/doc", "doc", true);
+        let urls: Vec<&str> = docs.iter().map(|d| d.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            vec![
+                "/doc#setup-1",
+                "/doc#disk--memory-profile",
+                "/doc#foo",
+                "/doc#foo-1",
+                "/doc#foo-2",
+                "/doc#notes-1",
+            ]
+        );
+    }
+
+    #[test]
+    fn enforces_max_text_value_bytes_4096_across_out_ndjson_and_json() {
+        let root = temp_dir("url_limit");
+        let make_site = |label: &str, url_len: usize| -> (PathBuf, String) {
+            let site = root.join(label);
+            fs::create_dir_all(&site).unwrap();
+            // `index.html` maps to `/`, so `base_url` + `/` has length `url_len`.
+            let base = format!("/{}", "a".repeat(url_len - 2));
+            assert_eq!(base.len() + 1, url_len);
+            fs::write(
+                site.join("index.html"),
+                "<title>Boundary Page</title><main><p>Intro</p><h2 id=\"sec\">Section</h2><p>Body</p></main>",
+            )
+            .unwrap();
+            (site, base)
+        };
+
+        // 4095 and 4096 byte encoded `page_url` succeed across `--out`, `--ndjson`, and `--json`,
+        // capping section `url` to `page_url` when `#sec` would exceed 4096 while keeping unique IDs.
+        for (label, len) in [("len4095", 4095usize), ("len4096", 4096usize)] {
+            let (site, base) = make_site(label, len);
+            let out = root.join(format!("{label}-idx"));
+            let ndjson = root.join(format!("{label}.ndjson"));
+            let opts = SiteOptions {
+                site_dir: site.clone(),
+                out_dir: Some(out.clone()),
+                base_url: Some(base.clone()),
+                exclude: vec![],
+                language: StemmerMode::English,
+                sections: true,
+                ndjson: Some(ndjson.display().to_string()),
+                json: false,
+            };
+            let summary = run(&opts).unwrap().unwrap();
+            assert_eq!(summary.documents, 2);
+
+            let eng = TalonEngine::open(&out).unwrap();
+            assert_eq!(eng.sizes().documents, 2);
+            let ndjson_text = fs::read_to_string(&ndjson).unwrap();
+            let lines: Vec<Value> =
+                ndjson_text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+            assert_eq!(lines.len(), 2);
+            for line in &lines {
+                let u = line["url"].as_str().unwrap();
+                let pu = line["page_url"].as_str().unwrap();
+                assert!(u.len() <= MAX_TEXT_VALUE_BYTES);
+                assert_eq!(pu.len(), len);
+                // Every emitted doc ingests cleanly into the site schema.
+                eng.mapper().read_doc(line.as_object().unwrap()).unwrap();
+            }
+            assert_ne!(lines[0]["id"], lines[1]["id"]);
+            drop(eng);
+
+            // `--json` path also succeeds via `stream_site_docs`.
+            let extracted =
+                collect_site_docs(&site, Some(&base), &[], true, MAX_FILE_BYTES).unwrap();
+            assert_eq!(extracted.docs.len(), 2);
+            assert!(extracted.docs.iter().all(|d| d.url.len() <= MAX_TEXT_VALUE_BYTES));
+        }
+
+        // 4097-byte encoded `page_url` fails consistently across `--out`, `--ndjson`, and `--json`
+        // without creating partial outputs.
+        let (site_over, base_over) = make_site("len4097", 4097);
+        let out_over = root.join("over-idx");
+        let ndjson_over = root.join("over.ndjson");
+        assert!(run(&SiteOptions {
+            site_dir: site_over.clone(),
+            out_dir: Some(out_over.clone()),
+            base_url: Some(base_over.clone()),
+            exclude: vec![],
+            language: StemmerMode::English,
+            sections: true,
+            ndjson: None,
+            json: false,
+        })
+        .is_err());
+        assert!(!out_over.exists());
+
+        assert!(run(&SiteOptions {
+            site_dir: site_over.clone(),
+            out_dir: None,
+            base_url: Some(base_over.clone()),
+            exclude: vec![],
+            language: StemmerMode::English,
+            sections: true,
+            ndjson: Some(ndjson_over.display().to_string()),
+            json: false,
+        })
+        .is_err());
+        assert!(!ndjson_over.exists());
+
+        assert!(run(&SiteOptions {
+            site_dir: site_over,
+            out_dir: None,
+            base_url: Some(base_over),
+            exclude: vec![],
+            language: StemmerMode::English,
+            sections: true,
+            ndjson: None,
+            json: true,
+        })
+        .is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn backtick_runs_of_distinct_lengths_are_linear_in_comments_and_inline_md() {
+        let mut line = String::new();
+        for len in 1..=800 {
+            for _ in 0..len {
+                line.push('`');
+            }
+            line.push('x');
+        }
+        let with_comment = format!("{line}<!-- hidden comment -->tail");
+
+        let started = Instant::now();
+        let mut in_comment = false;
+        let stripped = strip_md_html_comments(&with_comment, &mut in_comment);
+        assert!(!in_comment);
+        assert!(stripped.ends_with("xtail"));
+        assert!(!stripped.contains("hidden comment"));
+
+        let inline = strip_inline_markdown(&stripped);
+        assert!(inline.ends_with("xtail"));
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "distinct backtick runs took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn markdown_frontmatter_parses_yaml_block_scalars_for_title_and_description() {
+        let md = r"---
+title: >-
+  Getting Started
+  with TalonSearch
+description: |
+  Fast embedded search.
+  Zero dependencies.
+tags:
+  - docs
+---
+
+Body paragraph stays intact.
+";
+        let docs = extract_markdown(md, "/start", "start", true);
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0].title, "Getting Started with TalonSearch");
+        assert!(docs[0].body.contains("Fast embedded search. Zero dependencies."));
+        assert!(docs[0].body.contains("Body paragraph stays intact."));
+        assert!(!docs[0].title.contains(">-"));
+        assert!(!docs[0].body.contains('|'));
     }
 }
