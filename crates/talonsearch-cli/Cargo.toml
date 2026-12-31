@@ -16,6 +16,8 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
+memchr.workspace = true
+rayon.workspace = true
 ring = "0.17"
 rustc-hash.workspace = true
 serde.workspace = true

@@ -482,6 +482,8 @@ name = "talonsearch-cli"
 version = "0.1.1"
 dependencies = [
  "bun_malloc",
+ "memchr",
+ "rayon",
  "ring",
  "rustc-hash",
  "serde",

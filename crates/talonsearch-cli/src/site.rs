@@ -3,10 +3,11 @@
 
 use crate::backup::private;
 use crate::config::fail;
+use rayon::prelude::*;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Serialize, Serializer};
-use serde_json::{Map, Value};
+use serde_json::Value;
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::ops::Deref;
@@ -17,8 +18,8 @@ use talonsearch_core::freeze::create_private_dir;
 use talonsearch_core::mapping::{xxh64, MAX_KEY_BYTES};
 use talonsearch_core::own::MAX_TEXT_VALUE_BYTES;
 use talonsearch_core::{
-    decode_attr_entities, decode_html_entities, is_combining_mark, FieldList, IndexSchema,
-    StemmerMode, TalonEngine,
+    decode_attr_entities, decode_html_entities, is_combining_mark, DocInput, DocMapper, FieldList,
+    IndexSchema, StemmerMode, TalonEngine,
 };
 
 /// Maximum bytes read from any single HTML or Markdown file (16 MiB).
@@ -26,9 +27,16 @@ const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 /// Maximum byte length kept for a page title or section heading.
 const MAX_TITLE_BYTES: usize = 4 * 1024;
 /// Number of documents buffered before flushing a batch to the engine.
-const INDEX_BATCH_DOCS: usize = 5_000;
-/// Approximate text bytes buffered before flushing a batch to the engine (16 MiB).
-const INDEX_BATCH_BYTES: usize = 16 * 1024 * 1024;
+const INDEX_BATCH_DOCS: usize = 32_768;
+/// Approximate text bytes buffered before flushing a batch to the engine (64 MiB).
+const INDEX_BATCH_BYTES: usize = 64 * 1024 * 1024;
+/// Minimum file count before engaging parallel Rayon extraction waves.
+const PARALLEL_MIN_FILES: usize = 16;
+/// Number of files processed per bounded parallel extraction wave.
+const PARALLEL_WAVE_FILES: usize = 256;
+/// Files above this byte size stream sequentially in O(1) memory instead of buffering a page's
+/// `Vec<SiteDoc>` inside a parallel wave.
+const PARALLEL_INLINE_FILE_BYTES: u64 = 512 * 1024;
 
 /// Cheaply cloneable string shared across sections of the same page (such as `title` and `page_url`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -261,7 +269,7 @@ fn run_with_ndjson_stdout(
                 writer.write_doc(&doc)?;
             }
             if let Some(index) = index_writer.as_mut() {
-                index.push_doc(&doc)?;
+                index.push_doc(doc)?;
             }
             Ok(())
         },
@@ -488,6 +496,122 @@ pub(crate) fn collect_site_docs(
     Ok(ExtractedSite { pages: stats.pages, skipped_large: stats.skipped_large, docs })
 }
 
+struct PlannedFile {
+    rel_path: String,
+    abs_path: PathBuf,
+    kind: FileKind,
+    page_url: String,
+}
+
+enum ParallelPageOutcome {
+    Docs(Vec<SiteDoc>),
+    SkippedLarge,
+    StreamSequentially,
+}
+
+fn read_and_extract_page_for_wave(
+    file_plan: &PlannedFile,
+    sections: bool,
+    max_file_bytes: u64,
+    scratch: &mut MdInlineScratch,
+) -> io::Result<ParallelPageOutcome> {
+    let file = File::open(&file_plan.abs_path)?;
+    let meta_len = file.metadata()?.len();
+    if meta_len > max_file_bytes {
+        return Ok(ParallelPageOutcome::SkippedLarge);
+    }
+    if meta_len > PARALLEL_INLINE_FILE_BYTES {
+        return Ok(ParallelPageOutcome::StreamSequentially);
+    }
+    let mut buf = Vec::with_capacity(meta_len as usize);
+    file.take(max_file_bytes.saturating_add(1)).read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_file_bytes {
+        return Ok(ParallelPageOutcome::SkippedLarge);
+    }
+    let text = String::from_utf8(buf)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
+    let stem = fallback_title_from_rel(&file_plan.rel_path);
+    let mut docs = Vec::new();
+    let mut collect = |doc: SiteDoc| -> io::Result<()> {
+        docs.push(doc);
+        Ok(())
+    };
+    match file_plan.kind {
+        FileKind::Html => {
+            stream_html_docs(&text, &file_plan.page_url, &stem, sections, &mut collect)?;
+        }
+        FileKind::Markdown => {
+            stream_markdown_docs_with_scratch(
+                &text,
+                &file_plan.page_url,
+                &stem,
+                sections,
+                scratch,
+                &mut collect,
+            )?;
+        }
+    }
+    Ok(ParallelPageOutcome::Docs(docs))
+}
+
+fn emit_deduped_doc(
+    mut doc: SiteDoc,
+    seen_id_hashes: &mut FxHashSet<u64>,
+    stats: &mut WalkStats,
+    on_doc: &mut impl FnMut(SiteDoc) -> io::Result<()>,
+) -> io::Result<()> {
+    let hash = xxh64(doc.id.as_bytes());
+    if !seen_id_hashes.insert(hash) {
+        let base_id = doc.id.clone();
+        let mut suffix = 1usize;
+        loop {
+            let candidate = bounded_doc_id(&format!("{base_id}-{suffix}"));
+            if seen_id_hashes.insert(xxh64(candidate.as_bytes())) {
+                doc.id = candidate;
+                break;
+            }
+            suffix += 1;
+        }
+    }
+    stats.documents += 1;
+    on_doc(doc)
+}
+
+fn stream_planned_page_sequential(
+    file_plan: &PlannedFile,
+    sections: bool,
+    max_file_bytes: u64,
+    scratch: &mut MdInlineScratch,
+    seen_id_hashes: &mut FxHashSet<u64>,
+    stats: &mut WalkStats,
+    on_doc: &mut impl FnMut(SiteDoc) -> io::Result<()>,
+) -> io::Result<()> {
+    let Some(text) = read_file_capped(&file_plan.abs_path, &file_plan.rel_path, max_file_bytes)?
+    else {
+        stats.skipped_large += 1;
+        return Ok(());
+    };
+    stats.pages += 1;
+    let stem = fallback_title_from_rel(&file_plan.rel_path);
+    let mut emit = |doc: SiteDoc| emit_deduped_doc(doc, seen_id_hashes, stats, on_doc);
+    match file_plan.kind {
+        FileKind::Html => {
+            stream_html_docs(&text, &file_plan.page_url, &stem, sections, &mut emit)?;
+        }
+        FileKind::Markdown => {
+            stream_markdown_docs_with_scratch(
+                &text,
+                &file_plan.page_url,
+                &stem,
+                sections,
+                scratch,
+                &mut emit,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 /// Walks `site_dir` deterministically and streams every extracted document to `on_doc`.
 fn stream_site_docs(
     site_dir: &Path,
@@ -495,6 +619,18 @@ fn stream_site_docs(
     excludes: &[String],
     sections: bool,
     max_file_bytes: u64,
+    on_doc: impl FnMut(SiteDoc) -> io::Result<()>,
+) -> io::Result<WalkStats> {
+    stream_site_docs_inner(site_dir, base_url, excludes, sections, max_file_bytes, true, on_doc)
+}
+
+fn stream_site_docs_inner(
+    site_dir: &Path,
+    base_url: Option<&str>,
+    excludes: &[String],
+    sections: bool,
+    max_file_bytes: u64,
+    allow_parallel: bool,
     mut on_doc: impl FnMut(SiteDoc) -> io::Result<()>,
 ) -> io::Result<WalkStats> {
     let rules: Vec<ExcludeRule> = excludes.iter().filter_map(|p| ExcludeRule::parse(p)).collect();
@@ -503,7 +639,7 @@ fn stream_site_docs(
 
     // Validate all encoded page URLs against `MAX_TEXT_VALUE_BYTES` (4096) up front so `--out`,
     // `--ndjson`, and `--json` enforce the exact same filter-value limit before emitting anything.
-    let mut planned: Vec<(String, PathBuf, FileKind, String)> = Vec::with_capacity(files.len());
+    let mut planned: Vec<PlannedFile> = Vec::with_capacity(files.len());
     for (rel_path, abs_path, kind) in files {
         let page_url = build_page_url(&rel_path, kind, base_url);
         if page_url.len() > MAX_TEXT_VALUE_BYTES {
@@ -512,40 +648,62 @@ fn stream_site_docs(
                 page_url.len()
             )));
         }
-        planned.push((rel_path, abs_path, kind, page_url));
+        planned.push(PlannedFile { rel_path, abs_path, kind, page_url });
     }
 
     let mut stats = WalkStats::default();
-    let mut seen_id_hashes: HashSet<u64> = HashSet::new();
+    let mut seen_id_hashes: FxHashSet<u64> = FxHashSet::default();
+    let mut scratch = MdInlineScratch::default();
 
-    for (rel_path, abs_path, kind, page_url) in planned {
-        let Some(text) = read_file_capped(&abs_path, &rel_path, max_file_bytes)? else {
-            stats.skipped_large += 1;
-            continue;
-        };
-        stats.pages += 1;
-        let stem = fallback_title_from_rel(&rel_path);
-        let mut emit = |mut doc: SiteDoc| -> io::Result<()> {
-            let hash = xxh64(doc.id.as_bytes());
-            if !seen_id_hashes.insert(hash) {
-                let base_id = doc.id.clone();
-                let mut suffix = 1usize;
-                loop {
-                    let candidate = bounded_doc_id(&format!("{base_id}-{suffix}"));
-                    if seen_id_hashes.insert(xxh64(candidate.as_bytes())) {
-                        doc.id = candidate;
-                        break;
-                    }
-                    suffix += 1;
+    if !allow_parallel || planned.len() < PARALLEL_MIN_FILES {
+        for file_plan in &planned {
+            stream_planned_page_sequential(
+                file_plan,
+                sections,
+                max_file_bytes,
+                &mut scratch,
+                &mut seen_id_hashes,
+                &mut stats,
+                &mut on_doc,
+            )?;
+        }
+        return Ok(stats);
+    }
+
+    for wave in planned.chunks(PARALLEL_WAVE_FILES) {
+        let extracted: Vec<io::Result<ParallelPageOutcome>> = wave
+            .par_iter()
+            .map_init(MdInlineScratch::default, |worker_scratch, file_plan| {
+                read_and_extract_page_for_wave(file_plan, sections, max_file_bytes, worker_scratch)
+            })
+            .collect();
+
+        for (file_plan, outcome) in wave.iter().zip(extracted) {
+            match outcome? {
+                ParallelPageOutcome::SkippedLarge => {
+                    talonsearch_core::log!(
+                        "talonsearch: skipping /{} (exceeds {max_file_bytes} byte limit)",
+                        file_plan.rel_path
+                    );
+                    stats.skipped_large += 1;
                 }
-            }
-            stats.documents += 1;
-            on_doc(doc)
-        };
-        match kind {
-            FileKind::Html => stream_html_docs(&text, &page_url, &stem, sections, &mut emit)?,
-            FileKind::Markdown => {
-                stream_markdown_docs(&text, &page_url, &stem, sections, &mut emit)?;
+                ParallelPageOutcome::StreamSequentially => {
+                    stream_planned_page_sequential(
+                        file_plan,
+                        sections,
+                        max_file_bytes,
+                        &mut scratch,
+                        &mut seen_id_hashes,
+                        &mut stats,
+                        &mut on_doc,
+                    )?;
+                }
+                ParallelPageOutcome::Docs(docs) => {
+                    stats.pages += 1;
+                    for doc in docs {
+                        emit_deduped_doc(doc, &mut seen_id_hashes, &mut stats, &mut on_doc)?;
+                    }
+                }
             }
         }
     }
@@ -807,13 +965,14 @@ fn walk_dir(
 
 fn read_file_capped(path: &Path, rel_path: &str, max_bytes: u64) -> io::Result<Option<String>> {
     let file = File::open(path)?;
-    if file.metadata()?.len() > max_bytes {
+    let meta_len = file.metadata()?.len();
+    if meta_len > max_bytes {
         talonsearch_core::log!(
             "talonsearch: skipping /{rel_path} (exceeds {max_bytes} byte limit)"
         );
         return Ok(None);
     }
-    let mut buf = Vec::new();
+    let mut buf = Vec::with_capacity(usize::try_from(meta_len.min(max_bytes)).unwrap_or(0));
     file.take(max_bytes.saturating_add(1)).read_to_end(&mut buf)?;
     if buf.len() as u64 > max_bytes {
         talonsearch_core::log!(
@@ -827,11 +986,16 @@ fn read_file_capped(path: &Path, rel_path: &str, max_bytes: u64) -> io::Result<O
 }
 
 /// Percent-encodes one URL path segment or fragment identifier per RFC 3986 (leaving unreserved
-/// ASCII `A-Za-z0-9-._~` verbatim and encoding `#`, `%`, `?`, spaces, and non-ASCII bytes).
-fn percent_encode_component(raw: &str) -> String {
+/// ASCII `A-Za-z0-9-._~` verbatim and encoding `#`, `%`, `?`, spaces, and non-ASCII bytes),
+/// borrowing `raw` with zero allocation when all bytes are unreserved.
+fn percent_encode_component(raw: &str) -> Cow<'_, str> {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::with_capacity(raw.len());
-    for &b in raw.as_bytes() {
+    let bytes = raw.as_bytes();
+    if bytes.iter().all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')) {
+        return Cow::Borrowed(raw);
+    }
+    let mut out = String::with_capacity(raw.len() + 8);
+    for &b in bytes {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
             out.push(char::from(b));
         } else {
@@ -840,11 +1004,17 @@ fn percent_encode_component(raw: &str) -> String {
             out.push(char::from(HEX[(b & 0x0f) as usize]));
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 /// Percent-encodes each `/`-separated segment of a relative path while preserving `/` separators.
 fn encode_rel_segments(rel: &str) -> String {
+    if rel
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'.' | b'_' | b'~'))
+    {
+        return rel.to_owned();
+    }
     rel.split('/').map(percent_encode_component).collect::<Vec<_>>().join("/")
 }
 
@@ -968,20 +1138,83 @@ struct SectionDraft {
     anchor: Option<SectionAnchor>,
     section: String,
     body: String,
+    body_pending_ws: bool,
     code: String,
+}
+
+impl SectionDraft {
+    #[inline]
+    fn push_body(&mut self, text: &str) {
+        append_collapsed_ws(&mut self.body, &mut self.body_pending_ws, text);
+    }
+
+    #[inline]
+    fn push_body_sep(&mut self) {
+        if !self.body.is_empty() {
+            self.body_pending_ws = true;
+        }
+    }
+}
+
+/// ASCII-lowercased HTML tag name stored inline on the stack (zero heap allocation for all tag
+/// names up to 23 bytes, covering every HTML5/SVG/MathML tag and almost all custom elements).
+#[derive(Clone, Debug)]
+enum TagName {
+    Inline { buf: [u8; 23], len: u8 },
+    Heap(Box<str>),
+}
+
+impl TagName {
+    #[inline]
+    fn from_raw(raw: &str) -> Self {
+        let bytes = raw.as_bytes();
+        if bytes.len() <= 23 {
+            let mut buf = [0u8; 23];
+            for (dst, &src) in buf.iter_mut().zip(bytes) {
+                *dst = src.to_ascii_lowercase();
+            }
+            Self::Inline { buf, len: bytes.len() as u8 }
+        } else {
+            Self::Heap(raw.to_ascii_lowercase().into_boxed_str())
+        }
+    }
+
+    #[inline]
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Inline { buf, len } => &buf[..usize::from(*len)],
+            Self::Heap(s) => s.as_bytes(),
+        }
+    }
+}
+
+impl PartialEq for TagName {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_bytes() == other.as_bytes()
+    }
+}
+
+impl Eq for TagName {}
+
+impl PartialEq<&[u8]> for TagName {
+    #[inline]
+    fn eq(&self, other: &&[u8]) -> bool {
+        self.as_bytes() == *other
+    }
 }
 
 #[derive(Debug, Clone)]
 struct ParsedTag<'a> {
-    name: String,
+    name: TagName,
     is_end: bool,
     self_closing: bool,
     attrs: &'a str,
 }
 
-const fn is_void_tag(name: &str) -> bool {
+const fn is_void_tag(name: &[u8]) -> bool {
     matches!(
-        name.as_bytes(),
+        name,
         b"area"
             | b"base"
             | b"br"
@@ -999,9 +1232,9 @@ const fn is_void_tag(name: &str) -> bool {
     )
 }
 
-const fn is_inline_tag(name: &str) -> bool {
+const fn is_inline_tag(name: &[u8]) -> bool {
     matches!(
-        name.as_bytes(),
+        name,
         b"a" | b"abbr"
             | b"acronym"
             | b"b"
@@ -1038,24 +1271,21 @@ const fn is_inline_tag(name: &str) -> bool {
     )
 }
 
-const fn is_always_skipped_tag(name: &str) -> bool {
-    matches!(
-        name.as_bytes(),
-        b"script" | b"style" | b"noscript" | b"template" | b"svg" | b"nav" | b"footer"
-    )
+const fn is_always_skipped_tag(name: &[u8]) -> bool {
+    matches!(name, b"script" | b"style" | b"noscript" | b"template" | b"svg" | b"nav" | b"footer")
 }
 
-const fn is_raw_text_tag(name: &str) -> bool {
-    matches!(name.as_bytes(), b"script" | b"style")
+const fn is_raw_text_tag(name: &[u8]) -> bool {
+    matches!(name, b"script" | b"style")
 }
 
-const fn is_rcdata_tag(name: &str) -> bool {
-    matches!(name.as_bytes(), b"textarea" | b"title")
+const fn is_rcdata_tag(name: &[u8]) -> bool {
+    matches!(name, b"textarea" | b"title")
 }
 
 /// Foreign elements where HTML5 honors a standalone trailing `/` as self-closing.
-const fn is_foreign_self_closing_tag(name: &str) -> bool {
-    matches!(name.as_bytes(), b"svg" | b"math")
+const fn is_foreign_self_closing_tag(name: &[u8]) -> bool {
+    matches!(name, b"svg" | b"math")
 }
 
 /// Linear-time scanner over HTML comments, declarations, tags, and text slices.
@@ -1085,7 +1315,7 @@ impl<'a> HtmlCursor<'a> {
             }
             if bytes[self.pos] != b'<' {
                 let start = self.pos;
-                let next_lt = bytes[start..].iter().position(|&b| b == b'<');
+                let next_lt = memchr::memchr(b'<', &bytes[start..]);
                 self.pos = next_lt.map_or(bytes.len(), |off| start + off);
                 return Some(HtmlToken::Text(&self.html[start..self.pos]));
             }
@@ -1137,13 +1367,14 @@ impl<'a> HtmlCursor<'a> {
             while name_end < tag_end - 1 && !b" \t\n\r\x0c/>".contains(&bytes[name_end]) {
                 name_end += 1;
             }
-            let name = self.html[name_start..name_end].to_ascii_lowercase();
+            let name = TagName::from_raw(&self.html[name_start..name_end]);
             let attrs = self.html[name_end..tag_end - 1].trim_ascii();
             // Only treat a standalone `/` outside any attribute value as self-closing, and per HTML5
             // never self-close ordinary non-void HTML elements (such as `div` or `h2`).
             let self_closing = !is_end
-                && (is_void_tag(&name)
-                    || (is_foreign_self_closing_tag(&name) && scan_attrs(attrs, |_, _| ())));
+                && (is_void_tag(name.as_bytes())
+                    || (is_foreign_self_closing_tag(name.as_bytes())
+                        && scan_attrs(attrs, |_, _| ())));
             self.pos = tag_end;
             return Some(HtmlToken::Tag(ParsedTag { name, is_end, self_closing, attrs }, start));
         }
@@ -1174,11 +1405,11 @@ impl<'a> HtmlCursor<'a> {
 
     /// Consumes raw-text (`<script>`, `<style>`) or RCDATA (`<textarea>`, `<title>`) content up
     /// to the matching closing tag (or EOF), returning the inner slice before the closing tag.
-    fn consume_until_close(&mut self, tag_name: &str) -> &'a str {
+    fn consume_until_close(&mut self, tag_name: &[u8]) -> &'a str {
         let start = self.pos;
         let bytes = self.html.as_bytes();
         if let Some((tag_start, after_tag)) =
-            find_close_tag_in(bytes, start, tag_name.as_bytes(), &mut self.trust_quotes)
+            find_close_tag_in(bytes, start, tag_name, &mut self.trust_quotes)
         {
             self.pos = after_tag;
             return &self.html[start..tag_start];
@@ -1197,7 +1428,7 @@ fn find_tag_end_in(bytes: &[u8], from: usize, trust_quotes: &mut bool) -> Option
             b'>' => return Some(i + 1),
             b'<' => break,
             b'"' | b'\'' if before == b'=' && *trust_quotes => {
-                if let Some(len) = bytes[i + 1..].iter().position(|&c| c == b) {
+                if let Some(len) = memchr::memchr(b, &bytes[i + 1..]) {
                     i += 1 + len;
                 } else {
                     saw_unclosed = true;
@@ -1225,7 +1456,7 @@ fn find_close_tag_in(
     trust_quotes: &mut bool,
 ) -> Option<(usize, usize)> {
     let mut at = from;
-    while let Some(off) = bytes[at..].iter().position(|&b| b == b'<') {
+    while let Some(off) = memchr::memchr(b'<', &bytes[at..]) {
         let tag_start = at + off;
         at = tag_start + 1;
         let Some(after_slash) = bytes[at..].strip_prefix(b"/") else {
@@ -1246,18 +1477,16 @@ fn find_close_tag_in(
     None
 }
 
+#[inline]
 fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() {
-        return Some(0);
-    }
-    haystack.windows(needle.len()).position(|w| w == needle)
+    memchr::memmem::find(haystack, needle)
 }
 
 /// Parses HTML attributes from the slice inside `<tag ...>`, calling `on_attr(name, value)` and
 /// returning `true` iff a standalone `/` self-closing marker appeared after all attributes.
 /// Per HTML5, `/` inside an unquoted attribute value (such as `data-url=/docs/` or `id=api/`)
 /// belongs to that value rather than closing the tag.
-fn scan_attrs(raw: &str, mut on_attr: impl FnMut(&str, Option<&str>)) -> bool {
+fn scan_attrs<'a>(raw: &'a str, mut on_attr: impl FnMut(&'a str, Option<&'a str>)) -> bool {
     let bytes = raw.as_bytes();
     let mut i = 0;
     let mut trailing_slash = false;
@@ -1325,6 +1554,9 @@ fn scan_attrs(raw: &str, mut on_attr: impl FnMut(&str, Option<&str>)) -> bool {
 }
 
 fn get_attr(attrs: &str, wanted: &str) -> Option<String> {
+    if attrs.is_empty() {
+        return None;
+    }
     let mut found = None;
     let _ = scan_attrs(attrs, |name, val| {
         if found.is_none() && name.eq_ignore_ascii_case(wanted) {
@@ -1334,7 +1566,34 @@ fn get_attr(attrs: &str, wanted: &str) -> Option<String> {
     found
 }
 
+/// Extracts `content` from a `<meta name="description" content="...">` tag in one attribute scan.
+fn get_meta_description_content(attrs: &str) -> Option<String> {
+    if attrs.is_empty() {
+        return None;
+    }
+    let mut name_raw: Option<&str> = None;
+    let mut content_raw: Option<&str> = None;
+    let _ = scan_attrs(attrs, |name, val| {
+        if name_raw.is_none() && name.eq_ignore_ascii_case("name") {
+            name_raw = Some(val.unwrap_or(""));
+        } else if content_raw.is_none() && name.eq_ignore_ascii_case("content") {
+            content_raw = Some(val.unwrap_or(""));
+        }
+    });
+    let name = name_raw?;
+    let decoded_name = decode_attr_entities(name);
+    if !decoded_name.trim().eq_ignore_ascii_case("description") {
+        return None;
+    }
+    let content = content_raw?;
+    Some(collapse_ws(&decode_attr_entities(content)))
+}
+
+#[inline]
 fn has_ignore_attr(attrs: &str) -> bool {
+    if attrs.is_empty() {
+        return false;
+    }
     let mut ignored = false;
     let _ = scan_attrs(attrs, |name, val| {
         let ignore_marker = (name.eq_ignore_ascii_case("data-pagefind-ignore")
@@ -1368,7 +1627,7 @@ impl NestedContainer {
 }
 
 struct SkipState {
-    tag: String,
+    tag: TagName,
     depth: usize,
     /// Stack of `(container_kind, saved_depth)` for nested containers opened inside the skipped
     /// element so closing a nested container unwinds any unclosed inner elements back to the
@@ -1381,7 +1640,7 @@ struct SkipState {
     /// Stack of non-void elements opened inside a skipped `<p>` so their end tags (e.g.
     /// `</button>` inside `<p hidden><button>...</button>More</figure>`) do not trigger an
     /// ancestor end-tag implied close of `<p>`.
-    open_in_p: Vec<String>,
+    open_in_p: Vec<TagName>,
 }
 
 #[derive(Default)]
@@ -1392,15 +1651,15 @@ impl SkipTag {
         self.0.is_some()
     }
 
-    fn active_tag(&self) -> Option<&str> {
-        self.0.as_ref().map(|s| s.tag.as_str())
+    fn active_tag(&self) -> Option<&[u8]> {
+        self.0.as_ref().map(|s| s.tag.as_bytes())
     }
 
     /// Returns `true` if `text` should be skipped. Per HTML5 tree construction ("in head"),
     /// non-whitespace text implicitly closes an unclosed `<head>` so body text is not lost.
     fn skips_text(&mut self, text: &str) -> bool {
         if let Some(ref state) = self.0 {
-            if state.tag == "head"
+            if state.tag.as_bytes() == b"head"
                 && state.depth == 1
                 && state.container_depths.is_empty()
                 && !text.trim().is_empty()
@@ -1420,11 +1679,13 @@ impl SkipTag {
         let Some(ref mut state) = self.0 else {
             return false;
         };
+        let state_tag = state.tag.as_bytes();
+        let tag_bytes = tag.name.as_bytes();
 
         // Track nested containers (e.g. `<ul>` inside `<li data-pagefind-ignore>`) with their
         // entry depth so inner unclosed items do not leak extra depth after the nested container
         // closes or prematurely trigger sibling/parent implied closures of the outer element.
-        if let Some(container) = nested_container_tag(&state.tag, &tag.name) {
+        if let Some(container) = nested_container_tag(state_tag, tag_bytes) {
             if tag.is_end {
                 if state.container_counts[container as usize] > 0 {
                     if let Some(idx) =
@@ -1438,7 +1699,7 @@ impl SkipTag {
                         return true;
                     }
                 }
-            } else if !tag.self_closing && !is_void_tag(&tag.name) {
+            } else if !tag.self_closing && !is_void_tag(tag_bytes) {
                 state.container_depths.push((container, state.depth));
                 state.container_counts[container as usize] += 1;
                 return true;
@@ -1447,8 +1708,9 @@ impl SkipTag {
 
         // For a skipped `<p>` outside `<template>`, unwind inner elements opened inside `<p>`
         // before testing ancestor end-tag implied closure.
-        if state.tag == "p" && state.depth == 1 && state.container_depths.is_empty() && tag.is_end {
-            if let Some(idx) = state.open_in_p.iter().rposition(|n| n == &tag.name) {
+        if state_tag == b"p" && state.depth == 1 && state.container_depths.is_empty() && tag.is_end
+        {
+            if let Some(idx) = state.open_in_p.iter().rposition(|n| n.as_bytes() == tag_bytes) {
                 state.open_in_p.truncate(idx);
                 return true;
             }
@@ -1457,19 +1719,19 @@ impl SkipTag {
         // Handle HTML5 implied end tags when at depth 1 and outside any nested container.
         if state.depth == 1
             && state.container_depths.is_empty()
-            && is_implied_close(&state.tag, &tag.name, tag.is_end)
+            && is_implied_close(state_tag, tag_bytes, tag.is_end)
         {
             self.0 = None;
             return false;
         }
 
-        if state.tag == "p"
+        if state_tag == b"p"
             && state.depth == 1
             && state.container_depths.is_empty()
             && !tag.is_end
             && !tag.self_closing
-            && !is_void_tag(&tag.name)
-            && tag.name != "p"
+            && !is_void_tag(tag_bytes)
+            && tag_bytes != b"p"
         {
             if state.open_in_p.len() < 128 {
                 state.open_in_p.push(tag.name.clone());
@@ -1477,7 +1739,7 @@ impl SkipTag {
             return true;
         }
 
-        if tag.name == state.tag {
+        if tag_bytes == state_tag {
             if tag.is_end {
                 let min_depth = state.container_depths.last().map_or(0, |&(_, d)| d);
                 if state.depth > min_depth {
@@ -1486,7 +1748,7 @@ impl SkipTag {
                         self.0 = None;
                     }
                 }
-            } else if !tag.self_closing && !is_void_tag(&tag.name) {
+            } else if !tag.self_closing && !is_void_tag(tag_bytes) {
                 state.depth += 1;
             }
         }
@@ -1494,7 +1756,7 @@ impl SkipTag {
     }
 
     fn enter(&mut self, tag: &ParsedTag<'_>) {
-        if !tag.self_closing && !is_void_tag(&tag.name) {
+        if !tag.self_closing && !is_void_tag(tag.name.as_bytes()) {
             self.0 = Some(SkipState {
                 tag: tag.name.clone(),
                 depth: 1,
@@ -1506,106 +1768,106 @@ impl SkipTag {
     }
 }
 
-fn nested_container_tag(skipped: &str, tag: &str) -> Option<NestedContainer> {
-    if tag == "template" && skipped != "template" {
+fn nested_container_tag(skipped: &[u8], tag: &[u8]) -> Option<NestedContainer> {
+    if tag == b"template" && skipped != b"template" {
         return Some(NestedContainer::Template);
     }
     match skipped {
-        "li" => match tag {
-            "ul" => Some(NestedContainer::Ul),
-            "ol" => Some(NestedContainer::Ol),
-            "menu" => Some(NestedContainer::Menu),
+        b"li" => match tag {
+            b"ul" => Some(NestedContainer::Ul),
+            b"ol" => Some(NestedContainer::Ol),
+            b"menu" => Some(NestedContainer::Menu),
             _ => None,
         },
-        "dt" | "dd" if tag == "dl" => Some(NestedContainer::Dl),
-        "colgroup" | "thead" | "tbody" | "tfoot" | "tr" | "td" | "th" if tag == "table" => {
+        b"dt" | b"dd" if tag == b"dl" => Some(NestedContainer::Dl),
+        b"colgroup" | b"thead" | b"tbody" | b"tfoot" | b"tr" | b"td" | b"th" if tag == b"table" => {
             Some(NestedContainer::Table)
         }
-        "option" => match tag {
-            "select" => Some(NestedContainer::Select),
-            "datalist" => Some(NestedContainer::Datalist),
+        b"option" => match tag {
+            b"select" => Some(NestedContainer::Select),
+            b"datalist" => Some(NestedContainer::Datalist),
             _ => None,
         },
-        "optgroup" if tag == "select" => Some(NestedContainer::Select),
-        "rt" | "rp" if tag == "ruby" => Some(NestedContainer::Ruby),
+        b"optgroup" if tag == b"select" => Some(NestedContainer::Select),
+        b"rt" | b"rp" if tag == b"ruby" => Some(NestedContainer::Ruby),
         _ => None,
     }
 }
 
-fn is_implied_close(skipped: &str, tag: &str, is_end: bool) -> bool {
+fn is_implied_close(skipped: &[u8], tag: &[u8], is_end: bool) -> bool {
     match (skipped, is_end) {
-        ("head", false) => !matches!(
+        (b"head", false) => !matches!(
             tag,
-            "base"
-                | "basefont"
-                | "bgsound"
-                | "head"
-                | "link"
-                | "meta"
-                | "noscript"
-                | "script"
-                | "style"
-                | "template"
-                | "title"
+            b"base"
+                | b"basefont"
+                | b"bgsound"
+                | b"head"
+                | b"link"
+                | b"meta"
+                | b"noscript"
+                | b"script"
+                | b"style"
+                | b"template"
+                | b"title"
         ),
-        ("head", true) => tag == "html",
-        ("li", false) => tag == "li",
-        ("li", true) => matches!(tag, "ul" | "ol" | "menu"),
-        ("dt" | "dd", false) => matches!(tag, "dt" | "dd"),
-        ("dt" | "dd", true) => tag == "dl",
-        ("option", false) => matches!(tag, "option" | "optgroup" | "hr"),
-        ("option", true) => matches!(tag, "select" | "optgroup" | "datalist"),
-        ("optgroup", false) => matches!(tag, "optgroup" | "hr"),
-        ("optgroup", true) => tag == "select",
-        ("colgroup", false) => !matches!(tag, "col" | "template"),
-        ("thead" | "tbody" | "tfoot", false) => matches!(tag, "thead" | "tbody" | "tfoot"),
-        ("colgroup" | "thead" | "tbody" | "tfoot", true) => tag == "table",
-        ("tr", false) => tag == "tr",
-        ("tr", true) => matches!(tag, "table" | "tbody" | "thead" | "tfoot"),
-        ("td" | "th", false) => matches!(tag, "td" | "th" | "tr"),
-        ("td" | "th", true) => matches!(tag, "tr" | "table" | "tbody" | "thead" | "tfoot"),
-        ("rt" | "rp", false) => matches!(tag, "rt" | "rp"),
-        ("rt" | "rp", true) => tag == "ruby",
-        ("p", false) => matches!(
+        (b"head", true) => tag == b"html",
+        (b"li", false) => tag == b"li",
+        (b"li", true) => matches!(tag, b"ul" | b"ol" | b"menu"),
+        (b"dt" | b"dd", false) => matches!(tag, b"dt" | b"dd"),
+        (b"dt" | b"dd", true) => tag == b"dl",
+        (b"option", false) => matches!(tag, b"option" | b"optgroup" | b"hr"),
+        (b"option", true) => matches!(tag, b"select" | b"optgroup" | b"datalist"),
+        (b"optgroup", false) => matches!(tag, b"optgroup" | b"hr"),
+        (b"optgroup", true) => tag == b"select",
+        (b"colgroup", false) => !matches!(tag, b"col" | b"template"),
+        (b"thead" | b"tbody" | b"tfoot", false) => matches!(tag, b"thead" | b"tbody" | b"tfoot"),
+        (b"colgroup" | b"thead" | b"tbody" | b"tfoot", true) => tag == b"table",
+        (b"tr", false) => tag == b"tr",
+        (b"tr", true) => matches!(tag, b"table" | b"tbody" | b"thead" | b"tfoot"),
+        (b"td" | b"th", false) => matches!(tag, b"td" | b"th" | b"tr"),
+        (b"td" | b"th", true) => matches!(tag, b"tr" | b"table" | b"tbody" | b"thead" | b"tfoot"),
+        (b"rt" | b"rp", false) => matches!(tag, b"rt" | b"rp"),
+        (b"rt" | b"rp", true) => tag == b"ruby",
+        (b"p", false) => matches!(
             tag,
-            "address"
-                | "article"
-                | "aside"
-                | "blockquote"
-                | "details"
-                | "dialog"
-                | "div"
-                | "dl"
-                | "fieldset"
-                | "figcaption"
-                | "figure"
-                | "footer"
-                | "form"
-                | "h1"
-                | "h2"
-                | "h3"
-                | "h4"
-                | "h5"
-                | "h6"
-                | "header"
-                | "hgroup"
-                | "hr"
-                | "main"
-                | "menu"
-                | "nav"
-                | "ol"
-                | "p"
-                | "pre"
-                | "search"
-                | "section"
-                | "table"
-                | "ul"
+            b"address"
+                | b"article"
+                | b"aside"
+                | b"blockquote"
+                | b"details"
+                | b"dialog"
+                | b"div"
+                | b"dl"
+                | b"fieldset"
+                | b"figcaption"
+                | b"figure"
+                | b"footer"
+                | b"form"
+                | b"h1"
+                | b"h2"
+                | b"h3"
+                | b"h4"
+                | b"h5"
+                | b"h6"
+                | b"header"
+                | b"hgroup"
+                | b"hr"
+                | b"main"
+                | b"menu"
+                | b"nav"
+                | b"ol"
+                | b"p"
+                | b"pre"
+                | b"search"
+                | b"section"
+                | b"table"
+                | b"ul"
         ),
         // HTML5 §13.1.2.4 / §13.2.6.4.7: an enclosing parent end tag closes an open `<p>` unless
         // the parent is `a`, `audio`, `del`, `ins`, `map`, `noscript`, or `video` (inline phrasing
         // tags like `a`/`del`/`ins` and stray inline closing tags stay excluded).
-        ("p", true) => {
-            !is_inline_tag(tag) && !matches!(tag, "p" | "audio" | "map" | "noscript" | "video")
+        (b"p", true) => {
+            !is_inline_tag(tag) && !matches!(tag, b"p" | b"audio" | b"map" | b"noscript" | b"video")
         }
         _ => false,
     }
@@ -1634,63 +1896,13 @@ fn track_region(
     None
 }
 
-/// Extracts `<title>` and `<meta name="description" content="...">` from an HTML document,
-/// applying the same skipped-element, raw-text/RCDATA, and `data-*-ignore` subtree rules as
-/// content extraction.
-fn extract_html_meta(html: &str) -> (String, String) {
+/// Fused single-pass extractor for HTML `<title>`, `<meta name="description">`, and primary
+/// content regions (`<main>`, else `<article>`(s), else `<body>`, else the full HTML document),
+/// applying identical skipped-element, raw-text/RCDATA, and `data-*-ignore` subtree rules.
+fn extract_html_meta_and_regions(html: &str) -> (String, String, Vec<&str>) {
     let mut cursor = HtmlCursor::new(html);
     let mut title = String::new();
     let mut description = String::new();
-    let mut skip = SkipTag::default();
-
-    while let Some(tok) = cursor.next_token() {
-        let HtmlToken::Tag(tag, _) = tok else {
-            continue;
-        };
-        // Always consume raw-text (`<script>`, `<style>`) and RCDATA (`<textarea>`, `<title>`)
-        // to their closing tag, even inside an ignored subtree, so inner `<...>` (such as `</div>`
-        // inside JS/CSS/textarea or `< b` in `<title>`) are never tokenized as HTML tags.
-        if !tag.is_end && is_raw_text_tag(&tag.name) {
-            let _ = cursor.consume_until_close(&tag.name);
-            continue;
-        }
-        if !tag.is_end && is_rcdata_tag(&tag.name) {
-            let raw = cursor.consume_until_close(&tag.name);
-            if tag.name == "title"
-                && title.is_empty()
-                && !skip.is_active()
-                && !has_ignore_attr(tag.attrs)
-            {
-                title = collapse_ws(&decode_html_entities(raw));
-            }
-            continue;
-        }
-        if skip.consume(&tag) {
-            continue;
-        }
-        if !tag.is_end && (is_always_skipped_tag(&tag.name) || has_ignore_attr(tag.attrs)) {
-            skip.enter(&tag);
-            continue;
-        }
-        if !tag.is_end
-            && tag.name == "meta"
-            && description.is_empty()
-            && get_attr(tag.attrs, "name")
-                .is_some_and(|n| n.trim().eq_ignore_ascii_case("description"))
-        {
-            if let Some(content) = get_attr(tag.attrs, "content") {
-                description = collapse_ws(&content);
-            }
-        }
-    }
-
-    (title, description)
-}
-
-/// Finds primary content slices: `<main>` if present, else `<article>`(s) if present,
-/// else `<body>` if present, else the whole HTML document.
-fn select_html_regions(html: &str) -> Vec<&str> {
-    let mut cursor = HtmlCursor::new(html);
     let mut main_range: Option<(usize, usize)> = None;
     let mut article_ranges: Vec<(usize, usize)> = Vec::new();
     let mut body_range: Option<(usize, usize)> = None;
@@ -1704,30 +1916,50 @@ fn select_html_regions(html: &str) -> Vec<&str> {
         let HtmlToken::Tag(tag, tag_start) = tok else {
             continue;
         };
-        if !tag.is_end && (is_raw_text_tag(&tag.name) || is_rcdata_tag(&tag.name)) {
-            let _ = cursor.consume_until_close(&tag.name);
+        let name = tag.name.as_bytes();
+        // Always consume raw-text (`<script>`, `<style>`) and RCDATA (`<textarea>`, `<title>`)
+        // to their closing tag, even inside an ignored subtree, so inner `<...>` (such as `</div>`
+        // inside JS/CSS/textarea or `< b` in `<title>`) are never tokenized as HTML tags.
+        if !tag.is_end && is_raw_text_tag(name) {
+            let _ = cursor.consume_until_close(name);
+            continue;
+        }
+        if !tag.is_end && is_rcdata_tag(name) {
+            let raw = cursor.consume_until_close(name);
+            if name == b"title"
+                && title.is_empty()
+                && !skip.is_active()
+                && !has_ignore_attr(tag.attrs)
+            {
+                title = collapse_ws(&decode_html_entities(raw));
+            }
             continue;
         }
         if skip.consume(&tag) {
             continue;
         }
-        if !tag.is_end && (is_always_skipped_tag(&tag.name) || has_ignore_attr(tag.attrs)) {
+        if !tag.is_end && (is_always_skipped_tag(name) || has_ignore_attr(tag.attrs)) {
             skip.enter(&tag);
             continue;
         }
 
-        match tag.name.as_str() {
-            "main" if main_range.is_none() => {
+        match name {
+            b"meta" if !tag.is_end && description.is_empty() => {
+                if let Some(content) = get_meta_description_content(tag.attrs) {
+                    description = content;
+                }
+            }
+            b"main" if main_range.is_none() => {
                 if let Some(r) = track_region(&tag, tag_start, cursor.pos, &mut active_main) {
                     main_range = Some(r);
                 }
             }
-            "article" => {
+            b"article" => {
                 if let Some(r) = track_region(&tag, tag_start, cursor.pos, &mut active_article) {
                     article_ranges.push(r);
                 }
             }
-            "body" if body_range.is_none() => {
+            b"body" if body_range.is_none() => {
                 if let Some(r) = track_region(&tag, tag_start, cursor.pos, &mut active_body) {
                     body_range = Some(r);
                 }
@@ -1736,25 +1968,26 @@ fn select_html_regions(html: &str) -> Vec<&str> {
         }
     }
 
-    if let Some((start, end)) = main_range {
-        return vec![&html[start..end]];
-    }
-    if let Some((start, _)) = active_main {
-        return vec![&html[start..]];
-    }
-    if let Some((start, _)) = active_article {
-        article_ranges.push((start, html.len()));
-    }
-    if !article_ranges.is_empty() {
-        return article_ranges.into_iter().map(|(s, e)| &html[s..e]).collect();
-    }
-    if let Some((start, end)) = body_range {
-        return vec![&html[start..end]];
-    }
-    if let Some((start, _)) = active_body {
-        return vec![&html[start..]];
-    }
-    vec![html]
+    let regions = if let Some((start, end)) = main_range {
+        vec![&html[start..end]]
+    } else if let Some((start, _)) = active_main {
+        vec![&html[start..]]
+    } else {
+        if let Some((start, _)) = active_article {
+            article_ranges.push((start, html.len()));
+        }
+        if !article_ranges.is_empty() {
+            article_ranges.into_iter().map(|(s, e)| &html[s..e]).collect()
+        } else if let Some((start, end)) = body_range {
+            vec![&html[start..end]]
+        } else if let Some((start, _)) = active_body {
+            vec![&html[start..]]
+        } else {
+            vec![html]
+        }
+    };
+
+    (title, description, regions)
 }
 
 /// Lightweight scan for the first visible `<h1>` inside `regions` when `<title>` is absent,
@@ -1774,14 +2007,15 @@ fn find_first_html_h1(regions: &[&str]) -> String {
                     }
                 }
                 HtmlToken::Tag(tag, _) => {
-                    if !tag.is_end && (is_raw_text_tag(&tag.name) || is_rcdata_tag(&tag.name)) {
-                        let raw = cursor.consume_until_close(&tag.name);
+                    let name = tag.name.as_bytes();
+                    if !tag.is_end && (is_raw_text_tag(name) || is_rcdata_tag(name)) {
+                        let raw = cursor.consume_until_close(name);
                         if in_h1 && !skip.is_active() {
-                            if tag.name == "textarea" && !has_ignore_attr(tag.attrs) {
+                            if name == b"textarea" && !has_ignore_attr(tag.attrs) {
                                 push_word_sep(&mut text);
                                 text.push_str(&decode_html_entities(raw));
                                 push_word_sep(&mut text);
-                            } else if !is_inline_tag(&tag.name) {
+                            } else if !is_inline_tag(name) {
                                 push_word_sep(&mut text);
                             }
                         }
@@ -1791,17 +2025,17 @@ fn find_first_html_h1(regions: &[&str]) -> String {
                         continue;
                     }
                     if !tag.is_end
-                        && (is_always_skipped_tag(&tag.name)
-                            || tag.name == "head"
+                        && (is_always_skipped_tag(name)
+                            || name == b"head"
                             || has_ignore_attr(tag.attrs))
                     {
-                        if in_h1 && !is_inline_tag(&tag.name) {
+                        if in_h1 && !is_inline_tag(name) {
                             push_word_sep(&mut text);
                         }
                         skip.enter(&tag);
                         continue;
                     }
-                    if tag.name == "h1" {
+                    if name == b"h1" {
                         if !tag.is_end && !tag.self_closing && !in_h1 {
                             in_h1 = true;
                             text.clear();
@@ -1812,7 +2046,7 @@ fn find_first_html_h1(regions: &[&str]) -> String {
                                 return clean;
                             }
                         }
-                    } else if in_h1 && !is_inline_tag(&tag.name) {
+                    } else if in_h1 && !is_inline_tag(name) {
                         push_word_sep(&mut text);
                     }
                 }
@@ -1835,8 +2069,7 @@ fn stream_html_docs(
     split_sections: bool,
     on_doc: &mut impl FnMut(SiteDoc) -> io::Result<()>,
 ) -> io::Result<()> {
-    let (meta_title, meta_description) = extract_html_meta(html);
-    let regions = select_html_regions(html);
+    let (meta_title, meta_description, regions) = extract_html_meta_and_regions(html);
 
     let page_title = if meta_title.is_empty() {
         let h1 = find_first_html_h1(&regions);
@@ -1855,7 +2088,7 @@ fn stream_html_docs(
 
     for (idx, region) in regions.into_iter().enumerate() {
         if idx > 0 {
-            push_word_sep(&mut current.body);
+            current.push_body_sep();
             push_code_sep(&mut current.code);
         }
         parse_html_region(region, split_sections, &mut current, &mut emitter)?;
@@ -1908,25 +2141,26 @@ fn parse_html_region<F: FnMut(SiteDoc) -> io::Result<()>>(
                 } else if code_depth > 0 {
                     current.code.push_str(&decoded);
                 } else {
-                    current.body.push_str(&decoded);
+                    current.push_body(&decoded);
                 }
             }
             HtmlToken::Tag(tag, _) => {
-                if !tag.is_end && is_raw_text_tag(&tag.name) {
-                    let _ = cursor.consume_until_close(&tag.name);
-                    if !skip.is_active() && !is_inline_tag(&tag.name) {
+                let name = tag.name.as_bytes();
+                if !tag.is_end && is_raw_text_tag(name) {
+                    let _ = cursor.consume_until_close(name);
+                    if !skip.is_active() && !is_inline_tag(name) {
                         if let Some(ref mut h) = heading {
                             push_word_sep(&mut h.text);
                         } else if code_depth == 0 {
-                            push_word_sep(&mut current.body);
+                            current.push_body_sep();
                         }
                     }
                     continue;
                 }
-                if !tag.is_end && is_rcdata_tag(&tag.name) {
-                    let raw = cursor.consume_until_close(&tag.name);
+                if !tag.is_end && is_rcdata_tag(name) {
+                    let raw = cursor.consume_until_close(name);
                     if !skip.is_active() {
-                        if tag.name == "textarea" && !has_ignore_attr(tag.attrs) {
+                        if name == b"textarea" && !has_ignore_attr(tag.attrs) {
                             let decoded = decode_html_entities(raw);
                             if let Some(ref mut h) = heading {
                                 push_word_sep(&mut h.text);
@@ -1935,15 +2169,15 @@ fn parse_html_region<F: FnMut(SiteDoc) -> io::Result<()>>(
                             } else if code_depth > 0 {
                                 current.code.push_str(&decoded);
                             } else {
-                                push_word_sep(&mut current.body);
-                                current.body.push_str(&decoded);
-                                push_word_sep(&mut current.body);
+                                current.push_body_sep();
+                                current.push_body(&decoded);
+                                current.push_body_sep();
                             }
-                        } else if !is_inline_tag(&tag.name) {
+                        } else if !is_inline_tag(name) {
                             if let Some(ref mut h) = heading {
                                 push_word_sep(&mut h.text);
                             } else if code_depth == 0 {
-                                push_word_sep(&mut current.body);
+                                current.push_body_sep();
                             }
                         }
                     }
@@ -1953,15 +2187,15 @@ fn parse_html_region<F: FnMut(SiteDoc) -> io::Result<()>>(
                     continue;
                 }
                 if !tag.is_end
-                    && (is_always_skipped_tag(&tag.name)
-                        || tag.name == "head"
+                    && (is_always_skipped_tag(name)
+                        || name == b"head"
                         || has_ignore_attr(tag.attrs))
                 {
-                    if !is_inline_tag(&tag.name) {
+                    if !is_inline_tag(name) {
                         if let Some(ref mut h) = heading {
                             push_word_sep(&mut h.text);
                         } else if code_depth == 0 {
-                            push_word_sep(&mut current.body);
+                            current.push_body_sep();
                         }
                     }
                     skip.enter(&tag);
@@ -1969,10 +2203,10 @@ fn parse_html_region<F: FnMut(SiteDoc) -> io::Result<()>>(
                 }
 
                 // Headings (`<h1>`, `<h2>`, `<h3>`).
-                let h_level = match tag.name.as_str() {
-                    "h1" => Some(1),
-                    "h2" => Some(2),
-                    "h3" => Some(3),
+                let h_level = match name {
+                    b"h1" => Some(1),
+                    b"h2" => Some(2),
+                    b"h3" => Some(3),
                     _ => None,
                 };
                 if let Some(level) = h_level {
@@ -1998,9 +2232,9 @@ fn parse_html_region<F: FnMut(SiteDoc) -> io::Result<()>>(
                                 }
                             }
                             if !clean.is_empty() {
-                                push_word_sep(&mut current.body);
-                                current.body.push_str(&clean);
-                                push_word_sep(&mut current.body);
+                                current.push_body_sep();
+                                current.push_body(&clean);
+                                current.push_body_sep();
                             }
                             continue;
                         }
@@ -2009,35 +2243,35 @@ fn parse_html_region<F: FnMut(SiteDoc) -> io::Result<()>>(
 
                 // Inside a heading, keep inline `<code>` text as part of the heading text.
                 if let Some(ref mut h) = heading {
-                    if !is_inline_tag(&tag.name) {
+                    if !is_inline_tag(name) {
                         push_word_sep(&mut h.text);
                     }
                     continue;
                 }
 
                 // Code blocks and inline code.
-                if matches!(tag.name.as_str(), "pre" | "code") {
+                if matches!(name, b"pre" | b"code") {
                     if !tag.is_end && !tag.self_closing {
                         if code_depth == 0 {
-                            push_word_sep(&mut current.body);
+                            current.push_body_sep();
                             push_code_sep(&mut current.code);
                         }
                         code_depth += 1;
                     } else if tag.is_end && code_depth > 0 {
                         code_depth -= 1;
                         if code_depth == 0 {
-                            push_word_sep(&mut current.body);
+                            current.push_body_sep();
                         }
                     }
                     continue;
                 }
 
                 if code_depth > 0 {
-                    if tag.name == "br" {
+                    if name == b"br" {
                         current.code.push('\n');
                     }
-                } else if !is_inline_tag(&tag.name) {
-                    push_word_sep(&mut current.body);
+                } else if !is_inline_tag(name) {
+                    current.push_body_sep();
                 }
             }
         }
@@ -2047,8 +2281,8 @@ fn parse_html_region<F: FnMut(SiteDoc) -> io::Result<()>>(
     if let Some(finished) = heading.take() {
         let clean = collapse_ws(&finished.text);
         if !clean.is_empty() {
-            push_word_sep(&mut current.body);
-            current.body.push_str(&clean);
+            current.push_body_sep();
+            current.push_body(&clean);
         }
     }
     Ok(())
@@ -2066,30 +2300,79 @@ fn push_code_sep(buf: &mut String) {
     }
 }
 
-fn collapse_ws(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut in_ws = true;
-    for ch in s.chars() {
-        if ch.is_whitespace() {
-            if !in_ws {
-                out.push(' ');
-                in_ws = true;
+#[inline]
+const fn is_ascii_char_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r')
+}
+
+/// Appends `s` into `out`, collapsing all Unicode whitespace runs (`char::is_whitespace`) into a
+/// single ASCII space and omitting leading/trailing whitespace across chunks via `pending_ws`.
+fn append_collapsed_ws(out: &mut String, pending_ws: &mut bool, s: &str) {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x80 {
+            if is_ascii_char_ws(b) {
+                if !out.is_empty() {
+                    *pending_ws = true;
+                }
+                i += 1;
+                while i < bytes.len() && is_ascii_char_ws(bytes[i]) {
+                    i += 1;
+                }
+                continue;
             }
+            let run_start = i;
+            i += 1;
+            while i < bytes.len() && bytes[i] < 0x80 && !is_ascii_char_ws(bytes[i]) {
+                i += 1;
+            }
+            if *pending_ws {
+                out.push(' ');
+                *pending_ws = false;
+            }
+            out.push_str(&s[run_start..i]);
         } else {
-            out.push(ch);
-            in_ws = false;
+            let Some(ch) = s[i..].chars().next() else {
+                break;
+            };
+            let ch_len = ch.len_utf8();
+            if ch.is_whitespace() {
+                if !out.is_empty() {
+                    *pending_ws = true;
+                }
+            } else {
+                if *pending_ws {
+                    out.push(' ');
+                    *pending_ws = false;
+                }
+                out.push_str(&s[i..i + ch_len]);
+            }
+            i += ch_len;
         }
     }
-    if out.ends_with(' ') {
-        out.pop();
-    }
+}
+
+fn collapse_ws(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut pending_ws = false;
+    append_collapsed_ws(&mut out, &mut pending_ws, s);
     out
 }
 
-fn clean_code(s: &str) -> String {
+fn clean_code(mut s: String) -> String {
     let trimmed = s.trim_matches(|c| c == '\n' || c == '\r');
     if trimmed.trim().is_empty() {
         return String::new();
+    }
+    if memchr::memchr(b'\r', trimmed.as_bytes()).is_none() {
+        if !s.starts_with(['\n', '\r']) {
+            let end = s.trim_end_matches(['\n', '\r']).len();
+            s.truncate(end);
+            return s;
+        }
+        return trimmed.to_owned();
     }
     trimmed.replace("\r\n", "\n").replace('\r', "\n")
 }
@@ -2098,9 +2381,9 @@ fn clean_code(s: &str) -> String {
 // Markdown extraction
 // ---------------------------------------------------------------------------
 
-const fn is_known_html_tag(name: &str) -> bool {
+const fn is_known_html_tag(name: &[u8]) -> bool {
     matches!(
-        name.as_bytes(),
+        name,
         b"a" | b"abbr"
             | b"acronym"
             | b"address"
@@ -2225,8 +2508,8 @@ const fn is_known_html_tag(name: &str) -> bool {
     )
 }
 
-fn is_md_html_tag_meta(name: &str, is_end: bool, has_attrs: bool) -> bool {
-    if !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
+fn is_md_html_tag_meta(name: &[u8], is_end: bool, has_attrs: bool) -> bool {
+    if !name.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-') {
         return false;
     }
     if is_known_html_tag(name) {
@@ -2235,7 +2518,7 @@ fn is_md_html_tag_meta(name: &str, is_end: bool, has_attrs: bool) -> bool {
     // Custom elements (`<my-callout data-pagefind-ignore>...</my-callout>`): require either a
     // closing tag or attributes on the opening tag so CLI placeholders like `<site-dir>` stay
     // literal text.
-    name.contains('-') && !name.ends_with('-') && (is_end || has_attrs)
+    name.contains(&b'-') && name.last() != Some(&b'-') && (is_end || has_attrs)
 }
 
 /// Maximum fallback literal bytes buffered for an unclosed multiline HTML opening tag in
@@ -2264,7 +2547,7 @@ enum PendingStep {
 /// Markdown prose. Tracks tag name, presence of attributes, ignore/hidden markers, and trailing
 /// self-closing `/` outside attribute values without buffering unbounded attribute payloads.
 struct PendingMdTag {
-    name: String,
+    name: TagName,
     is_end: bool,
     has_attrs: bool,
     has_ignore: bool,
@@ -2281,7 +2564,7 @@ struct PendingMdTag {
 }
 
 impl PendingMdTag {
-    fn new(name: String, is_end: bool) -> Self {
+    fn new(name: TagName, is_end: bool) -> Self {
         Self {
             name,
             is_end,
@@ -2476,7 +2759,7 @@ fn is_valid_md_tag_name_raw(raw: &[u8]) -> bool {
     for (dst, &src) in lower.iter_mut().zip(raw) {
         *dst = src.to_ascii_lowercase();
     }
-    std::str::from_utf8(&lower[..raw.len()]).is_ok_and(is_known_html_tag)
+    is_known_html_tag(&lower[..raw.len()])
 }
 
 /// Sparse O(N) index enabling O(log M) bare-destination and O(1) delimiter-bound lookups in
@@ -2484,6 +2767,7 @@ fn is_valid_md_tag_name_raw(raw: &[u8]) -> bool {
 /// candidates (zero bytes when no `](` occurs in `bytes`), so pathological inputs like
 /// `[a]([b](((x))` repeated 100k times stay strictly O(N) and large prose paragraphs without links
 /// never allocate a dense per-byte table.
+#[derive(Default)]
 struct InlineTailIndex {
     /// Strictly ascending byte offsets `k` immediately after `](` (plus optional spaces/tabs)
     /// where a bare link destination could begin.
@@ -2492,6 +2776,9 @@ struct InlineTailIndex {
     /// starting at `candidates[r]` ends (first unmatched `)` or run-ending space/tab with balanced
     /// parentheses), or `u32::MAX` if invalid.
     bare_dest_end: Vec<u32>,
+    /// Reusable scratch structures for linear-time bare-destination resolution.
+    head_at_depth: FxHashMap<i32, u32>,
+    next_at_depth: Vec<u32>,
     last_rparen: usize,
     last_gt: Option<usize>,
     last_dquote: Option<usize>,
@@ -2500,25 +2787,34 @@ struct InlineTailIndex {
 
 impl InlineTailIndex {
     fn try_build(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() >= u32::MAX as usize {
-            return None;
-        }
-        let first_open = find_bytes(bytes, b"](")?;
-        let last_rparen = bytes[first_open + 1..]
-            .iter()
-            .rposition(|&b| b == b')')
-            .map(|off| first_open + 1 + off)?;
+        let mut idx = Self::default();
+        idx.build_into(bytes).then_some(idx)
+    }
 
-        let mut candidates: Vec<u32> = Vec::new();
-        let mut last_gt = None;
-        let mut last_dquote = None;
-        let mut last_squote = None;
+    fn build_into(&mut self, bytes: &[u8]) -> bool {
+        if bytes.len() >= u32::MAX as usize {
+            return false;
+        }
+        let Some(first_open) = find_bytes(bytes, b"](") else {
+            return false;
+        };
+        let Some(last_rparen) =
+            memchr::memrchr(b')', &bytes[first_open + 1..]).map(|off| first_open + 1 + off)
+        else {
+            return false;
+        };
+
+        self.candidates.clear();
+        self.last_rparen = last_rparen;
+        self.last_gt = None;
+        self.last_dquote = None;
+        self.last_squote = None;
         let mut i = first_open;
         while i < last_rparen {
             match bytes[i] {
-                b'>' => last_gt = Some(i),
-                b'"' => last_dquote = Some(i),
-                b'\'' => last_squote = Some(i),
+                b'>' => self.last_gt = Some(i),
+                b'"' => self.last_dquote = Some(i),
+                b'\'' => self.last_squote = Some(i),
                 b']' if bytes.get(i + 1) == Some(&b'(') => {
                     let mut k = i + 2;
                     while k < last_rparen && matches!(bytes[k], b' ' | b'\t') {
@@ -2528,7 +2824,7 @@ impl InlineTailIndex {
                         && !matches!(bytes[k], b')' | b'<' | b' ' | b'\t' | 0..=0x1f | 0x7f)
                     {
                         if let Ok(k_u32) = u32::try_from(k) {
-                            candidates.push(k_u32);
+                            self.candidates.push(k_u32);
                         }
                     }
                 }
@@ -2540,24 +2836,26 @@ impl InlineTailIndex {
         // Resolve every bare-destination candidate in one linear forward pass across only the
         // non-whitespace/non-control runs that contain at least one candidate, using an intrusive
         // linked list per paren depth so total memory stays O(candidates.len()).
-        let mut bare_dest_end = vec![u32::MAX; candidates.len()];
-        if !candidates.is_empty() {
-            let mut head_at_depth: HashMap<i32, u32> = HashMap::new();
-            let mut next_at_depth = vec![u32::MAX; candidates.len()];
+        self.bare_dest_end.clear();
+        self.bare_dest_end.resize(self.candidates.len(), u32::MAX);
+        if !self.candidates.is_empty() {
+            self.next_at_depth.clear();
+            self.next_at_depth.resize(self.candidates.len(), u32::MAX);
             let mut cand_idx = 0usize;
-            while cand_idx < candidates.len() {
-                let mut pos = candidates[cand_idx] as usize;
+            while cand_idx < self.candidates.len() {
+                let mut pos = self.candidates[cand_idx] as usize;
                 let mut depth = 0i32;
-                head_at_depth.clear();
+                self.head_at_depth.clear();
                 while pos < bytes.len() {
                     let c = bytes[pos];
                     if matches!(c, b' ' | b'\t' | 0..=0x1f | 0x7f) {
                         break;
                     }
-                    if cand_idx < candidates.len() && pos == candidates[cand_idx] as usize {
+                    if cand_idx < self.candidates.len() && pos == self.candidates[cand_idx] as usize
+                    {
                         if let Ok(rank) = u32::try_from(cand_idx) {
-                            let prev = head_at_depth.insert(depth, rank).unwrap_or(u32::MAX);
-                            next_at_depth[cand_idx] = prev;
+                            let prev = self.head_at_depth.insert(depth, rank).unwrap_or(u32::MAX);
+                            self.next_at_depth[cand_idx] = prev;
                         }
                         cand_idx += 1;
                     }
@@ -2569,11 +2867,11 @@ impl InlineTailIndex {
                     if c == b'(' {
                         depth += 1;
                     } else if c == b')' {
-                        if let Some(mut rank) = head_at_depth.remove(&depth) {
+                        if let Some(mut rank) = self.head_at_depth.remove(&depth) {
                             if let Ok(pos_u32) = u32::try_from(pos) {
                                 while rank != u32::MAX {
-                                    bare_dest_end[rank as usize] = pos_u32;
-                                    rank = next_at_depth[rank as usize];
+                                    self.bare_dest_end[rank as usize] = pos_u32;
+                                    rank = self.next_at_depth[rank as usize];
                                 }
                             }
                         }
@@ -2583,11 +2881,11 @@ impl InlineTailIndex {
                 }
                 let run_end = pos;
                 if bytes.get(run_end).is_some_and(|&c| c == b' ' || c == b'\t') {
-                    if let Some(mut rank) = head_at_depth.remove(&depth) {
+                    if let Some(mut rank) = self.head_at_depth.remove(&depth) {
                         if let Ok(end_u32) = u32::try_from(run_end) {
                             while rank != u32::MAX {
-                                bare_dest_end[rank as usize] = end_u32;
-                                rank = next_at_depth[rank as usize];
+                                self.bare_dest_end[rank as usize] = end_u32;
+                                rank = self.next_at_depth[rank as usize];
                             }
                         }
                     }
@@ -2595,7 +2893,7 @@ impl InlineTailIndex {
             }
         }
 
-        Some(Self { candidates, bare_dest_end, last_rparen, last_gt, last_dquote, last_squote })
+        true
     }
 
     fn bare_dest_end_at(&self, pos: usize) -> Option<usize> {
@@ -2706,9 +3004,61 @@ fn parse_inline_link_tail(
     (bytes.get(i) == Some(&b')')).then_some(i + 1)
 }
 
+/// Normalizes `raw` (whitespace-collapsed + lowercased) into `buf` for zero-alloc lookup.
+fn normalize_link_label_into(raw: &str, buf: &mut String) {
+    buf.clear();
+    let mut pending_ws = false;
+    let bytes = raw.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x80 {
+            if is_ascii_char_ws(b) {
+                if !buf.is_empty() {
+                    pending_ws = true;
+                }
+                i += 1;
+                while i < bytes.len() && is_ascii_char_ws(bytes[i]) {
+                    i += 1;
+                }
+                continue;
+            }
+            if pending_ws {
+                buf.push(' ');
+                pending_ws = false;
+            }
+            buf.push(char::from(b.to_ascii_lowercase()));
+            i += 1;
+        } else {
+            let Some(ch) = raw[i..].chars().next() else {
+                break;
+            };
+            let ch_len = ch.len_utf8();
+            if ch.is_whitespace() {
+                if !buf.is_empty() {
+                    pending_ws = true;
+                }
+            } else {
+                if pending_ws {
+                    buf.push(' ');
+                    pending_ws = false;
+                }
+                for lower in ch.to_lowercase() {
+                    buf.push(lower);
+                }
+            }
+            i += ch_len;
+        }
+    }
+}
+
 /// Checks whether `raw` (a byte slice inside `[...]`) is a valid bounded CommonMark reference
 /// label (`<= MAX_LINK_LABEL_CHARS` chars, no unescaped `[`/`]`) defined in `link_defs`.
-fn matches_defined_ref_label_str(raw: &str, link_defs: &HashSet<String>) -> bool {
+fn matches_defined_ref_label_buf(
+    raw: &str,
+    link_defs: &FxHashSet<String>,
+    buf: &mut String,
+) -> bool {
     if link_defs.is_empty() || raw.is_empty() {
         return false;
     }
@@ -2732,8 +3082,8 @@ fn matches_defined_ref_label_str(raw: &str, link_defs: &HashSet<String>) -> bool
             return false;
         }
     }
-    let label = normalize_link_label(raw);
-    !label.is_empty() && link_defs.contains(&label)
+    normalize_link_label_into(raw, buf);
+    !buf.is_empty() && link_defs.contains(buf.as_str())
 }
 
 /// Precomputes valid inline Markdown link tails `](...)` AND defined full reference link labels
@@ -2741,18 +3091,18 @@ fn matches_defined_ref_label_str(raw: &str, link_defs: &HashSet<String>) -> bool
 /// to the byte index immediately after its closing `)` or `]` in strictly O(N) time.
 fn precompute_protected_link_tails(
     line: &str,
-    backtick_spans: &HashMap<usize, (usize, usize)>,
-    link_defs: &HashSet<String>,
-) -> HashMap<usize, usize> {
+    backtick_spans: &FxHashMap<usize, (usize, usize)>,
+    link_defs: &FxHashSet<String>,
+) -> FxHashMap<usize, usize> {
     let bytes = line.as_bytes();
-    let mut tails = HashMap::new();
+    let mut tails = FxHashMap::default();
     let tail_index = InlineTailIndex::try_build(bytes);
-    let need_refs = !link_defs.is_empty() && bytes.contains(&b']');
+    let need_refs = !link_defs.is_empty() && memchr::memchr(b']', bytes).is_some();
     if tail_index.is_none() && !need_refs {
         return tails;
     }
     let mut bracket_stack: Vec<BracketFrame> = Vec::new();
-    let mut close_bracket: HashMap<usize, (usize, bool)> = HashMap::new();
+    let mut close_bracket: FxHashMap<usize, (usize, bool)> = FxHashMap::default();
     let mut i = 0usize;
     while i < bytes.len() {
         match bytes[i] {
@@ -2796,13 +3146,18 @@ fn precompute_protected_link_tails(
         }
     }
     if need_refs {
+        let mut label_buf = String::new();
         for &(close, _) in close_bracket.values() {
             let next = close + 1;
             if next < bytes.len() && bytes[next] == b'[' && !tails.contains_key(&next) {
                 if let Some(&(ref_close, ref_has_inner)) = close_bracket.get(&next) {
                     if !ref_has_inner
                         && ref_close > next + 1
-                        && matches_defined_ref_label_str(&line[next + 1..ref_close], link_defs)
+                        && matches_defined_ref_label_buf(
+                            &line[next + 1..ref_close],
+                            link_defs,
+                            &mut label_buf,
+                        )
                     {
                         tails.insert(next, ref_close + 1);
                     }
@@ -2834,7 +3189,7 @@ struct MdHtmlOutput {
 #[derive(Default)]
 struct MdHtmlFilter {
     in_comment: bool,
-    raw_tag: Option<(String, bool)>,
+    raw_tag: Option<(TagName, bool)>,
     pending_tag: Option<PendingMdTag>,
     skip: SkipTag,
     pre_depth: usize,
@@ -2873,7 +3228,7 @@ impl MdHtmlFilter {
 
     /// Aborts any unfinished multiline opening tag at a blank line, flushing its bounded literal
     /// prefix only when not inside a skipped subtree and not overflowed.
-    fn abort_pending_tag(&mut self, blocks: &mut Vec<MdBlock>) {
+    fn abort_pending_tag(&mut self, blocks: &mut Vec<MdBlock<'_>>) {
         if let Some(raw) = self.take_aborted_pending_literal() {
             let mut out = MdHtmlOutput::default();
             self.push_visible(&raw, true, &mut out);
@@ -2882,7 +3237,7 @@ impl MdHtmlFilter {
     }
 
     /// Flushes any unclosed pending tag or unclosed `<pre>` buffer at EOF.
-    fn finish(&mut self, blocks: &mut Vec<MdBlock>) {
+    fn finish(&mut self, blocks: &mut Vec<MdBlock<'_>>) {
         self.abort_pending_tag(blocks);
         if !self.pre_code.is_empty() {
             blocks.push(MdBlock::Code(std::mem::take(&mut self.pre_code)));
@@ -2897,46 +3252,41 @@ impl MdHtmlFilter {
         block_html: bool,
         out: &mut MdHtmlOutput,
     ) -> bool {
+        let pname = pending.name.as_bytes();
         // When already skipping a custom element (e.g. `<widget-panel hidden>`), recognize nested
         // attribute-free opening tags of the same name (`<widget-panel>`) so nesting depth is
         // tracked accurately without turning `<site-dir>` into an HTML tag in ordinary Markdown.
-        let matches_active_skip = self.skip.active_tag() == Some(pending.name.as_str());
-        if !matches_active_skip
-            && !is_md_html_tag_meta(&pending.name, pending.is_end, pending.has_attrs)
-        {
+        let matches_active_skip = self.skip.active_tag() == Some(pname);
+        if !matches_active_skip && !is_md_html_tag_meta(pname, pending.is_end, pending.has_attrs) {
             return false;
         }
         let self_closing = !pending.is_end
-            && (is_void_tag(&pending.name)
-                || (is_foreign_self_closing_tag(&pending.name) && pending.trailing_slash));
+            && (is_void_tag(pname)
+                || (is_foreign_self_closing_tag(pname) && pending.trailing_slash));
         let tag = ParsedTag {
             name: pending.name.clone(),
             is_end: pending.is_end,
             self_closing,
             attrs: "",
         };
+        let tname = tag.name.as_bytes();
 
-        if !tag.is_end
-            && !tag.self_closing
-            && (is_raw_text_tag(&tag.name) || is_rcdata_tag(&tag.name))
-        {
-            let emit_text = tag.name == "textarea" && !self.skip.is_active() && !pending.has_ignore;
+        if !tag.is_end && !tag.self_closing && (is_raw_text_tag(tname) || is_rcdata_tag(tname)) {
+            let emit_text = tname == b"textarea" && !self.skip.is_active() && !pending.has_ignore;
             self.raw_tag = Some((tag.name, emit_text));
             return true;
         }
         if self.skip.consume(&tag) {
             return true;
         }
-        if !tag.is_end
-            && (is_always_skipped_tag(&tag.name) || tag.name == "head" || pending.has_ignore)
-        {
-            if self.pre_depth == 0 && !is_inline_tag(&tag.name) {
+        if !tag.is_end && (is_always_skipped_tag(tname) || tname == b"head" || pending.has_ignore) {
+            if self.pre_depth == 0 && !is_inline_tag(tname) {
                 push_word_sep(&mut out.prose);
             }
             self.skip.enter(&tag);
             return true;
         }
-        if tag.name == "pre" {
+        if tname == b"pre" {
             if !tag.is_end && !tag.self_closing {
                 if self.pre_depth == 0 {
                     push_word_sep(&mut out.prose);
@@ -2954,7 +3304,7 @@ impl MdHtmlFilter {
             }
             return true;
         }
-        if tag.name == "code" {
+        if tname == b"code" {
             if !tag.is_end && !tag.self_closing {
                 if self.pre_depth == 0 && block_html && self.code_depth == 0 {
                     push_word_sep(&mut out.prose);
@@ -2970,18 +3320,18 @@ impl MdHtmlFilter {
             return true;
         }
         if self.pre_depth > 0 {
-            if tag.name == "br" {
+            if tname == b"br" {
                 self.pre_code.push('\n');
             }
             return true;
         }
         if block_html && self.code_depth > 0 {
-            if tag.name == "br" {
+            if tname == b"br" {
                 out.code.push('\n');
             }
             return true;
         }
-        if !is_inline_tag(&tag.name) {
+        if !is_inline_tag(tname) {
             push_word_sep(&mut out.prose);
         }
         true
@@ -3006,25 +3356,25 @@ impl MdHtmlFilter {
         &mut self,
         line: &str,
         block_html: bool,
-        link_defs: &HashSet<String>,
+        link_defs: &FxHashSet<String>,
     ) -> MdHtmlOutput {
-        if !self.is_active_for(block_html) && !line.contains('<') {
+        let bytes = line.as_bytes();
+        if !self.is_active_for(block_html) && memchr::memchr(b'<', bytes).is_none() {
             let prose =
                 if block_html { decode_html_entities(line).into_owned() } else { line.to_owned() };
             return MdHtmlOutput { prose, code: String::new() };
         }
-        let bytes = line.as_bytes();
         // Inside CommonMark HTML blocks (`block_html == true`) or `<pre>`, content is raw HTML,
         // never Markdown inline syntax (backtick code spans, backslash escapes, or link tails).
-        let spans = if !block_html && self.pre_depth == 0 && bytes.contains(&b'`') {
-            precompute_backtick_spans(bytes, b'`')
+        let spans = if !block_html && self.pre_depth == 0 && memchr::memchr(b'`', bytes).is_some() {
+            precompute_backtick_spans_bytes(bytes)
         } else {
-            HashMap::new()
+            FxHashMap::default()
         };
         let link_tails = if !block_html && self.pre_depth == 0 {
             precompute_protected_link_tails(line, &spans, link_defs)
         } else {
-            HashMap::new()
+            FxHashMap::default()
         };
         let mut trust_quotes = true;
         let mut no_inline_comment_close = false;
@@ -3168,9 +3518,9 @@ impl MdHtmlFilter {
             if bytes[i] != b'<' {
                 let start = i;
                 let next = if !md_inline {
-                    bytes[start..].iter().position(|&b| b == b'<')
+                    memchr::memchr(b'<', &bytes[start..])
                 } else if link_tails.is_empty() {
-                    bytes[start..].iter().position(|&b| b == b'<' || b == b'`' || b == b'\\')
+                    memchr::memchr3(b'<', b'`', b'\\', &bytes[start..])
                 } else {
                     bytes[start..].iter().position(|&b| {
                         b == b'<' || b == b'`' || b == b'\\' || b == b'(' || b == b'['
@@ -3230,7 +3580,7 @@ impl MdHtmlFilter {
                 && rest.get(2).is_some_and(u8::is_ascii_alphabetic)
                 && !no_decl_close
             {
-                if let Some(end) = bytes[i + 3..].iter().position(|&b| b == b'>') {
+                if let Some(end) = memchr::memchr(b'>', &bytes[i + 3..]) {
                     i = i + 3 + end + 1;
                     continue;
                 }
@@ -3248,7 +3598,7 @@ impl MdHtmlFilter {
                 }
                 let sep_ok = name_end == bytes.len() || b" \t\n\r\x0c/>".contains(&bytes[name_end]);
                 if sep_ok && is_valid_md_tag_name_raw(&bytes[name_start..name_end]) {
-                    let name = line[name_start..name_end].to_ascii_lowercase();
+                    let name = TagName::from_raw(&line[name_start..name_end]);
                     let mut pending = PendingMdTag::new(name, is_end);
                     match pending.feed(&bytes[name_end..]) {
                         PendingStep::Closed(off) => {
@@ -3283,7 +3633,7 @@ impl MdHtmlFilter {
 
     #[cfg(test)]
     fn process_line<'a>(&mut self, line: &'a str) -> Cow<'a, str> {
-        Cow::Owned(self.process_line_parts(line, false, &HashSet::new()).prose)
+        Cow::Owned(self.process_line_parts(line, false, &FxHashSet::default()).prose)
     }
 }
 
@@ -3517,38 +3867,38 @@ impl HtmlBlockKind {
 }
 
 /// Active CommonMark leaf block inside Phase 1.
-enum MdLeaf {
+enum MdLeaf<'a> {
     Fence { ch: u8, len: usize, indent: usize, container_depth: usize, code: String },
     IndentedCode { container_depth: usize, code: String, pending_blanks: usize },
-    HtmlBlock { kind: HtmlBlockKind, container_depth: usize, lines: Vec<String> },
-    Paragraph { container_depth: usize, lines: String },
+    HtmlBlock { kind: HtmlBlockKind, container_depth: usize, lines: Vec<Cow<'a, str>> },
+    Paragraph { container_depth: usize, lines: Cow<'a, str> },
 }
 
 /// Raw Phase 1 block emitted before Phase 2 HTML filtering (so all `link_defs` across the entire
 /// document are collected before inline HTML filtering protects defined `[text][ref]` labels).
-enum RawMdBlock {
-    Heading { level: u8, text: String },
+enum RawMdBlock<'a> {
+    Heading { level: u8, text: Cow<'a, str> },
     Code(String),
-    HtmlBlock { kind: HtmlBlockKind, lines: Vec<String> },
-    Paragraph(String),
+    HtmlBlock { kind: HtmlBlockKind, lines: Vec<Cow<'a, str>> },
+    Paragraph(Cow<'a, str>),
 }
 
 /// Final Phase 2 block emitted after HTML filtering and ready for title discovery & streaming.
-enum MdBlock {
+enum MdBlock<'a> {
     Heading {
         level: u8,
-        text: String,
+        text: Cow<'a, str>,
     },
     Code(String),
     /// Already-decoded visible text emitted from a CommonMark HTML block (must not be re-fed
     /// through Markdown inline stripping).
-    HtmlText(String),
-    Paragraph(String),
+    HtmlText(Cow<'a, str>),
+    Paragraph(Cow<'a, str>),
 }
 
-struct ParsedMarkdown {
-    link_defs: HashSet<String>,
-    blocks: Vec<MdBlock>,
+struct ParsedMarkdown<'a> {
+    link_defs: FxHashSet<String>,
+    blocks: Vec<MdBlock<'a>>,
 }
 
 /// Matches `containers` from outermost inward against `cur`, returning the number of containers
@@ -3890,7 +4240,7 @@ const fn is_commonmark_type6_tag(name: &str) -> bool {
 
 fn contains_close_tag(bytes: &[u8], name: &[u8]) -> bool {
     let mut at = 0usize;
-    while let Some(off) = bytes[at..].iter().position(|&b| b == b'<') {
+    while let Some(off) = memchr::memchr(b'<', &bytes[at..]) {
         let pos = at + off + 1;
         at = pos;
         let Some(after_slash) = bytes[pos..].strip_prefix(b"/") else {
@@ -3979,10 +4329,10 @@ fn parse_html_block_start(rest: &str, allow_type7: bool) -> Option<HtmlBlockKind
 
     // Type 7: single complete open/close HTML tag alone on the line (cannot interrupt paragraph).
     if allow_type7 && is_valid_md_tag_name_raw(raw_name) {
-        let name = trimmed[name_start..name_end].to_ascii_lowercase();
+        let name = TagName::from_raw(&trimmed[name_start..name_end]);
         let mut probe = PendingMdTag::new(name, is_end);
         if let PendingStep::Closed(off) = probe.feed(after) {
-            if is_md_html_tag_meta(&probe.name, probe.is_end, probe.has_attrs)
+            if is_md_html_tag_meta(probe.name.as_bytes(), probe.is_end, probe.has_attrs)
                 && trimmed[name_end + off + 1..].trim().is_empty()
             {
                 return Some(HtmlBlockKind::Type7);
@@ -3998,19 +4348,20 @@ fn html_block_ends_on_line(kind: HtmlBlockKind, line: &str) -> bool {
         HtmlBlockKind::Type1(tag_name) => contains_close_tag(bytes, tag_name),
         HtmlBlockKind::Type2 => find_bytes(bytes, b"-->").is_some(),
         HtmlBlockKind::Type3 => find_bytes(bytes, b"?>").is_some(),
-        HtmlBlockKind::Type4 => bytes.contains(&b'>'),
+        HtmlBlockKind::Type4 => memchr::memchr(b'>', bytes).is_some(),
         HtmlBlockKind::Type5 => find_bytes(bytes, b"]]>").is_some(),
         HtmlBlockKind::Type6 | HtmlBlockKind::Type7 => false,
     }
 }
 
-fn emit_md_html_output(out: MdHtmlOutput, html_plain: bool, blocks: &mut Vec<MdBlock>) {
-    if !out.prose.trim().is_empty() {
-        let trimmed = out.prose.trim().to_owned();
+fn emit_md_html_output(out: MdHtmlOutput, html_plain: bool, blocks: &mut Vec<MdBlock<'_>>) {
+    let trimmed = out.prose.trim();
+    if !trimmed.is_empty() {
+        let s = if trimmed.len() == out.prose.len() { out.prose } else { trimmed.to_owned() };
         if html_plain {
-            blocks.push(MdBlock::HtmlText(trimmed));
+            blocks.push(MdBlock::HtmlText(Cow::Owned(s)));
         } else {
-            blocks.push(MdBlock::Paragraph(trimmed));
+            blocks.push(MdBlock::Paragraph(Cow::Owned(s)));
         }
     }
     if !out.code.is_empty() {
@@ -4018,7 +4369,11 @@ fn emit_md_html_output(out: MdHtmlOutput, html_plain: bool, blocks: &mut Vec<MdB
     }
 }
 
-fn flush_raw_leaf(leaf: &mut Option<MdLeaf>, raw_blocks: &mut Vec<RawMdBlock>, _blank: bool) {
+fn flush_raw_leaf<'a>(
+    leaf: &mut Option<MdLeaf<'a>>,
+    raw_blocks: &mut Vec<RawMdBlock<'a>>,
+    _blank: bool,
+) {
     let Some(active) = leaf.take() else {
         return;
     };
@@ -4047,12 +4402,12 @@ fn flush_raw_leaf(leaf: &mut Option<MdLeaf>, raw_blocks: &mut Vec<RawMdBlock>, _
 /// tracks CommonMark § 4.6 HTML blocks Types 1–7, resolves single- and multiline link reference
 /// definitions across the whole document before inline HTML filtering, and emits a flat
 /// `Vec<MdBlock>` used for both title discovery and streaming section emission.
-fn parse_markdown_blocks(body_md: &str) -> ParsedMarkdown {
+fn parse_markdown_blocks(body_md: &str) -> ParsedMarkdown<'_> {
     let lines: Vec<&str> = body_md.lines().map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
-    let mut link_defs: HashSet<String> = HashSet::new();
-    let mut raw_blocks: Vec<RawMdBlock> = Vec::new();
+    let mut link_defs: FxHashSet<String> = FxHashSet::default();
+    let mut raw_blocks: Vec<RawMdBlock<'_>> = Vec::new();
     let mut containers: Vec<MdContainer> = Vec::new();
-    let mut active_leaf: Option<MdLeaf> = None;
+    let mut active_leaf: Option<MdLeaf<'_>> = None;
 
     let mut line_idx = 0usize;
     while line_idx < lines.len() {
@@ -4129,7 +4484,7 @@ fn parse_markdown_blocks(body_md: &str) -> ParsedMarkdown {
                     }
                     // Types 1–5 continue across interior blank lines (e.g. `<pre>`, `<!--`).
                     if let Some(MdLeaf::HtmlBlock { ref mut lines, .. }) = active_leaf {
-                        lines.push(String::new());
+                        lines.push(Cow::Borrowed(""));
                     }
                     line_idx += 1;
                     continue;
@@ -4139,7 +4494,7 @@ fn parse_markdown_blocks(body_md: &str) -> ParsedMarkdown {
                 let rest = cur.materialize_rest();
                 let ends_now = html_block_ends_on_line(kind, &rest);
                 if let Some(MdLeaf::HtmlBlock { ref mut lines, .. }) = active_leaf {
-                    lines.push(rest.into_owned());
+                    lines.push(rest);
                 }
                 if ends_now {
                     flush_raw_leaf(&mut active_leaf, &mut raw_blocks, false);
@@ -4269,10 +4624,14 @@ fn parse_markdown_blocks(body_md: &str) -> ParsedMarkdown {
             continue;
         }
 
-        if let Some((level, heading_raw)) = parse_atx_heading(&rest) {
+        let atx = match &rest {
+            Cow::Borrowed(b) => parse_atx_heading(b).map(|(lvl, h)| (lvl, Cow::Borrowed(h))),
+            Cow::Owned(s) => parse_atx_heading(s).map(|(lvl, h)| (lvl, Cow::Owned(h.to_owned()))),
+        };
+        if let Some((level, text)) = atx {
             containers.truncate(open_depth);
             flush_raw_leaf(&mut active_leaf, &mut raw_blocks, false);
-            raw_blocks.push(RawMdBlock::Heading { level, text: heading_raw.to_owned() });
+            raw_blocks.push(RawMdBlock::Heading { level, text });
             line_idx += 1;
             continue;
         }
@@ -4298,7 +4657,7 @@ fn parse_markdown_blocks(body_md: &str) -> ParsedMarkdown {
             active_leaf = Some(MdLeaf::HtmlBlock {
                 kind,
                 container_depth: containers.len(),
-                lines: vec![rest.into_owned()],
+                lines: vec![rest],
             });
             if ends_now {
                 flush_raw_leaf(&mut active_leaf, &mut raw_blocks, false);
@@ -4307,17 +4666,27 @@ fn parse_markdown_blocks(body_md: &str) -> ParsedMarkdown {
             continue;
         }
 
-        let piece = rest.trim_start();
         if let Some(MdLeaf::Paragraph { ref mut lines, .. }) = active_leaf {
-            if !lines.is_empty() {
-                lines.push(' ');
+            let piece = rest.trim_start();
+            let buf = lines.to_mut();
+            if !buf.is_empty() {
+                buf.push(' ');
             }
-            lines.push_str(piece);
+            buf.push_str(piece);
         } else {
-            active_leaf = Some(MdLeaf::Paragraph {
-                container_depth: containers.len(),
-                lines: piece.to_owned(),
-            });
+            let piece_cow = match rest {
+                Cow::Borrowed(b) => Cow::Borrowed(b.trim_start()),
+                Cow::Owned(s) => {
+                    let trimmed = s.trim_start();
+                    if trimmed.len() == s.len() {
+                        Cow::Owned(s)
+                    } else {
+                        Cow::Owned(trimmed.to_owned())
+                    }
+                }
+            };
+            active_leaf =
+                Some(MdLeaf::Paragraph { container_depth: containers.len(), lines: piece_cow });
         }
         line_idx += 1;
     }
@@ -4327,7 +4696,7 @@ fn parse_markdown_blocks(body_md: &str) -> ParsedMarkdown {
     // Phase 2a: filter embedded HTML across all raw blocks with the complete `link_defs` table
     // so forward-referenced `[text][<script>]` labels stay opaque to HTML filtering while
     // block-level ignore subtrees still span blank lines cleanly.
-    let mut blocks: Vec<MdBlock> = Vec::with_capacity(raw_blocks.len());
+    let mut blocks: Vec<MdBlock<'_>> = Vec::with_capacity(raw_blocks.len());
     let mut md_html = MdHtmlFilter::default();
     for raw in raw_blocks {
         match raw {
@@ -4384,7 +4753,11 @@ fn parse_markdown_blocks(body_md: &str) -> ParsedMarkdown {
                 md_html.abort_pending_tag(&mut blocks);
             }
             RawMdBlock::Heading { level, text } => {
-                if md_html.is_active() {
+                if !md_html.is_active() && memchr::memchr(b'<', text.as_bytes()).is_none() {
+                    if !text.trim().is_empty() {
+                        blocks.push(MdBlock::Heading { level, text });
+                    }
+                } else if md_html.is_active() {
                     let mut out = md_html.process_line_parts(&text, false, &link_defs);
                     if let Some(literal) = md_html.take_aborted_pending_literal() {
                         out.prose.push_str(&literal);
@@ -4400,16 +4773,22 @@ fn parse_markdown_blocks(body_md: &str) -> ParsedMarkdown {
                         blocks.push(MdBlock::Code(out.code));
                     }
                     if !heading_text.trim().is_empty() {
-                        blocks.push(MdBlock::Heading { level, text: heading_text });
+                        blocks.push(MdBlock::Heading { level, text: Cow::Owned(heading_text) });
                     }
                 }
             }
             RawMdBlock::Paragraph(text) => {
-                let mut out = md_html.process_line_parts(&text, false, &link_defs);
-                if let Some(literal) = md_html.take_aborted_pending_literal() {
-                    out.prose.push_str(&literal);
+                if !md_html.is_active() && memchr::memchr(b'<', text.as_bytes()).is_none() {
+                    if !text.trim().is_empty() {
+                        blocks.push(MdBlock::Paragraph(text));
+                    }
+                } else {
+                    let mut out = md_html.process_line_parts(&text, false, &link_defs);
+                    if let Some(literal) = md_html.take_aborted_pending_literal() {
+                        out.prose.push_str(&literal);
+                    }
+                    emit_md_html_output(out, false, &mut blocks);
                 }
-                emit_md_html_output(out, false, &mut blocks);
             }
         }
     }
@@ -4418,6 +4797,7 @@ fn parse_markdown_blocks(body_md: &str) -> ParsedMarkdown {
     ParsedMarkdown { link_defs, blocks }
 }
 
+#[cfg(test)]
 fn stream_markdown_docs(
     raw: &str,
     page_url: &str,
@@ -4425,31 +4805,55 @@ fn stream_markdown_docs(
     split_sections: bool,
     on_doc: &mut impl FnMut(SiteDoc) -> io::Result<()>,
 ) -> io::Result<()> {
+    let mut scratch = MdInlineScratch::default();
+    stream_markdown_docs_with_scratch(
+        raw,
+        page_url,
+        fallback_title,
+        split_sections,
+        &mut scratch,
+        on_doc,
+    )
+}
+
+fn stream_markdown_docs_with_scratch(
+    raw: &str,
+    page_url: &str,
+    fallback_title: &str,
+    split_sections: bool,
+    scratch: &mut MdInlineScratch,
+    on_doc: &mut impl FnMut(SiteDoc) -> io::Result<()>,
+) -> io::Result<()> {
     let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
     let (fm_title, fm_description, body_md) = parse_frontmatter(raw);
     let parsed = parse_markdown_blocks(body_md);
+    let mut heading_buf = String::new();
 
     let page_title = if fm_title.is_empty() {
-        parsed
-            .blocks
-            .iter()
-            .find_map(|block| match block {
-                MdBlock::Heading { level: 1, text } => {
-                    let heading =
-                        collapse_ws(&strip_inline_markdown_with_refs(text, &parsed.link_defs));
-                    (!heading.is_empty()).then_some(heading)
+        let mut found = None;
+        for block in &parsed.blocks {
+            if let MdBlock::Heading { level: 1, text } = block {
+                heading_buf.clear();
+                let mut pending_ws = false;
+                strip_inline_markdown_into(text, &parsed.link_defs, scratch, |chunk| {
+                    append_collapsed_ws(&mut heading_buf, &mut pending_ws, chunk);
+                });
+                if !heading_buf.is_empty() {
+                    found = Some(heading_buf.clone());
+                    break;
                 }
-                _ => None,
-            })
-            .unwrap_or_else(|| fallback_title.to_owned())
+            }
+        }
+        found.unwrap_or_else(|| fallback_title.to_owned())
     } else {
-        fm_title.clone()
+        fm_title
     };
 
     let mut emitter =
         PageEmitter::new(page_url, &page_title, &fm_description, split_sections, on_doc);
     let mut current = SectionDraft::default();
     let mut slugs = SlugAllocator::default();
+    let mut slug_buf = String::new();
 
     for block in parsed.blocks {
         match block {
@@ -4458,48 +4862,48 @@ fn stream_markdown_docs(
                 current.code.push_str(&code);
             }
             MdBlock::Heading { level, text } => {
-                let heading =
-                    collapse_ws(&strip_inline_markdown_with_refs(&text, &parsed.link_defs));
-                if heading.is_empty() {
+                heading_buf.clear();
+                let mut pending_ws = false;
+                strip_inline_markdown_into(&text, &parsed.link_defs, scratch, |chunk| {
+                    append_collapsed_ws(&mut heading_buf, &mut pending_ws, chunk);
+                });
+                if heading_buf.is_empty() {
                     continue;
                 }
                 // Allocate & reserve every heading's GitHub slug ONCE in rendered order across all
                 // levels (H1..H6) only when section splitting is enabled, so `# Setup` + `## Setup`
                 // produces `#setup-1` and `--no-sections` avoids slug work altogether.
                 let slug = if split_sections {
-                    Some(slugs.allocate(&github_slug(&heading)))
+                    github_slug_into(&heading_buf, &mut slug_buf);
+                    Some(slugs.allocate(&slug_buf))
                 } else {
                     None
                 };
                 if level == 1 {
-                    if heading != page_title {
-                        push_word_sep(&mut current.body);
-                        current.body.push_str(&heading);
+                    if heading_buf != page_title {
+                        current.push_body_sep();
+                        current.push_body(&heading_buf);
                     }
                     continue;
                 }
                 if let Some(slug) = slug.filter(|_| level == 2 || level == 3) {
                     emitter.emit_draft(std::mem::take(&mut current), true)?;
                     current.anchor = Some(SectionAnchor::PreallocatedSlug(slug));
-                    current.section = heading;
+                    current.section.clone_from(&heading_buf);
                     continue;
                 }
-                push_word_sep(&mut current.body);
-                current.body.push_str(&heading);
+                current.push_body_sep();
+                current.push_body(&heading_buf);
             }
             MdBlock::HtmlText(text) => {
-                let prose = collapse_ws(&text);
-                if !prose.is_empty() {
-                    push_word_sep(&mut current.body);
-                    current.body.push_str(&prose);
-                }
+                current.push_body_sep();
+                current.push_body(&text);
             }
             MdBlock::Paragraph(text) => {
-                let prose = collapse_ws(&strip_inline_markdown_with_refs(&text, &parsed.link_defs));
-                if !prose.is_empty() {
-                    push_word_sep(&mut current.body);
-                    current.body.push_str(&prose);
-                }
+                current.push_body_sep();
+                strip_inline_markdown_into(&text, &parsed.link_defs, scratch, |chunk| {
+                    append_collapsed_ws(&mut current.body, &mut current.body_pending_ws, chunk);
+                });
             }
         }
     }
@@ -4917,33 +5321,40 @@ fn normalize_link_label(raw: &str) -> String {
     collapse_ws(raw).to_lowercase()
 }
 
-/// Maps each backtick run's start index to `(close_start, close_end)` of the immediately
-/// following backtick run of the exact same length, in strictly O(N) time and space.
-fn precompute_backtick_spans<T: Copy + PartialEq>(
-    seq: &[T],
-    tick: T,
-) -> HashMap<usize, (usize, usize)> {
-    let mut runs: Vec<(usize, usize)> = Vec::new();
+/// Maps each backtick run's start byte index to `(close_start, close_end)` of the immediately
+/// following backtick run of the exact same length, in strictly O(N) time and space, reusing
+/// caller-provided scratch collections.
+fn precompute_backtick_spans_into(
+    bytes: &[u8],
+    runs: &mut Vec<(usize, usize)>,
+    next_of_len: &mut FxHashMap<usize, usize>,
+    spans: &mut FxHashMap<usize, (usize, usize)>,
+) {
+    runs.clear();
+    next_of_len.clear();
+    spans.clear();
     let mut i = 0usize;
-    while i < seq.len() {
-        if seq[i] == tick {
-            let start = i;
-            while i < seq.len() && seq[i] == tick {
-                i += 1;
-            }
-            runs.push((start, i - start));
-        } else {
+    while let Some(off) = memchr::memchr(b'`', &bytes[i..]) {
+        let start = i + off;
+        i = start + 1;
+        while i < bytes.len() && bytes[i] == b'`' {
             i += 1;
         }
+        runs.push((start, i - start));
     }
-    let mut next_of_len: HashMap<usize, usize> = HashMap::new();
-    let mut spans: HashMap<usize, (usize, usize)> = HashMap::new();
-    for (start, len) in runs.into_iter().rev() {
+    for &(start, len) in runs.iter().rev() {
         if let Some(&close_start) = next_of_len.get(&len) {
             spans.insert(start, (close_start, close_start + len));
         }
         next_of_len.insert(len, start);
     }
+}
+
+fn precompute_backtick_spans_bytes(bytes: &[u8]) -> FxHashMap<usize, (usize, usize)> {
+    let mut runs = Vec::new();
+    let mut next_of_len = FxHashMap::default();
+    let mut spans = FxHashMap::default();
+    precompute_backtick_spans_into(bytes, &mut runs, &mut next_of_len, &mut spans);
     spans
 }
 
@@ -4957,13 +5368,71 @@ fn strip_md_html_comments(line: &str, in_comment: &mut bool) -> String {
     out
 }
 
-struct InlinePairs {
-    /// Maps each valid link's opening `[` char index to `(close_bracket_char_idx, after_link_char_idx)`,
-    /// validated once with [`parse_inline_link_tail`] and bounded CommonMark reference-label checks
-    /// so emphasis matching and final stripping share identical boundaries in strictly O(N) time.
-    link_tails: HashMap<usize, (usize, usize)>,
-    code_spans: HashMap<usize, (usize, usize)>,
-    strip_delims: HashSet<usize>,
+const TRIG_BACKSLASH: u8 = 1 << 0;
+const TRIG_BACKTICK: u8 = 1 << 1;
+const TRIG_BRACKET: u8 = 1 << 2;
+const TRIG_DELIM: u8 = 1 << 3;
+const TRIG_AMP: u8 = 1 << 4;
+
+const fn build_inline_trigger_flags() -> [u8; 256] {
+    let mut t = [0u8; 256];
+    t[b'\\' as usize] = TRIG_BACKSLASH;
+    t[b'`' as usize] = TRIG_BACKTICK;
+    t[b'[' as usize] = TRIG_BRACKET;
+    t[b'*' as usize] = TRIG_DELIM;
+    t[b'_' as usize] = TRIG_DELIM;
+    t[b'~' as usize] = TRIG_DELIM;
+    t[b'&' as usize] = TRIG_AMP;
+    t
+}
+
+static INLINE_TRIGGER_FLAGS: [u8; 256] = build_inline_trigger_flags();
+
+const fn build_pass1_special() -> [bool; 256] {
+    let mut t = [false; 256];
+    t[b'\\' as usize] = true;
+    t[b'`' as usize] = true;
+    t[b'[' as usize] = true;
+    t[b']' as usize] = true;
+    t
+}
+
+static PASS1_SPECIAL: [bool; 256] = build_pass1_special();
+
+const fn build_pass2_special() -> [bool; 256] {
+    let mut t = [false; 256];
+    t[b'\\' as usize] = true;
+    t[b'`' as usize] = true;
+    t[b'!' as usize] = true;
+    t[b'[' as usize] = true;
+    t[b']' as usize] = true;
+    t[b'*' as usize] = true;
+    t[b'_' as usize] = true;
+    t[b'~' as usize] = true;
+    t
+}
+
+static PASS2_SPECIAL: [bool; 256] = build_pass2_special();
+
+/// Reusable scratch buffers for zero-allocation UTF-8 inline Markdown stripping across paragraphs,
+/// headings, and pages within each sequential or Rayon worker thread.
+#[derive(Default)]
+struct MdInlineScratch {
+    backtick_runs: Vec<(usize, usize)>,
+    next_tick_of_len: FxHashMap<usize, usize>,
+    raw_code_spans: FxHashMap<usize, (usize, usize)>,
+    code_spans: FxHashMap<usize, (usize, usize)>,
+    tail_index: InlineTailIndex,
+    bracket_stack: Vec<BracketFrame>,
+    close_bracket: FxHashMap<usize, (usize, bool)>,
+    link_tails: FxHashMap<usize, (usize, usize)>,
+    skip_at: FxHashMap<usize, usize>,
+    star_openers: Vec<DelimRun>,
+    under_openers: Vec<DelimRun>,
+    tilde_openers: Vec<usize>,
+    strip_bits: Vec<u64>,
+    prose: String,
+    ref_label_buf: String,
 }
 
 struct DelimRun {
@@ -4977,19 +5446,56 @@ struct BracketFrame {
     has_inner_bracket: bool,
 }
 
+#[inline]
+fn prev_char(input: &str, byte_idx: usize) -> Option<char> {
+    if byte_idx == 0 {
+        return None;
+    }
+    let prev = input.as_bytes()[byte_idx - 1];
+    if prev < 0x80 {
+        Some(char::from(prev))
+    } else {
+        input[..byte_idx].chars().next_back()
+    }
+}
+
+#[inline]
+fn next_char(input: &str, byte_idx: usize) -> Option<char> {
+    let bytes = input.as_bytes();
+    let &b = bytes.get(byte_idx)?;
+    if b < 0x80 {
+        Some(char::from(b))
+    } else {
+        input[byte_idx..].chars().next()
+    }
+}
+
+#[inline]
 fn is_delim_ws(c: Option<char>) -> bool {
     c.is_none_or(char::is_whitespace)
 }
 
+#[inline]
 fn is_delim_punct(c: Option<char>) -> bool {
     c.is_some_and(|ch| ch.is_ascii_punctuation() || (!ch.is_alphanumeric() && !ch.is_whitespace()))
+}
+
+#[inline]
+fn set_strip_bit(bits: &mut [u64], idx: usize) {
+    bits[idx >> 6] |= 1u64 << (idx & 63);
+}
+
+#[inline]
+fn has_strip_bit(bits: &[u64], idx: usize) -> bool {
+    ((bits[idx >> 6] >> (idx & 63)) & 1) != 0
 }
 
 fn match_delim_stack(
     stack: &mut Vec<DelimRun>,
     mut close_pos: usize,
     mut rem: usize,
-    strip: &mut HashSet<usize>,
+    strip_bits: &mut [u64],
+    any_stripped: &mut bool,
 ) -> usize {
     while rem > 0 {
         let Some(top) = stack.last_mut() else {
@@ -4998,11 +5504,12 @@ fn match_delim_stack(
         let take = top.rem.min(rem).min(2);
         let open_start = top.end - take;
         for idx in open_start..top.end {
-            strip.insert(idx);
+            set_strip_bit(strip_bits, idx);
         }
         for idx in close_pos..close_pos + take {
-            strip.insert(idx);
+            set_strip_bit(strip_bits, idx);
         }
+        *any_stripped = true;
         top.end -= take;
         top.rem -= take;
         close_pos += take;
@@ -5014,340 +5521,461 @@ fn match_delim_stack(
     rem
 }
 
-/// Checks in O(label_len) (bounded at `MAX_LINK_LABEL_CHARS` = 999) whether `slice` is a valid
-/// CommonMark link label (non-empty, `<= 999` chars, no unescaped `[` or `]`) matching a key in
-/// `link_defs`. Callers only invoke this on non-nested spans (`!has_inner_bracket`), guaranteeing
-/// strictly O(N) total work across the entire input even on deeply nested `[[[[...]]]]`.
-fn matches_defined_ref_label(slice: &[char], link_defs: &HashSet<String>) -> bool {
-    if link_defs.is_empty() || slice.is_empty() || slice.len() > MAX_LINK_LABEL_CHARS {
-        return false;
-    }
-    let mut i = 0usize;
-    while i < slice.len() {
-        if slice[i] == '\\' && i + 1 < slice.len() {
-            i += 2;
-            continue;
-        }
-        if slice[i] == '[' || slice[i] == ']' {
-            return false;
-        }
-        i += 1;
-    }
-    let raw: String = slice.iter().collect();
-    let label = normalize_link_label(&raw);
-    !label.is_empty() && link_defs.contains(&label)
-}
-
-/// Precomputes backtick code spans, validated inline and reference link boundaries (using the
-/// exact same [`parse_inline_link_tail`] as [`MdHtmlFilter`]), and matched emphasis/strikethrough
-/// delimiters (`*`, `**`, `_`, `__`, `~~`) in strictly O(N) time so
-/// [`strip_inline_markdown_with_refs`] never backtracks quadratically and preserves literal
-/// unmatched `*`, intraword `foo__bar`, unmatched `~~`, `[Guide](two words)`, and undefined
-/// `[a][b]` subscripts.
-fn precompute_inline_pairs(
-    input: &str,
-    chars: &[char],
-    link_defs: &HashSet<String>,
-) -> InlinePairs {
-    let raw_spans = precompute_backtick_spans(chars, '`');
-    let bytes = input.as_bytes();
-    let tail_index = InlineTailIndex::try_build(bytes);
-
-    let mut close_bracket: HashMap<usize, (usize, bool)> = HashMap::new();
-    let mut link_tails: HashMap<usize, (usize, usize)> = HashMap::new();
-    let mut code_spans: HashMap<usize, (usize, usize)> = HashMap::new();
-
-    let mut bracket_stack: Vec<BracketFrame> = Vec::new();
-
-    let mut i = 0usize;
-    let mut byte_pos = 0usize;
-    while i < chars.len() {
-        match chars[i] {
-            '\\' if i + 1 < chars.len() => {
-                byte_pos += 1 + chars[i + 1].len_utf8();
-                i += 2;
-            }
-            '`' => {
-                if let Some(&(end, after)) = raw_spans.get(&i) {
-                    code_spans.insert(i, (end, after));
-                    while i < after {
-                        byte_pos += chars[i].len_utf8();
-                        i += 1;
-                    }
-                } else {
-                    while i < chars.len() && chars[i] == '`' {
-                        byte_pos += 1;
-                        i += 1;
-                    }
-                }
-            }
-            '[' => {
-                if let Some(parent) = bracket_stack.last_mut() {
-                    parent.has_inner_bracket = true;
-                }
-                bracket_stack.push(BracketFrame { open: i, has_inner_bracket: false });
-                byte_pos += 1;
-                i += 1;
-            }
-            ']' => {
-                if let Some(frame) = bracket_stack.pop() {
-                    close_bracket.insert(frame.open, (i, frame.has_inner_bracket));
-                    if chars.get(i + 1) == Some(&'(') {
-                        if let Some(ref idx) = tail_index {
-                            let open_paren_byte = byte_pos + 1;
-                            if let Some(tail_end_byte) =
-                                parse_inline_link_tail(bytes, open_paren_byte, idx)
-                            {
-                                let mut next_i = i + 1;
-                                let mut next_byte = open_paren_byte;
-                                while next_i < chars.len() && next_byte < tail_end_byte {
-                                    next_byte += chars[next_i].len_utf8();
-                                    next_i += 1;
-                                }
-                                link_tails.insert(frame.open, (i, next_i));
-                                i = next_i;
-                                byte_pos = next_byte;
-                                continue;
-                            }
-                        }
-                    }
-                }
-                byte_pos += 1;
-                i += 1;
-            }
-            ch => {
-                byte_pos += ch.len_utf8();
-                i += 1;
-            }
-        }
-    }
-
-    // Resolve defined reference links (`[text][ref]`, `[label][]`, shortcut `[label]`) once for
-    // brackets that did not already parse as a valid inline `[text](...)` link.
-    if !link_defs.is_empty() {
-        for (&open, &(close, has_inner)) in &close_bracket {
-            if link_tails.contains_key(&open) {
-                continue;
-            }
-            let next = close + 1;
-            if next < chars.len() && chars[next] == '[' {
-                if let Some(&(end, ref_has_inner)) = close_bracket.get(&next) {
-                    if end == next + 1 {
-                        // Collapsed reference link `[label][]`.
-                        if !has_inner
-                            && matches_defined_ref_label(&chars[open + 1..close], link_defs)
-                        {
-                            link_tails.insert(open, (close, end + 1));
-                        }
-                    } else if !ref_has_inner
-                        && matches_defined_ref_label(&chars[next + 1..end], link_defs)
-                    {
-                        // Full reference link `[text][ref]`.
-                        link_tails.insert(open, (close, end + 1));
-                    }
-                    continue;
-                }
-            }
-            // Shortcut reference link `[label]`.
-            if !has_inner && matches_defined_ref_label(&chars[open + 1..close], link_defs) {
-                link_tails.insert(open, (close, close + 1));
-            }
-        }
-    }
-
-    // Second linear pass: match emphasis/strikethrough delimiters while skipping code spans and
-    // validated link tails (`(url "title")` / `[ref]`) so punctuation inside URLs/titles never
-    // pairs with prose.
-    let mut skip_at: HashMap<usize, usize> = HashMap::new();
-    let mut star_openers: Vec<DelimRun> = Vec::new();
-    let mut under_openers: Vec<DelimRun> = Vec::new();
-    let mut tilde_openers: Vec<usize> = Vec::new();
-    let mut strip_delims: HashSet<usize> = HashSet::new();
-
-    i = 0;
-    while i < chars.len() {
-        if let Some(&jump_to) = skip_at.get(&i) {
-            i = jump_to;
-            continue;
-        }
-        match chars[i] {
-            '\\' if i + 1 < chars.len() && chars[i + 1].is_ascii_punctuation() => {
-                i += 2;
-            }
-            '`' => {
-                if let Some(&(_, after)) = code_spans.get(&i) {
-                    i = after;
-                } else {
-                    while i < chars.len() && chars[i] == '`' {
-                        i += 1;
-                    }
-                }
-            }
-            '!' if i + 1 < chars.len() && chars[i + 1] == '[' => {
-                if let Some(&(close, after)) = link_tails.get(&(i + 1)) {
-                    skip_at.insert(close, after);
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            '[' => {
-                if let Some(&(close, after)) = link_tails.get(&i) {
-                    skip_at.insert(close, after);
-                }
-                i += 1;
-            }
-            ch @ ('*' | '_' | '~') => {
-                let start = i;
-                while i < chars.len() && chars[i] == ch {
-                    i += 1;
-                }
-                let run_len = i - start;
-                let before = start.checked_sub(1).map(|k| chars[k]);
-                let after = chars.get(i).copied();
-                let left_flanking = !is_delim_ws(after)
-                    && (!is_delim_punct(after) || is_delim_ws(before) || is_delim_punct(before));
-                let right_flanking = !is_delim_ws(before)
-                    && (!is_delim_punct(before) || is_delim_ws(after) || is_delim_punct(after));
-
-                match ch {
-                    '*' => {
-                        let rem = if right_flanking {
-                            match_delim_stack(&mut star_openers, start, run_len, &mut strip_delims)
-                        } else {
-                            run_len
-                        };
-                        if left_flanking && rem > 0 {
-                            star_openers.push(DelimRun { end: i, rem });
-                        }
-                    }
-                    '_' => {
-                        let can_open = left_flanking && (!right_flanking || is_delim_punct(before));
-                        let can_close = right_flanking && (!left_flanking || is_delim_punct(after));
-                        let rem = if can_close {
-                            match_delim_stack(&mut under_openers, start, run_len, &mut strip_delims)
-                        } else {
-                            run_len
-                        };
-                        if can_open && rem > 0 {
-                            under_openers.push(DelimRun { end: i, rem });
-                        }
-                    }
-                    '~' if run_len == 2 => {
-                        if right_flanking {
-                            if let Some(open) = tilde_openers.pop() {
-                                strip_delims.insert(open);
-                                strip_delims.insert(open + 1);
-                                strip_delims.insert(start);
-                                strip_delims.insert(start + 1);
-                                continue;
-                            }
-                        }
-                        if left_flanking {
-                            tilde_openers.push(start);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            _ => i += 1,
-        }
-    }
-
-    InlinePairs { link_tails, code_spans, strip_delims }
-}
-
-fn flush_md_prose(prose: &mut String, out: &mut String) {
-    if !prose.is_empty() {
-        out.push_str(&decode_html_entities(prose));
-        prose.clear();
-    }
+#[cfg(test)]
+fn strip_inline_markdown(input: &str) -> String {
+    strip_inline_markdown_with_refs(input, &FxHashSet::default()).into_owned()
 }
 
 #[cfg(test)]
-fn strip_inline_markdown(input: &str) -> String {
-    strip_inline_markdown_with_refs(input, &HashSet::new())
+fn strip_inline_markdown_with_refs<'a>(
+    input: &'a str,
+    link_defs: &FxHashSet<String>,
+) -> Cow<'a, str> {
+    let mut flags = 0u8;
+    for &b in input.as_bytes() {
+        flags |= INLINE_TRIGGER_FLAGS[usize::from(b)];
+    }
+    if flags == 0 {
+        return Cow::Borrowed(input);
+    }
+    let mut scratch = MdInlineScratch::default();
+    let mut out = String::with_capacity(input.len());
+    strip_inline_markdown_into(input, link_defs, &mut scratch, |chunk| out.push_str(chunk));
+    Cow::Owned(out)
 }
 
-/// Linear-time single-pass inline Markdown stripper (`[text](url)`, defined `[text][ref]`,
+/// Linear-time UTF-8 inline Markdown stripper (`[text](url)`, defined `[text][ref]`,
 /// `![alt](url)`, `` `code` ``, `**bold**`, `*em*`, `_em_`, `__bold__`, `~~strike~~`, and
 /// backslash escapes) that preserves unmatched literal punctuation (`2 * 3`, `foo__bar`,
 /// `page_url`, `[Guide](two words)`), keeps escaped punctuation (such as `\&copy;`) and inline
-/// code spans literal, and never recurses or backtracks on unmatched brackets.
-fn strip_inline_markdown_with_refs(input: &str, link_defs: &HashSet<String>) -> String {
-    let chars: Vec<char> = input.chars().collect();
-    let pairs = precompute_inline_pairs(input, &chars, link_defs);
-    let mut skip_at: HashMap<usize, usize> = HashMap::new();
-    let mut out = String::with_capacity(input.len());
-    let mut prose = String::with_capacity(input.len());
-    let mut i = 0usize;
+/// code spans literal, never allocates `Vec<char>`, reuses scratch buffers, and streams output
+/// chunks directly into `emit` (allowing zero-copy single-pass whitespace collapse).
+fn strip_inline_markdown_into<F: FnMut(&str)>(
+    input: &str,
+    link_defs: &FxHashSet<String>,
+    scratch: &mut MdInlineScratch,
+    mut emit: F,
+) {
+    let bytes = input.as_bytes();
+    let mut flags = 0u8;
+    for &b in bytes {
+        flags |= INLINE_TRIGGER_FLAGS[usize::from(b)];
+    }
+    if flags == 0 {
+        emit(input);
+        return;
+    }
+    if flags == TRIG_AMP {
+        emit(&decode_html_entities(input));
+        return;
+    }
 
-    while i < chars.len() {
-        if let Some(&jump_to) = skip_at.get(&i) {
-            i = jump_to;
+    let has_backslash = (flags & TRIG_BACKSLASH) != 0;
+    let has_backtick = (flags & TRIG_BACKTICK) != 0;
+    let has_bracket = (flags & TRIG_BRACKET) != 0;
+    let has_delim = (flags & TRIG_DELIM) != 0;
+    let has_amp = (flags & TRIG_AMP) != 0;
+
+    scratch.code_spans.clear();
+    scratch.link_tails.clear();
+
+    // Pass 1: backtick code spans & validated inline/reference link boundaries (strictly O(N)).
+    if has_backtick || has_bracket {
+        if has_backtick {
+            precompute_backtick_spans_into(
+                bytes,
+                &mut scratch.backtick_runs,
+                &mut scratch.next_tick_of_len,
+                &mut scratch.raw_code_spans,
+            );
+        }
+        let has_tail_index = has_bracket && scratch.tail_index.build_into(bytes);
+        let need_refs = has_bracket && !link_defs.is_empty();
+        scratch.bracket_stack.clear();
+        if need_refs {
+            scratch.close_bracket.clear();
+        }
+
+        let mut i = 0usize;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' if i + 1 < bytes.len() => {
+                    if bytes[i + 1] < 0x80 {
+                        i += 2;
+                    } else {
+                        i += 1 + input[i + 1..].chars().next().map_or(0, char::len_utf8);
+                    }
+                }
+                b'`' if has_backtick => {
+                    if let Some(&(end, after)) = scratch.raw_code_spans.get(&i) {
+                        scratch.code_spans.insert(i, (end, after));
+                        i = after;
+                    } else {
+                        while i < bytes.len() && bytes[i] == b'`' {
+                            i += 1;
+                        }
+                    }
+                }
+                b'[' if has_bracket => {
+                    if let Some(parent) = scratch.bracket_stack.last_mut() {
+                        parent.has_inner_bracket = true;
+                    }
+                    scratch.bracket_stack.push(BracketFrame { open: i, has_inner_bracket: false });
+                    i += 1;
+                }
+                b']' if has_bracket => {
+                    if let Some(frame) = scratch.bracket_stack.pop() {
+                        if need_refs {
+                            scratch.close_bracket.insert(frame.open, (i, frame.has_inner_bracket));
+                        }
+                        if has_tail_index && bytes.get(i + 1) == Some(&b'(') {
+                            if let Some(tail_end) =
+                                parse_inline_link_tail(bytes, i + 1, &scratch.tail_index)
+                            {
+                                scratch.link_tails.insert(frame.open, (i, tail_end));
+                                i = tail_end;
+                                continue;
+                            }
+                        }
+                    }
+                    i += 1;
+                }
+                _ => {
+                    if !has_backtick && !has_backslash {
+                        i = memchr::memchr2(b'[', b']', &bytes[i..])
+                            .map_or(bytes.len(), |off| i + off);
+                    } else if !has_bracket {
+                        i = memchr::memchr2(b'\\', b'`', &bytes[i..])
+                            .map_or(bytes.len(), |off| i + off);
+                    } else {
+                        i += 1;
+                        while i < bytes.len() && !PASS1_SPECIAL[usize::from(bytes[i])] {
+                            i += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Resolve defined reference links (`[text][ref]`, `[label][]`, shortcut `[label]`) once
+        // for brackets that did not already parse as a valid inline `[text](...)` link.
+        if need_refs {
+            for (&open, &(close, has_inner)) in &scratch.close_bracket {
+                if scratch.link_tails.contains_key(&open) {
+                    continue;
+                }
+                let next = close + 1;
+                if next < bytes.len() && bytes[next] == b'[' {
+                    if let Some(&(end, ref_has_inner)) = scratch.close_bracket.get(&next) {
+                        if end == next + 1 {
+                            if !has_inner
+                                && matches_defined_ref_label_buf(
+                                    &input[open + 1..close],
+                                    link_defs,
+                                    &mut scratch.ref_label_buf,
+                                )
+                            {
+                                scratch.link_tails.insert(open, (close, end + 1));
+                            }
+                        } else if !ref_has_inner
+                            && matches_defined_ref_label_buf(
+                                &input[next + 1..end],
+                                link_defs,
+                                &mut scratch.ref_label_buf,
+                            )
+                        {
+                            scratch.link_tails.insert(open, (close, end + 1));
+                        }
+                        continue;
+                    }
+                }
+                if !has_inner
+                    && matches_defined_ref_label_buf(
+                        &input[open + 1..close],
+                        link_defs,
+                        &mut scratch.ref_label_buf,
+                    )
+                {
+                    scratch.link_tails.insert(open, (close, close + 1));
+                }
+            }
+        }
+    }
+
+    let has_code_spans = !scratch.code_spans.is_empty();
+    let has_link_tails = !scratch.link_tails.is_empty();
+
+    // Pass 2: match emphasis/strikethrough delimiters while skipping code spans and validated link
+    // tails (`(url "title")` / `[ref]`) so punctuation inside URLs/titles never pairs with prose.
+    let mut any_stripped = false;
+    let strip_words = if has_delim { bytes.len().div_ceil(64) } else { 0 };
+    if has_delim {
+        if scratch.strip_bits.len() < strip_words {
+            scratch.strip_bits.resize(strip_words, 0);
+        }
+        scratch.skip_at.clear();
+        scratch.star_openers.clear();
+        scratch.under_openers.clear();
+        scratch.tilde_openers.clear();
+
+        let simple_delim_scan = !has_code_spans && !has_link_tails && !has_backslash;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            match bytes[i] {
+                b']' if !scratch.skip_at.is_empty() => {
+                    if let Some(&jump_to) = scratch.skip_at.get(&i) {
+                        i = jump_to;
+                    } else {
+                        i += 1;
+                    }
+                }
+                b'\\' if i + 1 < bytes.len() && bytes[i + 1].is_ascii_punctuation() => {
+                    i += 2;
+                }
+                b'`' if has_code_spans => {
+                    if let Some(&(_, after)) = scratch.code_spans.get(&i) {
+                        i = after;
+                    } else {
+                        while i < bytes.len() && bytes[i] == b'`' {
+                            i += 1;
+                        }
+                    }
+                }
+                b'!' if has_link_tails && bytes.get(i + 1) == Some(&b'[') => {
+                    if let Some(&(close, after)) = scratch.link_tails.get(&(i + 1)) {
+                        scratch.skip_at.insert(close, after);
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                b'[' if has_link_tails => {
+                    if let Some(&(close, after)) = scratch.link_tails.get(&i) {
+                        scratch.skip_at.insert(close, after);
+                    }
+                    i += 1;
+                }
+                ch @ (b'*' | b'_' | b'~') => {
+                    let start = i;
+                    i += 1;
+                    while i < bytes.len() && bytes[i] == ch {
+                        i += 1;
+                    }
+                    let run_len = i - start;
+                    let before = prev_char(input, start);
+                    let after = next_char(input, i);
+                    let left_flanking = !is_delim_ws(after)
+                        && (!is_delim_punct(after)
+                            || is_delim_ws(before)
+                            || is_delim_punct(before));
+                    let right_flanking = !is_delim_ws(before)
+                        && (!is_delim_punct(before) || is_delim_ws(after) || is_delim_punct(after));
+
+                    match ch {
+                        b'*' => {
+                            let rem = if right_flanking {
+                                match_delim_stack(
+                                    &mut scratch.star_openers,
+                                    start,
+                                    run_len,
+                                    &mut scratch.strip_bits[..strip_words],
+                                    &mut any_stripped,
+                                )
+                            } else {
+                                run_len
+                            };
+                            if left_flanking && rem > 0 {
+                                scratch.star_openers.push(DelimRun { end: i, rem });
+                            }
+                        }
+                        b'_' => {
+                            let can_open =
+                                left_flanking && (!right_flanking || is_delim_punct(before));
+                            let can_close =
+                                right_flanking && (!left_flanking || is_delim_punct(after));
+                            let rem = if can_close {
+                                match_delim_stack(
+                                    &mut scratch.under_openers,
+                                    start,
+                                    run_len,
+                                    &mut scratch.strip_bits[..strip_words],
+                                    &mut any_stripped,
+                                )
+                            } else {
+                                run_len
+                            };
+                            if can_open && rem > 0 {
+                                scratch.under_openers.push(DelimRun { end: i, rem });
+                            }
+                        }
+                        b'~' if run_len == 2 => {
+                            if right_flanking {
+                                if let Some(open) = scratch.tilde_openers.pop() {
+                                    let bits = &mut scratch.strip_bits[..strip_words];
+                                    set_strip_bit(bits, open);
+                                    set_strip_bit(bits, open + 1);
+                                    set_strip_bit(bits, start);
+                                    set_strip_bit(bits, start + 1);
+                                    any_stripped = true;
+                                    continue;
+                                }
+                            }
+                            if left_flanking {
+                                scratch.tilde_openers.push(start);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {
+                    if simple_delim_scan {
+                        i = memchr::memchr3(b'*', b'_', b'~', &bytes[i..])
+                            .map_or(bytes.len(), |off| i + off);
+                    } else {
+                        i += 1;
+                        while i < bytes.len() && !PASS2_SPECIAL[usize::from(bytes[i])] {
+                            i += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Fast exit when nothing actually needs stripping or escaping.
+    if !has_code_spans && !has_link_tails && !any_stripped && !has_backslash {
+        if has_amp {
+            emit(&decode_html_entities(input));
+        } else {
+            emit(input);
+        }
+        return;
+    }
+
+    // Pass 3: emit stripped inline text in contiguous slices.
+    scratch.skip_at.clear();
+    if has_amp {
+        scratch.prose.clear();
+    }
+
+    let mut i = 0usize;
+    let mut run_start = 0usize;
+
+    macro_rules! flush_run {
+        ($end:expr) => {
+            if run_start < $end {
+                let slice = &input[run_start..$end];
+                if has_amp {
+                    scratch.prose.push_str(slice);
+                } else {
+                    emit(slice);
+                }
+            }
+        };
+    }
+
+    macro_rules! flush_prose_entities {
+        () => {
+            if has_amp && !scratch.prose.is_empty() {
+                emit(&decode_html_entities(&scratch.prose));
+                scratch.prose.clear();
+            }
+        };
+    }
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if !PASS2_SPECIAL[usize::from(b)] {
+            i += 1;
+            while i < bytes.len() && !PASS2_SPECIAL[usize::from(bytes[i])] {
+                i += 1;
+            }
             continue;
         }
-        if pairs.strip_delims.contains(&i) {
+        if b == b']' && !scratch.skip_at.is_empty() {
+            if let Some(&jump_to) = scratch.skip_at.get(&i) {
+                flush_run!(i);
+                i = jump_to;
+                run_start = i;
+                continue;
+            }
             i += 1;
             continue;
         }
-        match chars[i] {
-            '\\' if i + 1 < chars.len() && chars[i + 1].is_ascii_punctuation() => {
-                // Emit backslash-escaped punctuation directly to `out` (outside HTML entity
-                // decoding) so `\&copy;` stays literal `&copy;` while unescaped `&copy;` decodes.
-                flush_md_prose(&mut prose, &mut out);
-                out.push(chars[i + 1]);
+        if any_stripped && matches!(b, b'*' | b'_' | b'~') && has_strip_bit(&scratch.strip_bits, i)
+        {
+            flush_run!(i);
+            i += 1;
+            run_start = i;
+            continue;
+        }
+        match b {
+            b'\\' if i + 1 < bytes.len() && bytes[i + 1].is_ascii_punctuation() => {
+                // Emit backslash-escaped punctuation outside HTML entity decoding so `\&copy;`
+                // stays literal `&copy;` while unescaped `&copy;` decodes.
+                flush_run!(i);
+                flush_prose_entities!();
+                emit(&input[i + 1..i + 2]);
                 i += 2;
+                run_start = i;
             }
-            '`' => {
-                let mut ticks = 0usize;
-                while i + ticks < chars.len() && chars[i + ticks] == '`' {
-                    ticks += 1;
-                }
-                if let Some(&(end, after)) = pairs.code_spans.get(&i) {
-                    flush_md_prose(&mut prose, &mut out);
-                    let inner: String = chars[i + ticks..end].iter().collect();
-                    out.push_str(inner.trim());
-                    i = after;
-                } else {
-                    for _ in 0..ticks {
-                        prose.push('`');
+            b'`' if has_code_spans => {
+                if let Some(&(end, after)) = scratch.code_spans.get(&i) {
+                    let mut ticks = 1usize;
+                    while i + ticks < bytes.len() && bytes[i + ticks] == b'`' {
+                        ticks += 1;
                     }
-                    i += ticks;
+                    flush_run!(i);
+                    flush_prose_entities!();
+                    emit(input[i + ticks..end].trim());
+                    i = after;
+                    run_start = i;
+                } else {
+                    while i < bytes.len() && bytes[i] == b'`' {
+                        i += 1;
+                    }
                 }
             }
-            '!' if i + 1 < chars.len() && chars[i + 1] == '[' => {
-                if let Some(&(close, after)) = pairs.link_tails.get(&(i + 1)) {
-                    skip_at.insert(close, after);
+            b'!' if has_link_tails && bytes.get(i + 1) == Some(&b'[') => {
+                if let Some(&(close, after)) = scratch.link_tails.get(&(i + 1)) {
+                    flush_run!(i);
+                    scratch.skip_at.insert(close, after);
                     i += 2;
+                    run_start = i;
                 } else {
-                    prose.push('!');
                     i += 1;
                 }
             }
-            '[' => {
-                if let Some(&(close, after)) = pairs.link_tails.get(&i) {
-                    skip_at.insert(close, after);
+            b'[' if has_link_tails => {
+                if let Some(&(close, after)) = scratch.link_tails.get(&i) {
+                    flush_run!(i);
+                    scratch.skip_at.insert(close, after);
                     i += 1;
+                    run_start = i;
                 } else {
-                    prose.push('[');
                     i += 1;
                 }
             }
-            c => {
-                prose.push(c);
+            _ => {
                 i += 1;
             }
         }
     }
-    flush_md_prose(&mut prose, &mut out);
-    out
+    flush_run!(bytes.len());
+    flush_prose_entities!();
+
+    // Restore bitset invariant (all zeros) for the next call, shrinking oversized scratch buffers.
+    if any_stripped {
+        scratch.strip_bits[..strip_words].fill(0);
+    }
+    if scratch.strip_bits.capacity() > 8192 {
+        scratch.strip_bits = Vec::new();
+    }
 }
 
-/// Computes a GitHub-compatible heading anchor slug: lowercase, strip punctuation while keeping
-/// Unicode letters, numbers, combining marks, hyphens, and underscores, and map each space to `-`.
-fn github_slug(heading: &str) -> String {
-    let mut slug = String::with_capacity(heading.len());
+/// Writes a GitHub-compatible heading anchor slug into `slug` (reusing its allocation).
+fn github_slug_into(heading: &str, slug: &mut String) {
+    slug.clear();
     for ch in heading.trim().chars() {
         if ch.is_alphanumeric() {
             for lower in ch.to_lowercase() {
@@ -5360,30 +5988,43 @@ fn github_slug(heading: &str) -> String {
         }
     }
     if slug.is_empty() {
-        "section".to_owned()
-    } else {
-        slug
+        slug.push_str("section");
     }
+}
+
+/// Computes a GitHub-compatible heading anchor slug: lowercase, strip punctuation while keeping
+/// Unicode letters, numbers, combining marks, hyphens, and underscores, and map each space to `-`.
+#[cfg(test)]
+fn github_slug(heading: &str) -> String {
+    let mut slug = String::with_capacity(heading.len());
+    github_slug_into(heading, &mut slug);
+    slug
 }
 
 /// O(1) amortized unique slug allocator: tracks all assigned slugs alongside the next candidate
 /// numeric suffix per base string so thousands of repeated headings allocate in linear time.
 #[derive(Default)]
 struct SlugAllocator {
-    used: HashSet<String>,
-    next_suffix: HashMap<String, usize>,
+    used: FxHashSet<String>,
+    next_suffix: FxHashMap<String, usize>,
 }
 
 impl SlugAllocator {
     fn allocate(&mut self, base: &str) -> String {
-        if self.used.insert(base.to_owned()) {
-            return base.to_owned();
+        if !self.used.contains(base) {
+            let owned = base.to_owned();
+            self.used.insert(owned.clone());
+            return owned;
         }
-        let counter = self.next_suffix.entry(base.to_owned()).or_insert(1);
+        let counter = match self.next_suffix.get_mut(base) {
+            Some(c) => c,
+            None => self.next_suffix.entry(base.to_owned()).or_insert(1),
+        };
         loop {
             let candidate = format!("{base}-{}", *counter);
             *counter += 1;
-            if self.used.insert(candidate.clone()) {
+            if !self.used.contains(&candidate) {
+                self.used.insert(candidate.clone());
                 return candidate;
             }
         }
@@ -5427,25 +6068,36 @@ impl<'a, F: FnMut(SiteDoc) -> io::Result<()>> PageEmitter<'a, F> {
         }
     }
 
-    fn emit_draft(&mut self, mut draft: SectionDraft, has_following_split: bool) -> io::Result<()> {
+    fn emit_draft(&mut self, draft: SectionDraft, has_following_split: bool) -> io::Result<()> {
         let was_root = self.is_root;
         self.is_root = false;
 
-        if was_root && !self.meta_description.is_empty() {
-            let clean_root = collapse_ws(&draft.body);
-            if !clean_root.contains(self.meta_description) {
-                if clean_root.is_empty() {
-                    self.meta_description.clone_into(&mut draft.body);
-                } else {
-                    draft.body = format!("{} {clean_root}", self.meta_description);
-                }
+        // `draft.body` is already whitespace-collapsed incrementally while appending prose, and
+        // `meta_description` is collapsed once at extraction time, avoiding redundant full-body
+        // copies on every section.
+        let body = if was_root && !self.meta_description.is_empty() {
+            if draft.body.contains(self.meta_description) {
+                draft.body
+            } else if draft.body.is_empty() {
+                self.meta_description.to_owned()
+            } else {
+                let mut combined =
+                    String::with_capacity(self.meta_description.len() + 1 + draft.body.len());
+                combined.push_str(self.meta_description);
+                combined.push(' ');
+                combined.push_str(&draft.body);
+                combined
             }
-        }
+        } else {
+            draft.body
+        };
 
-        let body = collapse_ws(&draft.body);
-        let code = clean_code(&draft.code);
-        let section_raw = collapse_ws(&draft.section);
-        let section = truncate_utf8(&section_raw, MAX_TITLE_BYTES).to_owned();
+        let code = clean_code(draft.code);
+        let section = if draft.section.len() <= MAX_TITLE_BYTES {
+            draft.section
+        } else {
+            truncate_utf8(&draft.section, MAX_TITLE_BYTES).to_owned()
+        };
 
         // Skip an empty root intro when the page starts straight with a split heading.
         if was_root
@@ -5465,11 +6117,19 @@ impl<'a, F: FnMut(SiteDoc) -> io::Result<()>> PageEmitter<'a, F> {
             Some(SectionAnchor::RawHtml(anchor)) => {
                 let encoded = percent_encode_component(&anchor);
                 let unique = self.anchors.allocate(&encoded);
-                format!("{}#{unique}", self.page_url.as_str())
+                let mut u = String::with_capacity(self.page_url.len() + 1 + unique.len());
+                u.push_str(self.page_url.as_str());
+                u.push('#');
+                u.push_str(&unique);
+                u
             }
             Some(SectionAnchor::PreallocatedSlug(slug)) => {
                 let encoded = percent_encode_component(&slug);
-                format!("{}#{encoded}", self.page_url.as_str())
+                let mut u = String::with_capacity(self.page_url.len() + 1 + encoded.len());
+                u.push_str(self.page_url.as_str());
+                u.push('#');
+                u.push_str(&encoded);
+                u
             }
             None => self.page_url.as_str().to_owned(),
         };
@@ -5772,6 +6432,109 @@ fn validate_output_destinations(out_dir: Option<&Path>, ndjson: Option<&Path>) -
     Ok(())
 }
 
+/// Appends a JSON-escaped string value matching `serde_json` / `talonsearch-core`'s `write_text`.
+fn push_json_str(out: &mut Vec<u8>, text: &str) {
+    out.push(b'"');
+    let bytes = text.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < 0x20 || b == b'"' || b == b'\\' {
+            if start < i {
+                out.extend_from_slice(&bytes[start..i]);
+            }
+            match b {
+                b'"' => out.extend_from_slice(b"\\\""),
+                b'\\' => out.extend_from_slice(b"\\\\"),
+                b'\n' => out.extend_from_slice(b"\\n"),
+                b'\r' => out.extend_from_slice(b"\\r"),
+                b'\t' => out.extend_from_slice(b"\\t"),
+                0x08 => out.extend_from_slice(b"\\b"),
+                0x0c => out.extend_from_slice(b"\\f"),
+                _ => {
+                    const HEX: &[u8; 16] = b"0123456789abcdef";
+                    out.extend_from_slice(&[
+                        b'\\',
+                        b'u',
+                        b'0',
+                        b'0',
+                        HEX[usize::from(b >> 4)],
+                        HEX[usize::from(b & 0x0f)],
+                    ]);
+                }
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if start < bytes.len() {
+        out.extend_from_slice(&bytes[start..]);
+    }
+    out.push(b'"');
+}
+
+/// Converts a [`SiteDoc`] directly into a [`DocInput`] matching `site_schema`'s [`DocMapper`]
+/// layout bit-for-bit without allocating an intermediate `serde_json::Map` or cloning `body`/`code`.
+fn site_doc_to_input(mapper: &DocMapper, doc: SiteDoc) -> io::Result<DocInput> {
+    if doc.url.len() > MAX_TEXT_VALUE_BYTES {
+        return Err(fail(format!(
+            "document {}: `url` exceeds {MAX_TEXT_VALUE_BYTES} bytes",
+            doc.id
+        )));
+    }
+    if doc.page_url.len() > MAX_TEXT_VALUE_BYTES {
+        return Err(fail(format!(
+            "document {}: `page_url` exceeds {MAX_TEXT_VALUE_BYTES} bytes",
+            doc.id
+        )));
+    }
+
+    let id_val = Value::String(doc.id);
+    let (id, key) = mapper
+        .parse_id(&id_val)
+        .map_err(|e| fail(format!("document {}: {e}", id_val.as_str().unwrap_or(""))))?;
+
+    // Build `extra` in exact alphabetical field-name order matching `DocMapper::read_doc`:
+    // `body` (when empty), `code` (when empty), `page_url`, `section`, `title`, `url`.
+    let est = 64 + doc.page_url.len() + doc.section.len() + doc.title.len() + doc.url.len();
+    let mut extra_bytes = Vec::with_capacity(est);
+    if doc.body.is_empty() {
+        extra_bytes.extend_from_slice(br#","body":"""#);
+    }
+    if doc.code.is_empty() {
+        extra_bytes.extend_from_slice(br#","code":"""#);
+    }
+    extra_bytes.extend_from_slice(br#","page_url":"#);
+    push_json_str(&mut extra_bytes, doc.page_url.as_str());
+    extra_bytes.extend_from_slice(br#","section":"#);
+    push_json_str(&mut extra_bytes, &doc.section);
+    extra_bytes.extend_from_slice(br#","title":"#);
+    push_json_str(&mut extra_bytes, doc.title.as_str());
+    extra_bytes.extend_from_slice(br#","url":"#);
+    push_json_str(&mut extra_bytes, &doc.url);
+    extra_bytes[0] = b'{';
+    extra_bytes.push(b'}');
+    let extra = String::from_utf8(extra_bytes).map_err(io::Error::other)?;
+
+    // `site_schema` places both `title` and `section` in `Group::Title`, joined by `\n` when both
+    // are non-empty.
+    let title = match (doc.title.is_empty(), doc.section.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => doc.title.as_str().to_owned(),
+        (true, false) => doc.section,
+        (false, false) => {
+            let mut combined = String::with_capacity(doc.title.len() + 1 + doc.section.len());
+            combined.push_str(doc.title.as_str());
+            combined.push('\n');
+            combined.push_str(&doc.section);
+            combined
+        }
+    };
+
+    Ok(DocInput { id, code: doc.code, title, body: doc.body, key, extra, ..DocInput::default() })
+}
+
 /// Streaming index writer that builds inside a private (mode `0700`) sibling staging directory
 /// and publishes into the absent `--out` path only after compaction succeeds, never exposing a
 /// half-built index at `--out` or removing any pre-existing directory.
@@ -5781,7 +6544,7 @@ struct FreshIndex {
     staging: PathBuf,
     published: bool,
     engine: Option<TalonEngine>,
-    batch: Vec<talonsearch_core::DocInput>,
+    pending: Vec<SiteDoc>,
     batch_bytes: usize,
 }
 
@@ -5830,39 +6593,40 @@ impl FreshIndex {
             staging,
             published: false,
             engine: Some(engine),
-            batch: Vec::new(),
+            pending: Vec::new(),
             batch_bytes: 0,
         })
     }
 
-    fn push_doc(&mut self, doc: &SiteDoc) -> io::Result<()> {
-        let eng = self.engine.as_ref().expect("engine open until commit/abort");
-        let mut map = Map::with_capacity(7);
-        map.insert("id".to_owned(), Value::String(doc.id.clone()));
-        map.insert("title".to_owned(), Value::String(doc.title.as_str().to_owned()));
-        map.insert("section".to_owned(), Value::String(doc.section.clone()));
-        map.insert("code".to_owned(), Value::String(doc.code.clone()));
-        map.insert("body".to_owned(), Value::String(doc.body.clone()));
-        map.insert("url".to_owned(), Value::String(doc.url.clone()));
-        map.insert("page_url".to_owned(), Value::String(doc.page_url.as_str().to_owned()));
-        let mapped =
-            eng.mapper().read_doc(&map).map_err(|e| fail(format!("document {}: {e}", doc.id)))?;
-        self.batch.push(mapped);
+    fn push_doc(&mut self, doc: SiteDoc) -> io::Result<()> {
         self.batch_bytes += doc.text_bytes();
-        if self.batch.len() >= INDEX_BATCH_DOCS || self.batch_bytes >= INDEX_BATCH_BYTES {
+        self.pending.push(doc);
+        if self.pending.len() >= INDEX_BATCH_DOCS || self.batch_bytes >= INDEX_BATCH_BYTES {
             self.flush_batch()?;
         }
         Ok(())
     }
 
     fn flush_batch(&mut self) -> io::Result<()> {
-        if self.batch.is_empty() {
+        if self.pending.is_empty() {
             return Ok(());
         }
         let eng = self.engine.as_ref().expect("engine open until commit/abort");
-        let batch = std::mem::take(&mut self.batch);
+        let mapper = eng.mapper();
+        let pending = std::mem::take(&mut self.pending);
         self.batch_bytes = 0;
-        eng.upsert_batch_live(batch)?;
+        let batch: Vec<DocInput> = if pending.len() >= 256 {
+            pending
+                .into_par_iter()
+                .map(|doc| site_doc_to_input(mapper, doc))
+                .collect::<io::Result<_>>()?
+        } else {
+            pending
+                .into_iter()
+                .map(|doc| site_doc_to_input(mapper, doc))
+                .collect::<io::Result<_>>()?
+        };
+        let _ = eng.upsert(batch)?;
         Ok(())
     }
 
@@ -5872,7 +6636,7 @@ impl FreshIndex {
         }
         self.flush_batch()?;
         let eng = self.engine.take().expect("engine open until compaction");
-        eng.compact(1)?;
+        eng.compact(talonsearch_core::default_threads())?;
         drop(eng);
         Ok(())
     }
@@ -5931,14 +6695,47 @@ impl Drop for FreshIndex {
     }
 }
 
+/// Serializes a [`SiteDoc`] into a single compact NDJSON line ending with `\n`, matching
+/// `serde_json::to_writer` byte-for-byte without per-field serde visitor overhead.
+fn write_site_doc_ndjson_line(buf: &mut Vec<u8>, doc: &SiteDoc) {
+    buf.clear();
+    buf.reserve(doc.text_bytes() + 96);
+    buf.extend_from_slice(br#"{"id":"#);
+    push_json_str(buf, &doc.id);
+    buf.extend_from_slice(br#","title":"#);
+    push_json_str(buf, doc.title.as_str());
+    buf.extend_from_slice(br#","section":"#);
+    push_json_str(buf, &doc.section);
+    buf.extend_from_slice(br#","code":"#);
+    push_json_str(buf, &doc.code);
+    buf.extend_from_slice(br#","body":"#);
+    push_json_str(buf, &doc.body);
+    buf.extend_from_slice(br#","url":"#);
+    push_json_str(buf, &doc.url);
+    buf.extend_from_slice(br#","page_url":"#);
+    push_json_str(buf, doc.page_url.as_str());
+    buf.extend_from_slice(b"}\n");
+}
+
 /// Streaming NDJSON writer that claims absent file targets exclusively at publication via
 /// `create_new(true)`, matching `talonsearch export` without overwriting existing files.
 enum StagedNdjson {
-    Stdout(io::BufWriter<Box<dyn Write>>),
-    File { target: PathBuf, parent: PathBuf, part: PathBuf, writer: Option<io::BufWriter<File>> },
+    Stdout {
+        writer: io::BufWriter<Box<dyn Write>>,
+        line_buf: Vec<u8>,
+    },
+    File {
+        target: PathBuf,
+        parent: PathBuf,
+        part: PathBuf,
+        writer: Option<io::BufWriter<File>>,
+        line_buf: Vec<u8>,
+    },
 }
 
 impl StagedNdjson {
+    const BUF_BYTES: usize = 256 * 1024;
+
     #[cfg(test)]
     fn prepare(target: &Path) -> io::Result<Self> {
         Self::prepare_with_stdout(target, Box::new(io::stdout()))
@@ -5946,7 +6743,10 @@ impl StagedNdjson {
 
     fn prepare_with_stdout(target: &Path, stdout: Box<dyn Write>) -> io::Result<Self> {
         if target == Path::new("-") {
-            return Ok(Self::Stdout(io::BufWriter::new(stdout)));
+            return Ok(Self::Stdout {
+                writer: io::BufWriter::with_capacity(Self::BUF_BYTES, stdout),
+                line_buf: Vec::with_capacity(2048),
+            });
         }
         let target = normalize_output_path(target)?;
         match fs::symlink_metadata(&target) {
@@ -5974,26 +6774,32 @@ impl StagedNdjson {
             }
         };
 
-        Ok(Self::File { target, parent, part, writer: Some(io::BufWriter::new(file)) })
+        Ok(Self::File {
+            target,
+            parent,
+            part,
+            writer: Some(io::BufWriter::with_capacity(Self::BUF_BYTES, file)),
+            line_buf: Vec::with_capacity(2048),
+        })
     }
 
     fn write_doc(&mut self, doc: &SiteDoc) -> io::Result<()> {
         match self {
-            Self::Stdout(w) => {
-                serde_json::to_writer(&mut *w, doc).map_err(io::Error::other)?;
-                writeln!(w)
+            Self::Stdout { writer, line_buf } => {
+                write_site_doc_ndjson_line(line_buf, doc);
+                writer.write_all(line_buf)
             }
-            Self::File { writer, .. } => {
+            Self::File { writer, line_buf, .. } => {
                 let w = writer.as_mut().expect("ndjson file open until flush_and_sync");
-                serde_json::to_writer(&mut *w, doc).map_err(io::Error::other)?;
-                writeln!(w)
+                write_site_doc_ndjson_line(line_buf, doc);
+                w.write_all(line_buf)
             }
         }
     }
 
     fn flush_and_sync(&mut self) -> io::Result<()> {
         match self {
-            Self::Stdout(w) => w.flush(),
+            Self::Stdout { writer, .. } => writer.flush(),
             Self::File { writer, .. } => {
                 if let Some(mut w) = writer.take() {
                     w.flush()?;
@@ -6010,7 +6816,7 @@ impl StagedNdjson {
             return Err(e);
         }
         match self {
-            Self::Stdout(_) => Ok(None),
+            Self::Stdout { .. } => Ok(None),
             Self::File { target, parent, part, .. } => {
                 let _alias_coord = match maybe_lock_alias_coord(&parent) {
                     Ok(lock) => lock,
@@ -6061,6 +6867,7 @@ impl StagedNdjson {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::Map;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
     use talonsearch_core::ParsedSearchRequest;
@@ -9144,5 +9951,183 @@ Visible
         let docs_unwind = extract_html(&unwind, "/skip-unwind.html", "skip", true);
         assert_eq!(docs_unwind.len(), 1);
         assert_eq!(docs_unwind[0].body, "After Unwind");
+    }
+
+    #[test]
+    fn direct_doc_input_matches_mapper_read_doc_across_all_field_combinations() {
+        let dir = temp_dir("direct_doc_input");
+        let eng = TalonEngine::create_empty(&dir, site_schema(StemmerMode::English)).unwrap();
+        let mapper = eng.mapper();
+
+        let cases = [
+            SiteDoc {
+                id: "/docs/guide#setup".to_owned(),
+                title: SharedStr::new("Install & \"Setup\" \\ Path"),
+                section: "Step 1\tNext\nLine".to_owned(),
+                code: "cargo build --release\n".to_owned(),
+                body: "Body text with quotes \" and backslash \\ and emoji 🚀".to_owned(),
+                url: "/docs/guide#setup".to_owned(),
+                page_url: SharedStr::new("/docs/guide"),
+            },
+            SiteDoc {
+                id: "/empty-code-and-body".to_owned(),
+                title: SharedStr::new("Title Only"),
+                section: String::new(),
+                code: String::new(),
+                body: String::new(),
+                url: "/empty-code-and-body".to_owned(),
+                page_url: SharedStr::new("/empty-code-and-body"),
+            },
+            SiteDoc {
+                id: "/section-only".to_owned(),
+                title: SharedStr::new(""),
+                section: "Only Section".to_owned(),
+                code: "let x = 1;".to_owned(),
+                body: String::new(),
+                url: "/section-only".to_owned(),
+                page_url: SharedStr::new("/section-only"),
+            },
+            SiteDoc {
+                id: "/ctrl-chars".to_owned(),
+                title: SharedStr::new("a\x00b\x08c\x0cd\x1fe"),
+                section: "s\r\n\t\"\\".to_owned(),
+                code: String::new(),
+                body: "non-empty body".to_owned(),
+                url: "/ctrl-chars".to_owned(),
+                page_url: SharedStr::new("/ctrl-chars"),
+            },
+            SiteDoc {
+                id: "/max-url".to_owned(),
+                title: SharedStr::new("Max"),
+                section: String::new(),
+                code: String::new(),
+                body: "ok".to_owned(),
+                url: "a".repeat(MAX_TEXT_VALUE_BYTES),
+                page_url: SharedStr::new(&"b".repeat(MAX_TEXT_VALUE_BYTES)),
+            },
+        ];
+
+        for doc in cases {
+            let mut map = Map::with_capacity(7);
+            map.insert("id".to_owned(), Value::String(doc.id.clone()));
+            map.insert("title".to_owned(), Value::String(doc.title.as_str().to_owned()));
+            map.insert("section".to_owned(), Value::String(doc.section.clone()));
+            map.insert("code".to_owned(), Value::String(doc.code.clone()));
+            map.insert("body".to_owned(), Value::String(doc.body.clone()));
+            map.insert("url".to_owned(), Value::String(doc.url.clone()));
+            map.insert("page_url".to_owned(), Value::String(doc.page_url.as_str().to_owned()));
+            let via_mapper = mapper.read_doc(&map).unwrap();
+            let direct = site_doc_to_input(mapper, doc).unwrap();
+            assert_eq!(direct, via_mapper);
+        }
+
+        // Oversized filter URL and empty/oversized IDs are rejected just like `mapper.read_doc`.
+        let bad_url = SiteDoc {
+            id: "/bad-url".to_owned(),
+            title: SharedStr::new("T"),
+            section: String::new(),
+            code: String::new(),
+            body: "b".to_owned(),
+            url: "x".repeat(MAX_TEXT_VALUE_BYTES + 1),
+            page_url: SharedStr::new("/ok"),
+        };
+        assert!(site_doc_to_input(mapper, bad_url).is_err());
+
+        let bad_id = SiteDoc {
+            id: String::new(),
+            title: SharedStr::new("T"),
+            section: String::new(),
+            code: String::new(),
+            body: "b".to_owned(),
+            url: "/ok".to_owned(),
+            page_url: SharedStr::new("/ok"),
+        };
+        assert!(site_doc_to_input(mapper, bad_id).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parallel_wave_extraction_matches_sequential_bit_for_bit() {
+        let dir = temp_dir("parallel_equiv");
+        for i in 0..24usize {
+            let html = format!(
+                "<!doctype html><html><head><title>HTML {i} &amp; More</title>\
+                 <meta name=\"description\" content=\"Desc {i}\"></head>\
+                 <body><nav>Skip</nav><main><h1>HTML {i}</h1><p>Intro {i}.</p>\
+                 <h2 id=\"s1\">Sec 1</h2><p>Body {i}</p><pre><code>code_{i}</code></pre>\
+                 </main></body></html>"
+            );
+            fs::write(dir.join(format!("page-{i:02}.html")), html).unwrap();
+
+            let md = format!(
+                "---\ntitle: \"MD {i}\"\ndescription: Md desc {i}\n---\n\n\
+                 Intro **bold** [link](/x/{i}) and `inline_{i}`.\n\n\
+                 ## Section A\n\nPlain prose without triggers {i}.\n\n\
+                 ```rust\nlet v = {i};\n```\n"
+            );
+            fs::write(dir.join(format!("doc-{i:02}.md")), md).unwrap();
+        }
+        // Include an oversized file to confirm deterministic skip accounting.
+        fs::write(dir.join("too-big.md"), "x".repeat(4096)).unwrap();
+
+        let mut seq_docs = Vec::new();
+        let seq_stats =
+            stream_site_docs_inner(&dir, Some("/docs"), &[], true, 2048, false, |doc| {
+                seq_docs.push(doc);
+                Ok(())
+            })
+            .unwrap();
+
+        let mut par_docs = Vec::new();
+        let par_stats = stream_site_docs_inner(&dir, Some("/docs"), &[], true, 2048, true, |doc| {
+            par_docs.push(doc);
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(par_stats.pages, seq_stats.pages);
+        assert_eq!(par_stats.documents, seq_stats.documents);
+        assert_eq!(par_stats.skipped_large, seq_stats.skipped_large);
+        assert_eq!(par_stats.pages, 48);
+        assert_eq!(par_stats.skipped_large, 1);
+        assert_eq!(par_docs, seq_docs);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inline_markdown_fast_path_borrows_plain_text_and_handles_utf8_edge_cases() {
+        let empty = FxHashSet::default();
+        let plain = "Plain UTF-8 prose café 日本語 without markdown triggers.";
+        assert!(
+            matches!(strip_inline_markdown_with_refs(plain, &empty), Cow::Borrowed(s) if s == plain)
+        );
+
+        // Backslash before multi-byte UTF-8 and split HTML entity across delimiters.
+        assert_eq!(strip_inline_markdown(r"\é and &am**p**;"), r"\é and &");
+        // Unicode punctuation flanking around emphasis delimiters vs intraword `_`.
+        assert_eq!(
+            strip_inline_markdown("「**強調**」と「_斜体_」と~~取消~~"),
+            "「強調」と「斜体」と取消"
+        );
+        assert_eq!(strip_inline_markdown("と_斜体_と"), "と_斜体_と");
+        assert_eq!(strip_inline_markdown("foo__bar and 2 * 3"), "foo__bar and 2 * 3");
+    }
+
+    #[test]
+    fn ndjson_fast_serializer_matches_serde_json_bit_for_bit() {
+        let doc = SiteDoc {
+            id: "/guide/\"quotes\"\\slash".to_owned(),
+            title: SharedStr::new("Title \x00\x08\x0c\n\r\t\x1f & café 🚀"),
+            section: "Sec \"A\"".to_owned(),
+            code: "let s = \"hi\\n\";".to_owned(),
+            body: "Line 1\tLine 2".to_owned(),
+            url: "/guide#a".to_owned(),
+            page_url: SharedStr::new("/guide"),
+        };
+        let mut expected = serde_json::to_vec(&doc).unwrap();
+        expected.push(b'\n');
+        let mut actual = Vec::new();
+        write_site_doc_ndjson_line(&mut actual, &doc);
+        assert_eq!(actual, expected);
     }
 }
