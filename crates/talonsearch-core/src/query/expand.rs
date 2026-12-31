@@ -160,7 +160,7 @@ impl Pattern<'_> {
         }
         out.count();
         let mut tids = out.tids;
-        tids.sort_unstable();
+        crate::sort::unstable(&mut tids);
         tids.dedup();
         tids
     }
@@ -218,14 +218,11 @@ impl Pattern<'_> {
             }
         }
         look.take(new, self);
+        let find = |_: usize, seg: &MmapSegment| self.tids_in(seg, field_mask, look);
         #[cfg(target_family = "wasm")]
-        let tids = {
-            let _ = (segments, many);
-            Vec::new()
-        };
+        let tids = for_each_segment(segments, false, look.clock, find);
         #[cfg(not(target_family = "wasm"))]
         let tids = {
-            let find = |_: usize, seg: &MmapSegment| self.tids_in(seg, field_mask, look);
             if many && segments.len() <= super::SERIAL_LIST_LIMIT {
                 let start = super::Instant::now();
                 let first = find(0, &segments[0]);
@@ -249,8 +246,8 @@ fn for_each_segment<T: Send>(
 ) -> Vec<T> {
     #[cfg(target_family = "wasm")]
     {
-        let _ = (segments, parallel, clock, run);
-        Vec::new()
+        let _ = (parallel, clock);
+        segments.iter().enumerate().map(|(i, seg)| run(i, seg)).collect()
     }
     #[cfg(not(target_family = "wasm"))]
     if parallel {
@@ -383,7 +380,7 @@ pub(super) fn expand_everywhere(
                 &tids[i]
             } else {
                 combined = matches.iter().flat_map(|(tids, _)| &tids[i]).copied().collect();
-                combined.sort_unstable();
+                crate::sort::unstable(&mut combined);
                 combined.dedup();
                 &combined
             };
@@ -438,7 +435,6 @@ pub(super) fn expand_everywhere(
     let count = stems.texts.len();
     let missing: usize = in_segments.iter().map(|here| count - here.len()).sum();
     if missing > 0 {
-        #[cfg(not(target_family = "wasm"))]
         {
             let others = for_each_segment(
                 segments,
@@ -467,7 +463,6 @@ pub(super) fn expand_everywhere(
             }
         }
     }
-    #[cfg(not(target_family = "wasm"))]
     for (seg, here) in segments.iter().zip(&in_segments) {
         for &(number, tid) in here {
             ticks.tick(1);
@@ -491,7 +486,6 @@ pub(super) fn expand_everywhere(
     }
     if let Some(customer) = customer {
         (total_docs, stems.dfs) = l0.customer_counts(customer, &stems.texts, look.clock);
-        #[cfg(not(target_family = "wasm"))]
         {
             let words: usize = in_segments.iter().map(Vec::len).sum();
             let counts = for_each_segment(
@@ -532,12 +526,6 @@ pub(super) fn expand_everywhere(
         ));
         ticks.sort(&mut all_stems, |a: &Searched, b| a.stem.cmp(&b.stem));
     }
-    #[cfg(target_family = "wasm")]
-    let segments = {
-        let _ = (segments, in_segments, many, field_mask, each);
-        Vec::new()
-    };
-    #[cfg(not(target_family = "wasm"))]
     let segments = {
         let lists_of = |(seg, mut here): (&Arc<MmapSegment>, Vec<(u32, u32)>)| {
             // The word that matches can be in a title elsewhere, and the stem only in bodies here.
@@ -560,15 +548,23 @@ pub(super) fn expand_everywhere(
             }
             lists
         };
-        let words: usize = in_segments.iter().map(Vec::len).sum();
-        if many && words * patterns.len() > PARALLEL_WORDS {
-            segments
-                .par_iter()
-                .zip(in_segments)
-                .map(|x| look.clock.thread(|| lists_of(x)))
-                .collect()
-        } else {
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = many;
             segments.iter().zip(in_segments).map(lists_of).collect()
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let words: usize = in_segments.iter().map(Vec::len).sum();
+            if many && words * patterns.len() > PARALLEL_WORDS {
+                segments
+                    .par_iter()
+                    .zip(in_segments)
+                    .map(|x| look.clock.thread(|| lists_of(x)))
+                    .collect()
+            } else {
+                segments.iter().zip(in_segments).map(lists_of).collect()
+            }
         }
     };
     let in_memory = |pattern| {

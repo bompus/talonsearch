@@ -564,6 +564,7 @@ mod tests {
                 ("persist", String::new(), "threads", ""),
                 ("flush_l0", String::new(), "thread", "threads"),
                 ("compact", String::new(), "thread", "threads"),
+                ("write_bundle", r#""path":"unused.tsb""#.into(), "pth", "path"),
                 ("stats", String::new(), "full", ""),
             ];
             for (op, rest, bad, near) in &commands {
@@ -732,6 +733,7 @@ mod tests {
                 (r#"{"op":"persist","x":1,"x":2}"#.into(), "x"),
                 (r#"{"op":"flush_l0","x":1,"x":2}"#.into(), "x"),
                 (r#"{"op":"compact","x":1,"x":2}"#.into(), "x"),
+                (r#"{"op":"write_bundle","path":"a.tsb","x":1,"x":2}"#.into(), "x"),
                 (r#"{"op":"stats","x":1,"x":2}"#.into(), "x"),
                 (
                     format!(r#"{{"op":"upsert","docs":[{{"id":2,"{tenant}":1,"{tenant}":2}}]}}"#),

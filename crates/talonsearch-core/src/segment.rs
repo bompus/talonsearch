@@ -3428,7 +3428,7 @@ impl SortRuns {
                 found.push((range, value(k)));
             }
         }
-        found.sort_unstable_by_key(|(range, _)| *range.start());
+        crate::sort::unstable_by(&mut found, |a, b| a.0.start().cmp(b.0.start()));
         let mut next = 0;
         let mut runs = Vec::with_capacity(found.len());
         for (range, v) in found {
@@ -3573,7 +3573,7 @@ fn canonicalize_filter_key(filter: &FilterSpec) -> Cow<'_, FilterSpec> {
     }
     let mut c = filter.clone();
     if let Some(ref mut v) = c.tenant_ids {
-        v.sort_unstable();
+        crate::sort::unstable(v);
         v.dedup();
     }
     if let Some(ref mut idf) = c.id_filter {
@@ -3591,7 +3591,7 @@ fn canonicalize_filter_key(filter: &FilterSpec) -> Cow<'_, FilterSpec> {
             .into_iter()
             .flatten()
     {
-        v.sort_unstable();
+        crate::sort::unstable(v);
         v.dedup();
     }
     Cow::Owned(c)
@@ -3684,7 +3684,7 @@ impl MmapSegment {
         let (postings, positions) = (open("postings.bin")?, open("positions.bin")?);
         let title_postings = open("title_postings.bin")?;
         let title_positions = open("title_positions.bin")?;
-        #[cfg(unix)]
+        #[cfg(all(unix, not(target_family = "wasm")))]
         for file in [&postings, &positions, &title_postings, &title_positions] {
             file.advise_random();
         }
@@ -3719,6 +3719,196 @@ impl MmapSegment {
             }),
             own,
         })
+    }
+
+    /// Opens an immutable segment directly from verified byte slices inside an in-memory bundle.
+    /// Works identically on native targets and `wasm32` with zero disk I/O or `mmap`.
+    pub(crate) fn open_from_bytes(
+        name: String,
+        data: Arc<[u8]>,
+        entries: &FxHashMap<String, Range<usize>>,
+    ) -> io::Result<Self> {
+        let damaged: Arc<OnceLock<Damaged>> = Arc::default();
+        let open_opt = |file_name: &'static str| -> io::Result<Checked> {
+            let Some(range) = entries.get(file_name).cloned() else {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("bundle is missing `{file_name}`"),
+                ));
+            };
+            Ok(Checked::from_bytes(
+                Arc::clone(&data),
+                range,
+                name.clone(),
+                file_name,
+                Arc::clone(&damaged),
+            ))
+        };
+        let open_req = |file_name: &'static str| -> io::Result<Checked> {
+            open_opt(file_name).map_err(|e| {
+                if e.kind() == io::ErrorKind::NotFound {
+                    io::Error::new(io::ErrorKind::InvalidData, e.to_string())
+                } else {
+                    e
+                }
+            })
+        };
+        let stored = StoredSegment::open_with_loader(
+            name.clone(),
+            Arc::clone(&damaged),
+            true,
+            &open_opt,
+            &open_req,
+        )?;
+        let format = stored.meta.word_rules;
+        if format != WORD_RULES {
+            let why = if format > WORD_RULES {
+                format!(
+                    "bundle was made by a later version of TalonSearch (format {format}); this build supports format {WORD_RULES}"
+                )
+            } else {
+                format!(
+                    "bundle has format {format}, and this version of TalonSearch searches only format {WORD_RULES}; rebuild the bundle"
+                )
+            };
+            return Err(io::Error::new(io::ErrorKind::InvalidData, why));
+        }
+        stored.validate_docids_perm()?;
+        let (postings, positions) = (open_req("postings.bin")?, open_req("positions.bin")?);
+        let title_postings = open_req("title_postings.bin")?;
+        let title_positions = open_req("title_positions.bin")?;
+        let dict = TermDict::open(open_req("dict.zst")?)?;
+        let infix = InfixDict::open(open_req("infix.zst")?)?;
+        let roaring_file = open_req("roaring.bin")?;
+        let (own_fields, docs) = (stored.meta.own_fields as usize, stored.meta.doc_count);
+        let own = if own_fields > 0 {
+            let file = open_req(own::file::FILE)?;
+            let parsed = OwnFile::open(file, own_fields, docs).map_err(io::Error::from)?;
+            Some(Box::new(Ok(parsed)))
+        } else {
+            None
+        };
+        Ok(Self {
+            stored,
+            postings,
+            positions,
+            title_postings,
+            title_positions,
+            dict: Ok(dict),
+            infix: Ok(infix),
+            roaring_file,
+            roaring_lazy: OnceLock::new(),
+            roaring_damage: OnceLock::new(),
+            sort_runs: OnceLock::new(),
+            keys_unpacked: AtomicU32::new(0),
+            filter_cache: RwLock::new(FilterMapCache {
+                map: FxHashMap::default(),
+                order: VecDeque::with_capacity(FILTER_CACHE_CAP),
+                total_bytes: 0,
+            }),
+            own,
+        })
+    }
+
+    /// Whether this segment carries a `docstore.dict` file.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) const fn has_docstore_dict(&self) -> bool {
+        self.stored.docstore_dict_file.is_some()
+    }
+
+    /// Whether this segment contains any live (non-tombstoned) external numeric ID strictly
+    /// greater than `limit`.
+    pub(crate) fn has_live_id_above(&self, limit: u64, dead: &SegmentTombstones) -> bool {
+        if self.meta.doc_count == 0 {
+            return false;
+        }
+        if dead.is_empty() {
+            if self.max_ext_id > limit {
+                return true;
+            }
+            return match self.docids_mode {
+                DOCID_MODE_CONSECUTIVE => self
+                    .min_ext_id
+                    .checked_add(u64::from(self.meta.doc_count - 1))
+                    .is_none_or(|max| max > limit),
+                DOCID_MODE_U32_OFFSET => {
+                    if self.min_ext_id.saturating_add(u64::from(u32::MAX)) <= limit {
+                        false
+                    } else {
+                        (0..self.meta.doc_count).any(|d| self.external_id(d) > limit)
+                    }
+                }
+                _ => (0..self.meta.doc_count).any(|d| self.external_id(d) > limit),
+            };
+        }
+        match self.docids_mode {
+            DOCID_MODE_CONSECUTIVE => {
+                let first_above = if self.min_ext_id > limit {
+                    0
+                } else {
+                    usize::try_from((limit - self.min_ext_id).saturating_add(1))
+                        .map_or(self.meta.doc_count, |n| (n as u32).min(self.meta.doc_count))
+                };
+                (first_above..self.meta.doc_count).any(|d| !dead.contains(d))
+            }
+            DOCID_MODE_U32_OFFSET => {
+                if self.min_ext_id.saturating_add(u64::from(u32::MAX)) <= limit {
+                    false
+                } else {
+                    (0..self.meta.doc_count)
+                        .any(|d| !dead.contains(d) && self.external_id(d) > limit)
+                }
+            }
+            _ => (0..self.meta.doc_count).any(|d| !dead.contains(d) && self.external_id(d) > limit),
+        }
+    }
+
+    /// Reads every verified file of this segment for direct bundling without re-indexing.
+    /// Copies each file's bytes and freshly verifies them against the whole-file checksums
+    /// recorded in `sums.bin` (bypassing cached piece bits and covering full `docstore.bin`
+    /// payloads, including `OneByOne` blocks).
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn verified_bundle_files(&self) -> io::Result<Vec<(&'static str, Vec<u8>)>> {
+        if let Some(why) = self.damaged.get() {
+            return Err(why.clone().into());
+        }
+        if !self.has_sums {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "cannot fast-export a segment without recorded checksums",
+            ));
+        }
+        if self.has_docstore_dict() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "segments with docstore.dict must rebuild from live documents for bundle export",
+            ));
+        }
+        self.stored.check_found()?;
+        let mut files = Vec::with_capacity(SEGMENT_FILES.len());
+        let push = |out: &mut Vec<(&'static str, Vec<u8>)>, file: &Checked| -> io::Result<()> {
+            out.push((file.name(), file.copy_verified()?));
+            Ok(())
+        };
+        push(&mut files, &self.postings)?;
+        push(&mut files, &self.positions)?;
+        push(&mut files, &self.title_postings)?;
+        push(&mut files, &self.title_positions)?;
+        push(&mut files, &self.stored.docstore)?;
+        push(&mut files, &self.stored.docstore_idx.file)?;
+        push(&mut files, &self.stored.docids)?;
+        push(&mut files, &self.roaring_file)?;
+        let dict = self.dict.as_ref().map_err(|why| io::Error::from(why.clone()))?;
+        push(&mut files, dict.file())?;
+        let infix = self.infix.as_ref().map_err(|why| io::Error::from(why.clone()))?;
+        push(&mut files, infix.file())?;
+        let meta_bytes = serde_json::to_vec(&self.stored.meta).map_err(io::Error::other)?;
+        files.push(("meta.json", meta_bytes));
+        if let Some(own) = self.own.as_deref() {
+            let own = own.as_ref().map_err(|why| io::Error::from(why.clone()))?;
+            push(&mut files, own.file())?;
+        }
+        Ok(files)
     }
 
     /// The words of the documents. Ends the request when they cannot be read.
@@ -4027,14 +4217,30 @@ impl StoredSegment {
     }
 
     fn open_with(index_dir: &Path, sums: &SegmentSums) -> io::Result<Self> {
-        let meta_file = sums.file(index_dir, "meta.json")?;
+        let open = |name| sums.file(index_dir, name);
+        Self::open_with_loader(
+            index_dir.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+            sums.damaged(),
+            sums.are_there(),
+            &open,
+            &open,
+        )
+    }
+
+    fn open_with_loader(
+        name: String,
+        damaged: Arc<OnceLock<Damaged>>,
+        has_sums: bool,
+        open_opt: &dyn Fn(&'static str) -> io::Result<Checked>,
+        open_req: &dyn Fn(&'static str) -> io::Result<Checked>,
+    ) -> io::Result<Self> {
+        let meta_file = open_req("meta.json")?;
         let meta: SegmentMeta =
             serde_json::from_slice(meta_file.all()?).map_err(|e| meta_file.why(e))?;
 
         // Open files stay readable for a reader after a merge has deleted them.
-        let open = |name| sums.file(index_dir, name);
-        let (docstore, docids) = (open("docstore.bin")?, open("docids.bin")?);
-        #[cfg(unix)]
+        let (docstore, docids) = (open_req("docstore.bin")?, open_req("docids.bin")?);
+        #[cfg(all(unix, not(target_family = "wasm")))]
         for file in [&docstore, &docids] {
             file.advise_random();
         }
@@ -4067,12 +4273,12 @@ impl StoredSegment {
             return Err(docids.why("truncated docids.bin").into());
         }
 
-        let docstore_dict_file = match open("docstore.dict") {
+        let docstore_dict_file = match open_opt("docstore.dict") {
             Ok(file) => (!file.is_empty()).then_some(file),
             Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(e),
         };
-        let docstore_idx = MmapDocstoreIndex::open(open("docstore.idx")?)?;
+        let docstore_idx = MmapDocstoreIndex::open(open_req("docstore.idx")?)?;
         // Searches make room for as many documents as this says. IDs that follow each other are not in the file,
         // so only the blocks show that there are so many.
         let of_block = match meta.docstore_block_size {
@@ -4085,7 +4291,7 @@ impl StoredSegment {
 
         Ok(Self {
             seg_id: NEXT_SEGMENT_ID.fetch_add(1, Ordering::Relaxed),
-            name: index_dir.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+            name,
             meta,
             docstore,
             docids,
@@ -4098,8 +4304,8 @@ impl StoredSegment {
             docstore_idx,
             docstore_dict_file,
             docstore_ddict_lazy: OnceLock::new(),
-            damaged: sums.damaged(),
-            has_sums: sums.are_there(),
+            damaged,
+            has_sums,
         })
     }
 

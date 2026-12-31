@@ -96,14 +96,12 @@ pub(super) fn rank_and_match(
 
 /// What the search found of one field in one segment or in memory.
 enum Source<'a> {
-    #[cfg(not(target_family = "wasm"))]
     Segment(&'a Part<'a>, usize, Found<'a>),
     Memory(&'a Part<'a>, Cow<'a, [u32]>),
 }
 
 fn tally<'a>(source: &Source<'a>, wanted: &OwnCount, clock: &Clock) -> Vec<Tally<'a>> {
     match source {
-        #[cfg(not(target_family = "wasm"))]
         Source::Segment(part, at, docs) => {
             vec![Tally::of_segment(&part.segments[*at], docs, wanted, clock)]
         }
@@ -120,7 +118,6 @@ fn sources<'a>(
     let mut all = Vec::new();
     for (part, matched) in parts.iter().zip(found) {
         let others = part.filter_for(others);
-        #[cfg(not(target_family = "wasm"))]
         for (at, docs) in &matched.segments {
             let seg = &part.segments[*at];
             let docs = match resolve_filter_cached(seg, &others, &Ticks::new(part.clock)) {
@@ -214,7 +211,6 @@ pub(super) fn count(
                 let filter =
                     FilterSpec { own: vec![shown.clone()].into(), ..FilterSpec::default() };
                 let having = |source: &Source<'_>| match source {
-                    #[cfg(not(target_family = "wasm"))]
                     Source::Segment(part, at, docs) => {
                         having(&part.segments[*at], &docs.docs, shown, &Ticks::new(clock))
                     }

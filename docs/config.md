@@ -35,6 +35,7 @@ One file describes every index, and each client can open it too.
 | `talonsearch check [index...]`              | Shows three rows from each source as they would be indexed. Writes nothing             |
 | `talonsearch import <index> <file>`         | Loads `.jsonl`, `.json` or `.csv`. `--replace` also deletes documents the file lacks   |
 | `talonsearch export <index> [file]`         | Writes every document as JSONL, also of an index that an earlier version made          |
+| `talonsearch bundle <index> <file>`         | Writes a single-file read-only binary bundle (`.tsb`) for `talonsearch/browser`        |
 | `talonsearch upgrade [index...]`            | Builds indexes that an earlier version made again, as `serve` does when it starts      |
 | `talonsearch sync [index...]`               | Makes indexes match their sources once. `--rebuild` applies changed settings           |
 | `talonsearch serve`                         | Creates the indexes, keeps sources in sync, and serves HTTP                            |
@@ -57,6 +58,8 @@ echo '{"q":"mug","filter":{"status":"active"},"limit":5}' | talonsearch search p
 **Packed files:** `talonsearch import products products.jsonl.zst` reads a file that is packed with zstd, without unpacking it to disk first. So does building an index from a file in the clients (`buildAndOpen`).
 
 **Getting documents out:** `talonsearch export products products.jsonl.zst` writes all of them as you sent them, from which `import` makes the same index again. Without a file they go to stdout. It saves one moment, also while the index is being served, and takes the folder of an index in place of a name, so it needs no `talonsearch.json`. On Linux and macOS only you can read a new file, and one that `--force` replaces keeps its access rights. If a document is damaged, it is named, the others are still written, and the exit code is 1.
+
+**Pre-built browser bundles:** `talonsearch bundle products index.tsb` (or `-o index.tsb` / `--out index.tsb`) compacts live documents into a single read-only `.tsb` file that `TalonBrowserIndex.openBundle()` loads in a browser without re-indexing. Like `export`, it accepts a named index or an index directory and works without mutating the source index. Export is create-only: it refuses existing files, symlinks, and paths inside the source index directory, and indexes with `private` fields are refused so private text is never shipped to browsers.
 
 **CSV:** the first line names the fields, and an empty cell means no value. CSV has no types, so every value comes back as text: `12.34` becomes `"12.34"`. A `number` or `date` can be filtered and sorted by all the same. Use JSONL to keep numbers, yes/no values and lists.
 

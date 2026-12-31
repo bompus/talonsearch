@@ -95,6 +95,44 @@ pub extern "C" fn open() -> *const u8 {
     })
 }
 
+/// `Number.MAX_SAFE_INTEGER`: JavaScript rounds whole numbers above it.
+const MAX_JS_INTEGER: u64 = (1 << 53) - 1;
+
+#[cfg_attr(target_family = "wasm", no_mangle)]
+#[cfg_attr(target_family = "wasm", expect(unsafe_code, reason = "a function for the page"))]
+pub extern "C" fn open_bundle() -> *const u8 {
+    answer_owned(|bytes| {
+        let opened = TalonEngine::from_bundle(bytes).and_then(|index| {
+            if !index.schema().fields.has_text_ids()
+                && index.has_numeric_id_above(MAX_JS_INTEGER)?
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "bundle contains a numeric document ID above {MAX_JS_INTEGER}, which JavaScript cannot represent accurately; use `text_id` for larger IDs"
+                    ),
+                ));
+            }
+            Ok(index)
+        });
+        match opened {
+            Ok(index) => {
+                INDEX.set(Some(index));
+                #[cfg(target_family = "wasm")]
+                NOTED.set(None);
+                #[cfg(target_family = "wasm")]
+                CHANGED.set(None);
+                br#"{"ok":true}"#.to_vec()
+            }
+            Err(e) => {
+                let answer =
+                    json!({ "ok": false, "code": "invalid_bundle", "error": e.to_string() });
+                answer.to_string().into_bytes()
+            }
+        }
+    })
+}
+
 #[cfg_attr(target_family = "wasm", no_mangle)]
 #[cfg_attr(target_family = "wasm", expect(unsafe_code, reason = "a function for the page"))]
 pub extern "C" fn run() -> *const u8 {
@@ -250,6 +288,15 @@ fn answer(work: impl FnOnce(&str) -> Vec<u8>) -> *const u8 {
         Ok(question) => work(question),
         Err(e) => command::failed(e),
     })
+}
+
+fn answer_owned(work: impl FnOnce(Vec<u8>) -> Vec<u8>) -> *const u8 {
+    ANSWER.set(Vec::new());
+    let bytes = QUESTION.with_borrow_mut(std::mem::take);
+    let answer = work(bytes);
+    let place = answer.as_ptr();
+    ANSWER.set(answer);
+    place
 }
 
 #[cfg(target_family = "wasm")]
@@ -443,6 +490,146 @@ mod tests {
         assert_eq!(documents(), 1);
         let ok_ids = unpack_ids_json(&ask_bytes(search_ids, br#"{"q":"mug"}"#));
         assert_eq!(ok_ids["total_hits"], 1);
+        INDEX.set(None);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn open_bundle_loads_and_queries_read_only_bundle() {
+        let dir = std::env::temp_dir().join(format!("talon_wasm_bundle_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let schema: IndexSchema = serde_json::from_value(json!({
+            "fields": { "name": "title", "price": "number" }
+        }))
+        .unwrap();
+        let eng = TalonEngine::create_empty(&dir, schema).unwrap();
+        let docs = eng
+            .mapper()
+            .parse_docs(
+                br#"[{"id":1,"name":"Enamel mug","price":12},{"id":2,"name":"Camp stove","price":45}]"#,
+            )
+            .unwrap();
+        eng.upsert_batch_live(docs).unwrap();
+        let mut bytes = Vec::new();
+        eng.write_bundle(&mut bytes).unwrap();
+        drop(eng);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        #[expect(unsafe_code, reason = "as the page does")]
+        let opened: Value = {
+            let place = room(bytes.len());
+            // SAFETY: `room` allocated `bytes.len()` bytes and `answer` stays until the next call.
+            let raw = unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), place, bytes.len());
+                let ptr = open_bundle();
+                std::slice::from_raw_parts(ptr, answer_bytes())
+            };
+            serde_json::from_slice(raw).unwrap()
+        };
+        assert_eq!(opened, json!({ "ok": true }));
+        assert_eq!(documents(), 2);
+
+        let found = ask(run, r#"{"op":"search","q":"mug","include_docs":true}"#);
+        assert_eq!(found["search"]["total_hits"], json!(1));
+        assert_eq!(found["search"]["hits"][0]["id"], json!(1));
+
+        let rejected = ask(run, r#"{"op":"upsert","doc":{"id":3,"name":"Tent"}}"#);
+        assert_eq!(rejected["ok"], json!(false));
+        assert_eq!(rejected["code"], json!("read_only"));
+
+        // Corrupted bundle returns `invalid_bundle`.
+        #[expect(unsafe_code, reason = "as the page does")]
+        let bad: Value = {
+            let junk = b"not a bundle";
+            let place = room(junk.len());
+            // SAFETY: `room` allocated `junk.len()` bytes.
+            let raw = unsafe {
+                std::ptr::copy_nonoverlapping(junk.as_ptr(), place, junk.len());
+                let ptr = open_bundle();
+                std::slice::from_raw_parts(ptr, answer_bytes())
+            };
+            serde_json::from_slice(raw).unwrap()
+        };
+        assert_eq!(bad["ok"], json!(false));
+        assert_eq!(bad["code"], json!("invalid_bundle"));
+        INDEX.set(None);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn open_bundle_enforces_js_safe_integer_ids_only_for_numeric_id_bundles() {
+        #[expect(unsafe_code, reason = "as the page does")]
+        fn load_bundle(bytes: &[u8]) -> Value {
+            let place = room(bytes.len());
+            // SAFETY: `room` allocated `bytes.len()` bytes and `answer` stays until the next call.
+            let raw = unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), place, bytes.len());
+                let ptr = open_bundle();
+                std::slice::from_raw_parts(ptr, answer_bytes())
+            };
+            serde_json::from_slice(raw).unwrap()
+        }
+
+        let make_numeric_bundle = |tag: &str, id: u64| -> Vec<u8> {
+            let dir = std::env::temp_dir()
+                .join(format!("talon_wasm_max_id_{tag}_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let eng = TalonEngine::create_empty(&dir, IndexSchema::default()).unwrap();
+            eng.upsert_live(talonsearch_core::DocInput {
+                id,
+                title: "Boundary doc".into(),
+                ..talonsearch_core::DocInput::default()
+            })
+            .unwrap();
+            let mut bytes = Vec::new();
+            eng.write_bundle(&mut bytes).unwrap();
+            drop(eng);
+            let _ = std::fs::remove_dir_all(&dir);
+            bytes
+        };
+
+        // MAX_SAFE_INTEGER succeeds.
+        let max_ok = make_numeric_bundle("ok", MAX_JS_INTEGER);
+        assert_eq!(load_bundle(&max_ok), json!({ "ok": true }));
+        let got = ask(run, &format!(r#"{{"op":"get_doc","id":{MAX_JS_INTEGER}}}"#));
+        assert_eq!(got["ok"], json!(true), "{got}");
+        assert_eq!(got["doc"]["id"], json!(MAX_JS_INTEGER), "{got}");
+
+        // MAX_SAFE_INTEGER + 1 and + 2 are rejected with `invalid_bundle` and keep prior index.
+        for (tag, id) in [("plus1", MAX_JS_INTEGER + 1), ("plus2", MAX_JS_INTEGER + 2)] {
+            let bad = make_numeric_bundle(tag, id);
+            let res = load_bundle(&bad);
+            assert_eq!(res["ok"], json!(false), "{tag}: {res}");
+            assert_eq!(res["code"], json!("invalid_bundle"), "{tag}: {res}");
+            assert!(
+                res["error"].as_str().unwrap_or("").contains("9007199254740991"),
+                "{tag}: {res}"
+            );
+            assert_eq!(documents(), 1, "{tag}: rejected open_bundle must not clear prior index");
+        }
+
+        // `text_id` bundles use internal 64-bit SipHash numbers (not exposed as JS numbers) and
+        // continue to load cleanly.
+        let text_dir =
+            std::env::temp_dir().join(format!("talon_wasm_text_id_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&text_dir);
+        let schema: IndexSchema = serde_json::from_value(json!({
+            "fields": { "slug": "text_id", "title": "title" }
+        }))
+        .unwrap();
+        let eng = TalonEngine::create_empty(&text_dir, schema).unwrap();
+        let docs =
+            eng.mapper().parse_docs(br#"[{"slug":"docs/intro","title":"Introduction"}]"#).unwrap();
+        eng.upsert_batch_live(docs).unwrap();
+        let mut text_bytes = Vec::new();
+        eng.write_bundle(&mut text_bytes).unwrap();
+        drop(eng);
+        let _ = std::fs::remove_dir_all(&text_dir);
+
+        assert_eq!(load_bundle(&text_bytes), json!({ "ok": true }));
+        let got = ask(run, r#"{"op":"get_doc","id":"docs/intro"}"#);
+        assert_eq!(got["ok"], json!(true), "{got}");
+        assert_eq!(got["doc"]["slug"], json!("docs/intro"), "{got}");
         INDEX.set(None);
     }
 }

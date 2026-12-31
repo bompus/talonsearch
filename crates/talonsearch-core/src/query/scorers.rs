@@ -550,7 +550,7 @@ pub(super) fn search_l1_terms_general(
                 resolved_metas.push((&seg.postings, &seg.positions, sm, i));
             }
         }
-        resolved_metas.sort_by_key(|(_, _, sm, _)| sm.meta.df);
+        crate::sort::stable_by(&mut resolved_metas, |a, b| a.2.meta.df.cmp(&b.2.meta.df));
         let mut parts = vec![0.0f32; need_cnt];
         let mut rem_ub = vec![0.0f64; need_cnt];
         let mut acc_ub = 0.0f64;
@@ -780,7 +780,7 @@ pub(super) fn search_l1_terms_general(
         let mut docs = settled.unwrap_or_else(|| heap.into_sorted(start.ticks));
         if !found.is_empty() {
             let mut rarest_first = metas.to_vec();
-            rarest_first.sort_unstable_by_key(|sm| sm.meta.df);
+            crate::sort::unstable_by(&mut rarest_first, |a, b| a.meta.df.cmp(&b.meta.df));
             let unit = 0.85 * metas.iter().map(|m| m.term_idf).sum::<f32>();
             let bonus = Bonus { seg, bp, metas: &rarest_first, unit };
             let cutoff = if can_prune { start } else { start.open() };
@@ -889,7 +889,8 @@ pub(super) fn search_l1_groups_and(
 
     // The rarest group goes first, so the others only look at docs that are still possible.
     let mut order: Vec<usize> = (0..groups.len()).collect();
-    order.sort_by_key(|&g| groups[g].iter().map(|m| u64::from(m.meta.df)).sum::<u64>());
+    let group_df = |g: usize| groups[g].iter().map(|m| u64::from(m.meta.df)).sum::<u64>();
+    crate::sort::stable_by(&mut order, |&a, &b| group_df(a).cmp(&group_df(b)));
     let expected = groups[order[0]].iter().map(|m| u64::from(m.meta.df)).sum();
     let open = |&sm| (PostingCursor::new(postings, sm), DecodedPosBlock::default());
 
@@ -2223,13 +2224,14 @@ pub(super) fn search_single_term(
                     let mut docs =
                         docs_with_any(seg, bp, &[sm], None, None, tombstones, start.ticks);
                     let mut words = excluded.to_vec();
-                    words.sort_unstable_by_key(|word| {
+                    let rank = |word: &ScoredMeta| {
                         if word.meta.df >= meta.df {
                             (false, word.meta.df)
                         } else {
                             (true, u32::MAX - word.meta.df)
                         }
-                    });
+                    };
+                    crate::sort::unstable_by(&mut words, |a, b| rank(a).cmp(&rank(b)));
                     for word in words {
                         docs -= docs_with_any(
                             seg,
@@ -2918,7 +2920,7 @@ pub(super) fn search_or_best(
                 bounds.push((most, i));
             }
         }
-        bounds.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        crate::sort::unstable_by(&mut bounds, |a, b| a.0.total_cmp(&b.0));
         threshold = threshold.max(start.now());
         let (mut rest, mut skipped) = (0.0f64, 0);
         for &(most, _) in &bounds {
@@ -3218,7 +3220,7 @@ fn score_small_or(
     if repeated.len() * 8 > postings.len() {
         return None;
     }
-    repeated.sort_unstable();
+    crate::sort::unstable(&mut repeated);
     repeated.dedup();
     let mut total = 0u64;
     for d in repeated {

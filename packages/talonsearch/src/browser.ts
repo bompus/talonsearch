@@ -228,6 +228,7 @@ class IndexWorker implements IndexBackend {
   ask<T>(
     question: Question,
     signals: readonly (AbortSignal | null | undefined)[] = [],
+    transfer?: Transferable[],
   ): Promise<T> {
     for (const s of signals) {
       if (s?.aborted) {
@@ -258,7 +259,7 @@ class IndexWorker implements IndexBackend {
         reject: (error) => settle(() => reject(error)),
       });
       try {
-        this.#worker.postMessage(asked);
+        this.#worker.postMessage(asked, transfer ?? []);
       } catch (e) {
         settle(() => reject(e instanceof Error ? e : new Error(String(e), { cause: e })));
       }
@@ -333,6 +334,7 @@ class DirectBackend implements IndexBackend {
     try {
       switch (question.op) {
         case "open":
+        case "open_bundle":
           return undefined as T;
         case "read":
           return engine.run(encoder.encode(question.command)) as T;
@@ -457,12 +459,19 @@ function withCode(error: Error, code: string | undefined): Error {
   return Object.assign(error, { code });
 }
 
+export type BundleSource = string | URL | ArrayBuffer | ArrayBufferView;
+
+export interface OpenBundleOptions {
+  /** Aborts the network fetch when `source` is a URL string or `URL`. */
+  signal?: AbortSignal;
+}
+
 /**
  * One index in the browser, typed by your document, its ID and the list of its fields. It has the calls of
- * `TalonIndex`. Open it with `openOrCreate` or `createEmpty`.
+ * `TalonIndex`. Open it with `openOrCreate`, `createEmpty`, or `openBundle`.
  *
- * An error that is not about a wrong call has a `code`: `invalid_request`, `storage_full`,
- * `storage_unavailable`, `schema_changed`, `index_deleted` or `engine_stopped`.
+ * An error that is not about a wrong call has a `code`: `invalid_request`, `invalid_bundle`, `read_only`,
+ * `storage_full`, `storage_unavailable`, `schema_changed`, `index_deleted` or `engine_stopped`.
  */
 export class TalonBrowserIndex<
   D extends object = DocInput,
@@ -472,11 +481,13 @@ export class TalonBrowserIndex<
   readonly #worker: IndexBackend;
   /** The field that holds the ID of a document. */
   readonly #idField: string;
+  readonly #readOnly: boolean;
   #syncs = 0;
 
-  private constructor(worker: IndexBackend, idField: string) {
+  private constructor(worker: IndexBackend, idField: string, readOnly = false) {
     this.#worker = worker;
     this.#idField = idField;
+    this.#readOnly = readOnly;
   }
 
   /**
@@ -515,6 +526,77 @@ export class TalonBrowserIndex<
   static async createEmpty(opts?: BrowserOpenOptions): Promise<TalonBrowserIndex<AnyDoc, DocId>> {
     checkBrowserOpenOptions("createEmpty", opts);
     return TalonBrowserIndex.#open(undefined, opts);
+  }
+
+  /**
+   * Opens a pre-built single-file read-only binary bundle (`.tsb`, built by `talonsearch bundle`) directly
+   * in memory without re-tokenizing or re-indexing documents. Accepts a URL string, `URL`, `ArrayBuffer`, or
+   * typed array (`Uint8Array`).
+   */
+  static async openBundle<
+    D extends object = AnyDoc,
+    Id extends DocId = DocId,
+    L extends FieldList = FieldList,
+  >(source: BundleSource, opts?: OpenBundleOptions): Promise<TalonBrowserIndex<D, Id, L>> {
+    checkIndexOptions("openBundle", opts, ["signal"]);
+    let buffer: ArrayBuffer;
+    if (typeof source === "string" || source instanceof URL) {
+      if (typeof source === "string" && source === "") {
+        throw new TypeError("openBundle(source) needs a URL, ArrayBuffer, or Uint8Array");
+      }
+      const signal = opts?.signal;
+      let response: Response;
+      try {
+        response = await fetch(source, signal ? { signal } : undefined);
+      } catch (e) {
+        if (signal?.aborted) {
+          throw e;
+        }
+        const why = e instanceof Error ? e.message : String(e);
+        throw withCode(
+          new Error(`failed to fetch bundle ${String(source)}: ${why}`, { cause: e }),
+          "invalid_bundle",
+        );
+      }
+      if (!response.ok) {
+        throw withCode(
+          new Error(`failed to fetch bundle ${String(source)}: HTTP ${response.status}`),
+          "invalid_bundle",
+        );
+      }
+      try {
+        buffer = await response.arrayBuffer();
+      } catch (e) {
+        if (signal?.aborted) {
+          throw e;
+        }
+        const why = e instanceof Error ? e.message : String(e);
+        throw withCode(
+          new Error(`failed to read bundle ${String(source)}: ${why}`, { cause: e }),
+          "invalid_bundle",
+        );
+      }
+    } else if (source instanceof ArrayBuffer) {
+      // Copy so transferring to the worker does not detach a caller-owned ArrayBuffer.
+      buffer = source.slice(0);
+    } else if (ArrayBuffer.isView(source)) {
+      buffer = new Uint8Array(source.buffer, source.byteOffset, source.byteLength).slice().buffer;
+    } else {
+      throw new TypeError("openBundle(source) needs a URL, ArrayBuffer, or Uint8Array");
+    }
+    const worker = new IndexWorker();
+    try {
+      await worker.ask({ op: "open_bundle", bytes: buffer }, [], [buffer]);
+      const { fields } = (await stats(worker)).schema;
+      return new TalonBrowserIndex<D, Id, L>(
+        worker,
+        fieldWith(fields ?? {}, "id", "text_id") ?? "id",
+        true,
+      );
+    } catch (e) {
+      worker.close(e as Error);
+      throw e;
+    }
   }
 
   static async #open(
@@ -587,11 +669,23 @@ export class TalonBrowserIndex<
     assertDocId((doc as AnyDoc)[this.#idField]);
   };
 
+  /** Whether this index was opened from a read-only pre-built bundle. */
+  get isReadOnly(): boolean {
+    return this.#readOnly;
+  }
+
+  #checkWritable(): void {
+    if (this.#readOnly) {
+      throw withCode(new Error("bundle index is read-only"), "read_only");
+    }
+  }
+
   /**
    * Adds or replaces documents: one, many, or any (async) iterable. Resolves to how many were written, once
    * they are kept. Large inputs are written in batches, so an error partway leaves the earlier batches.
    */
   async upsert(docs: D | Iterable<D> | AsyncIterable<D>): Promise<number> {
+    this.#checkWritable();
     let count = 0;
     await sendBatches(
       docs,
@@ -614,6 +708,7 @@ export class TalonBrowserIndex<
     idOrDocs: Id | Partial<D> | Iterable<Partial<D>>,
     changes?: Partial<D>,
   ): Promise<UpdateReport> {
+    this.#checkWritable();
     const out: UpdateReport = { count: 0, missing: [] };
     const add = async (command: object | string): Promise<void> => {
       const { count, missing } = await this.#run<UpdateReport>("update", command);
@@ -638,6 +733,7 @@ export class TalonBrowserIndex<
    * Pass `filter` to limit which documents may be deleted.
    */
   async sync(docs: Iterable<D> | AsyncIterable<D>, opts: SyncOptions<L> = {}): Promise<SyncReport> {
+    this.#checkWritable();
     const filter = JSON.stringify(syncFilter(opts));
     const sync = this.#syncs++;
     try {
@@ -658,6 +754,7 @@ export class TalonBrowserIndex<
 
   /** Deletes one document or many. IDs that are not stored are ignored. */
   async delete(ids: Id | Id[]): Promise<number> {
+    this.#checkWritable();
     const list = Array.isArray(ids) ? ids : [ids];
     list.forEach(assertDocId);
     return (await this.#run<{ count: number }>("write", { op: "delete", ids: list })).count;
@@ -668,6 +765,9 @@ export class TalonBrowserIndex<
    * write survives the end of the page or the browser, but a power loss can undo the last few seconds.
    */
   persist(): Promise<void> {
+    if (this.#readOnly) {
+      return Promise.reject(withCode(new Error("bundle index is read-only"), "read_only"));
+    }
     return this.#worker.ask({ op: "persist" });
   }
 

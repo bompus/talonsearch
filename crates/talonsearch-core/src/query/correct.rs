@@ -143,9 +143,6 @@ pub(super) fn corrections(
     for word in searched {
         let stem = analyzer.stem_owned(&word.text);
         let in_memory = parts.iter().map(|p| p.l0.term_df(&stem));
-        #[cfg(target_family = "wasm")]
-        let docs = in_memory.fold(0, u32::saturating_add);
-        #[cfg(not(target_family = "wasm"))]
         let docs = {
             let in_segments =
                 parts.iter().flat_map(|p| p.segments).filter_map(|s| s.dict().lookup_term(&stem));
@@ -314,37 +311,34 @@ fn without(
     if excluded.is_empty() {
         return None;
     }
+    let Part { segments, tombstones, clock, .. } = part;
+    let filter = part.filter_for(filter);
+    let one = |(seg, deleted): (&Arc<MmapSegment>, &SegmentTombstones)| {
+        let allowed = resolve_filter_cached(seg, &filter, &Ticks::new(clock));
+        let (bitmap, range) = match &allowed {
+            Some(CachedFilter::Empty) => return deleted.clone(),
+            Some(CachedFilter::Bitmap(bm)) => (Some(bm.as_ref()), None),
+            Some(CachedFilter::Range(lo, hi)) => (None, Some((*lo, *hi))),
+            Some(CachedFilter::Exclude(_)) | None => (None, None),
+        };
+        deleted.with_union_bitmap(&build_excluded_bitmap(
+            seg,
+            excluded,
+            bitmap,
+            range,
+            &Ticks::new(clock),
+        ))
+    };
     #[cfg(target_family = "wasm")]
     {
-        let _ = (part, filter);
-        Some(Vec::new())
+        Some(segments.iter().zip(tombstones).map(one).collect())
     }
     #[cfg(not(target_family = "wasm"))]
-    {
-        let Part { segments, tombstones, clock, .. } = part;
-        let filter = part.filter_for(filter);
-        let one = |(seg, deleted): (&Arc<MmapSegment>, &SegmentTombstones)| {
-            let allowed = resolve_filter_cached(seg, &filter, &Ticks::new(clock));
-            let (bitmap, range) = match &allowed {
-                Some(CachedFilter::Empty) => return deleted.clone(),
-                Some(CachedFilter::Bitmap(bm)) => (Some(bm.as_ref()), None),
-                Some(CachedFilter::Range(lo, hi)) => (None, Some((*lo, *hi))),
-                Some(CachedFilter::Exclude(_)) | None => (None, None),
-            };
-            deleted.with_union_bitmap(&build_excluded_bitmap(
-                seg,
-                excluded,
-                bitmap,
-                range,
-                &Ticks::new(clock),
-            ))
-        };
-        Some(if has_work_for_threads(segments) {
-            segments.par_iter().zip(tombstones).map(|x| clock.thread(|| one(x))).collect()
-        } else {
-            segments.iter().zip(tombstones).map(one).collect()
-        })
-    }
+    Some(if has_work_for_threads(segments) {
+        segments.par_iter().zip(tombstones).map(|x| clock.thread(|| one(x))).collect()
+    } else {
+        segments.iter().zip(tombstones).map(one).collect()
+    })
 }
 
 /// The search for a word in any field, of documents that a place in the search with these `scopes` allows.
@@ -434,7 +428,6 @@ pub(super) fn near_words(parts: &[Part<'_>], word: &str, edits: u8) -> Vec<Strin
             && damerau_levenshtein_bounded(word, w, edits).is_some()
     };
     let mut out: Vec<String> = parts.iter().flat_map(|p| p.l0.words(p.clock, is_near)).collect();
-    #[cfg(not(target_family = "wasm"))]
     {
         let segments = parts.iter().flat_map(|p| p.segments.iter().map(|s| (s, p.clock)));
         for (infix, clock) in segments.map(|(s, clock)| (s.infix(), clock)) {

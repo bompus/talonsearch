@@ -55,7 +55,10 @@ WebAssembly.Instance = function (module) {
 `;
 
 /** `files` are more that a page can load, by their path. */
-export function serve(files: Record<string, string | undefined>): { url: string; stop(): void } {
+export function serve(files: Record<string, string | Uint8Array<ArrayBuffer> | undefined>): {
+  url: string;
+  stop(): void;
+} {
   const server = Bun.serve({
     port: 0,
     hostname: "127.0.0.1",
@@ -67,7 +70,11 @@ export function serve(files: Record<string, string | undefined>): { url: string;
       }
       const more = files[pathname];
       if (more !== undefined) {
-        const type = pathname.endsWith(".js") ? "text/javascript" : "application/json";
+        const type = pathname.endsWith(".js")
+          ? "text/javascript"
+          : typeof more === "string"
+            ? "application/json"
+            : "application/octet-stream";
         return new Response(more, { headers: { ...HEADERS, "content-type": type } });
       }
       const [, folder, subdir] = /^\/(\w+)\/(browser\/|)[\w.-]+$/.exec(pathname) ?? [];

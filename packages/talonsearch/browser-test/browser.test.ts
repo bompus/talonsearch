@@ -128,6 +128,45 @@ async function everyCall(index: Pick<TalonIndex<AnyDoc, DocId>, keyof Index & ke
 }
 
 const dirs: string[] = [];
+
+function buildBundle(schema: IndexSchema | undefined, docs: AnyDoc[]): Uint8Array<ArrayBuffer> {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "talon_browser_bundle_"));
+  dirs.push(dir);
+  const idx = TalonNativeIndex.createEmpty<AnyDoc, DocId>(path.join(dir, "index"), { schema });
+  idx.upsert(docs);
+  const bundlePath = path.join(dir, "index.tsb");
+  idx.writeBundle(bundlePath);
+  idx.close();
+  const raw = fs.readFileSync(bundlePath);
+  return new Uint8Array(raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength));
+}
+
+const BUNDLE_DOCS: AnyDoc[] = Array.from({ length: 120 }, (_, i) => ({
+  id: i + 1,
+  name: ["Enamel mug", "Steel mug", "Camping stove", "Wool blanket"][i % 4] + ` ${i % 7}`,
+  sku: `AB-${1000 + i}`,
+  text: `<p>Light and <b>hard</b> to break, number ${i}${"; it keeps coffee hot".repeat(i % 3)}</p>`,
+  shop: i % 3,
+  brand: i % 5 === 0 ? ["Acme", "Ünited"] : "Acme",
+  price: i / 4,
+  made: new Date(Date.UTC(2026, i % 12, 1 + (i % 28))),
+  image: `/img/${i}.png`,
+}));
+
+const PRODUCTS_BUNDLE = buildBundle(PRODUCTS, BUNDLE_DOCS);
+const TEXT_ID_BUNDLE = buildBundle({ fields: { slug: "text_id", name: "title", body: "text" } }, [
+  { slug: "guides/start", name: "Getting Started", body: "Zero re-indexing offline bundle" },
+  { slug: "guides/ümlaut", name: "Browser Bundle", body: "Fast static docs search" },
+]);
+const GERMAN_BUNDLE = buildBundle({ language: "german" }, [
+  { id: 1, title: "Häuser und Gärten", body: "Größere Städte" },
+]);
+const CORRUPT_BUNDLE = (() => {
+  const copy = PRODUCTS_BUNDLE.slice();
+  copy[copy.length - 1] = (copy.at(-1) ?? 0) ^ 0xff;
+  return copy;
+})();
+
 const guide = fs.readFileSync(path.resolve(import.meta.dir, "../../../docs/browser.md"), "utf8");
 const example = /^```ts\n([\s\S]*?)^```$/m.exec(guide)?.[1] ?? "";
 const site = serve({
@@ -139,6 +178,10 @@ const site = serve({
     { id: 1, name: "Enamel mug", brand: "Acme", price: 12.5 },
     { id: 2, name: "Enamel mug, large", brand: "Acme", price: 25 },
   ]),
+  "/products.tsb": PRODUCTS_BUNDLE,
+  "/text-ids.tsb": TEXT_ID_BUNDLE,
+  "/german.tsb": GERMAN_BUNDLE,
+  "/corrupt.tsb": CORRUPT_BUNDLE,
 });
 afterAll(() => {
   site.stop();
@@ -916,6 +959,193 @@ describe.each(wanted)("%s", (name) => {
       return out;
     });
     expect(completions).toEqual(["cancel"]);
+  });
+
+  test("opens pre-built read-only bundles from URL, Uint8Array, and ArrayBuffer", async () => {
+    const page = await tab();
+    const result = await page.evaluate(async () => {
+      const idx = await window.T.openBundle("/products.tsb");
+      const stats = await idx.stats();
+      const mug = await idx.search("steel cup", {
+        typed_words_first: false,
+        limit: 5,
+        highlight: true,
+        include_docs: true,
+      });
+      const sorted = await idx.search("*", {
+        filter: { shop: 1, price: { min: 3, max: 20 } },
+        sort: ["-price", "id"],
+        limit: 5,
+      });
+      const faceted = await idx.search("hard", {
+        facets: ["brand", { field: "made", every: "quarter" }],
+        need_exact_total: true,
+      });
+      const typo = await idx.search("blankte", { allow_typos: true, limit: 5 });
+      const infix = await idx.search("*mel*", { limit: 5 });
+      const prefix = await idx.search("camping stov", {
+        prefix_last_term: true,
+        default_operator: "and",
+        limit: 5,
+      });
+      const ids = await idx.searchIds("stove", { filter: { shop: [0, 2] } });
+      const completed = await idx.complete("hot en", { filter: { shop: 1 } });
+      const doc1 = await idx.getDoc(1);
+      const writeCodes = [
+        await window.codeOf(idx.upsert({ id: 999, name: "Nope" })),
+        await window.codeOf(idx.update(1, { name: "Nope" })),
+        await window.codeOf(idx.delete(1)),
+        await window.codeOf(idx.sync([{ id: 1, name: "Nope" }])),
+        await window.codeOf(idx.persist()),
+      ];
+      const isReadOnly = idx.isReadOnly;
+      idx.close();
+
+      // Loading from caller-owned ArrayBuffer and Uint8Array must not detach caller's buffer.
+      const buf = await (await fetch("/text-ids.tsb")).arrayBuffer();
+      const view = new Uint8Array(buf);
+      const textIdx = await window.T.openBundle(view);
+      const textDoc = await textIdx.getDoc("guides/ümlaut");
+      const textIds = (await textIdx.searchIds("offline")).ids;
+      const viewStillIntact = view.byteLength === buf.byteLength && buf.byteLength > 0;
+      textIdx.close();
+
+      // Non-English bundle automatically loads talonsearch.wasm.
+      const de = await window.T.openBundle("/german.tsb");
+      const deHits = (await de.search("haus")).hits.map((h) => h.id);
+      de.close();
+
+      // Corrupted and 404 bundles fail cleanly with invalid_bundle.
+      const corruptCode = await window.codeOf(window.T.openBundle("/corrupt.tsb"));
+      const missingCode = await window.codeOf(window.T.openBundle("/does-not-exist.tsb"));
+
+      // Rejected fetch, interrupted body read, and AbortSignal cancellation.
+      const realFetch = window.fetch;
+      let fetchRejectCode: unknown;
+      let bodyRejectCode: unknown;
+      let abortFetchName: string | undefined;
+      let abortBodyName: string | undefined;
+      const setFetch = (fn: () => Promise<Response>) => {
+        Object.assign(window, { fetch: fn });
+      };
+      try {
+        setFetch(() => Promise.reject(new TypeError("network down")));
+        fetchRejectCode = await window.codeOf(window.T.openBundle("/net-fail.tsb"));
+
+        setFetch(() =>
+          Promise.resolve({
+            ok: true,
+            status: 200,
+            arrayBuffer: () => Promise.reject(new Error("stream interrupted")),
+          } as unknown as Response),
+        );
+        bodyRejectCode = await window.codeOf(window.T.openBundle("/body-fail.tsb"));
+
+        window.fetch = realFetch;
+        const preAborted = new AbortController();
+        preAborted.abort();
+        abortFetchName = await window.T.openBundle("/products.tsb", {
+          signal: preAborted.signal,
+        }).then(
+          () => "opened",
+          (e: unknown) =>
+            `${(e as Error).name}:${(e as { code?: unknown }).code === "invalid_bundle" ? "wrapped" : "preserved"}`,
+        );
+
+        const bodyAborted = new AbortController();
+        setFetch(() =>
+          Promise.resolve({
+            ok: true,
+            status: 200,
+            arrayBuffer: () => {
+              bodyAborted.abort();
+              return Promise.reject(new DOMException("aborted", "AbortError"));
+            },
+          } as unknown as Response),
+        );
+        abortBodyName = await window.T.openBundle("/products.tsb", {
+          signal: bodyAborted.signal,
+        }).then(
+          () => "opened",
+          (e: unknown) =>
+            `${(e as Error).name}:${(e as { code?: unknown }).code === "invalid_bundle" ? "wrapped" : "preserved"}`,
+        );
+      } finally {
+        window.fetch = realFetch;
+      }
+
+      return {
+        isReadOnly,
+        documents: stats.documents,
+        mugTotal: mug.total_hits,
+        mugFirstTitle: mug.hits[0]?.highlighted_title,
+        sortedIds: sorted.hits.map((h) => h.id),
+        brandFacets: faceted.facets?.["brand"],
+        typoTotal: typo.total_hits,
+        infixTotal: infix.total_hits,
+        prefixTotal: prefix.total_hits,
+        stoveIds: [...ids.ids].slice(0, 5),
+        completed,
+        doc1Name: (doc1 as { name?: string } | null)?.name,
+        writeCodes,
+        textDoc,
+        textIds,
+        viewStillIntact,
+        deHits,
+        corruptCode,
+        missingCode,
+        fetchRejectCode,
+        bodyRejectCode,
+        abortFetchName,
+        abortBodyName,
+      };
+    });
+
+    const nativeIdx = native(PRODUCTS);
+    nativeIdx.upsert(BUNDLE_DOCS);
+    nativeIdx.compact(1);
+    const nativeSorted = nativeIdx.search("*", {
+      filter: { shop: 1, price: { min: 3, max: 20 } },
+      sort: ["-price", "id"],
+      limit: 5,
+    });
+    const nativeStoveIds = [...nativeIdx.searchIds("stove", { filter: { shop: [0, 2] } }).ids];
+    const nativeCompleted = nativeIdx.complete("hot en", { filter: { shop: 1 } });
+    nativeIdx.close();
+
+    expect(result.isReadOnly).toBe(true);
+    expect(result.documents).toBe(120);
+    expect(result.mugTotal).toBeGreaterThan(0);
+    expect(result.mugFirstTitle).toContain("<mark>");
+    expect(result.sortedIds).toEqual(nativeSorted.hits.map((h) => h.id));
+    expect(result.brandFacets).toBeDefined();
+    expect(result.typoTotal).toBe(30);
+    expect(result.infixTotal).toBe(30);
+    expect(result.prefixTotal).toBe(30);
+    expect(result.stoveIds).toEqual(nativeStoveIds.slice(0, 5));
+    expect(result.completed).toEqual(nativeCompleted);
+    expect(result.doc1Name).toBe("Enamel mug 0");
+    expect(result.writeCodes).toEqual([
+      "read_only",
+      "read_only",
+      "read_only",
+      "read_only",
+      "read_only",
+    ]);
+    expect(result.textDoc).toEqual({
+      slug: "guides/ümlaut",
+      name: "Browser Bundle",
+      body: "Fast static docs search",
+    });
+    expect(result.textIds).toEqual(["guides/start"]);
+    expect(result.viewStillIntact).toBe(true);
+    expect(result.deHits).toEqual([1]);
+    expect(result.corruptCode).toBe("invalid_bundle");
+    expect(result.missingCode).toBe("invalid_bundle");
+    expect(result.fetchRejectCode).toBe("invalid_bundle");
+    expect(result.bodyRejectCode).toBe("invalid_bundle");
+    expect(result.abortFetchName).toBe("AbortError:preserved");
+    expect(result.abortBodyName).toBe("AbortError:preserved");
   });
 
   test("a wrong call", async () => {

@@ -100,6 +100,10 @@ enum Command {
         #[serde(default = "default_threads")]
         threads: usize,
     },
+    WriteBundle {
+        #[cfg_attr(target_family = "wasm", expect(dead_code, reason = "unused on wasm"))]
+        path: String,
+    },
     Stats {},
 }
 
@@ -121,6 +125,8 @@ struct Answer {
     pub meta: Option<SegmentMeta>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub documents: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub l0_docs: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -153,6 +159,7 @@ impl Answer {
             schema: None,
             meta: None,
             documents: None,
+            bytes: None,
             l0_docs: None,
             segment_count: None,
             writer_health: None,
@@ -200,7 +207,14 @@ impl Answer {
         Self { ok: false, code: Some("error"), error: Some(msg.to_string()), ..Self::empty_ok() }
     }
     fn failed(e: &std::io::Error) -> Self {
-        Self::err_code(if is_damaged(e) { "index_damaged" } else { "error" }, e)
+        let code = if is_damaged(e) {
+            "index_damaged"
+        } else if e.kind() == std::io::ErrorKind::PermissionDenied && e.raw_os_error().is_none() {
+            "read_only"
+        } else {
+            "error"
+        };
+        Self::err_code(code, e)
     }
     fn err_code(code: &'static str, msg: impl ToString) -> Self {
         Self { ok: false, code: Some(code), error: Some(msg.to_string()), ..Self::empty_ok() }
@@ -402,7 +416,10 @@ fn execute(engine: &TalonEngine, mapper: &DocMapper, cmd: Command) -> Answer {
             found(engine.get_refs(&ids), |docs| Answer::ok_docs(mapped(engine, docs)))
         }
         #[cfg(target_family = "wasm")]
-        Command::Persist {} | Command::FlushL0 { .. } | Command::Compact { .. } => {
+        Command::Persist {}
+        | Command::FlushL0 { .. }
+        | Command::Compact { .. }
+        | Command::WriteBundle { .. } => {
             Answer::err("this command is not available in the browser")
         }
         #[cfg(not(target_family = "wasm"))]
@@ -420,6 +437,17 @@ fn execute(engine: &TalonEngine, mapper: &DocMapper, cmd: Command) -> Answer {
             Ok(meta) => Answer::ok_meta(meta),
             Err(e) => Answer::failed(&e),
         },
+        #[cfg(not(target_family = "wasm"))]
+        Command::WriteBundle { path } => {
+            match engine.write_bundle_file(std::path::Path::new(&path)) {
+                Ok(stats) => Answer {
+                    documents: Some(stats.documents),
+                    bytes: Some(stats.bytes),
+                    ..Answer::empty_ok()
+                },
+                Err(e) => Answer::failed(&e),
+            }
+        }
         Command::Stats {} => match engine.stats() {
             Ok((meta, sizes)) => {
                 Answer::ok_stats(engine.schema().clone(), meta, &sizes, engine.writer_health())

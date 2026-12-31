@@ -779,6 +779,7 @@ describe("talonsearch command", () => {
       check: [],
       import: ["--replace", "--allow-empty"],
       export: ["--force"],
+      bundle: ["--out"],
       sync: ["--rebuild", "--allow-empty"],
       serve: [],
       search: ["--limit", "--request"],
@@ -825,6 +826,48 @@ describe("talonsearch command", () => {
     if (process.platform !== "win32") {
       expect(results["search"]).toMatchObject({ hits: [{ id: 1 }], total_hits: 1 });
       expect(results["ids"]).toBe("1\n2\n");
+    }
+  });
+
+  test("bundle is create-only and refuses existing files, symlinks, and source-index paths", () => {
+    const dir = project("bundle-create-only", { data_dir: "data", indexes: { docs: {} } });
+    fs.writeFileSync(path.join(dir, "docs.jsonl"), '{"id":1,"title":"Public docs"}\n');
+    expect(run(dir, ["import", "docs", "docs.jsonl"]).code).toBe(0);
+
+    const out = path.join(dir, "docs.tsb");
+    const ok = run(dir, ["bundle", "docs", out]);
+    expect([ok.code, ok.err]).toEqual([0, ""]);
+    const firstBytes = fs.readFileSync(out);
+
+    // Existing file is refused and untouched.
+    const dup = run(dir, ["bundle", "docs", out]);
+    expect(dup.code).toBe(1);
+    expect(dup.err).toContain("already exists");
+    expect(fs.readFileSync(out)).toEqual(firstBytes);
+
+    // --force is not accepted on create-only `bundle`.
+    const forced = run(dir, ["bundle", "docs", out, "--force"]);
+    expect(forced.code).toBe(1);
+    expect(fs.readFileSync(out)).toEqual(firstBytes);
+
+    // Paths inside the source index directory are refused.
+    const walTarget = path.join(dir, "data", "docs", "l0.wal");
+    const walBefore = fs.readFileSync(walTarget);
+    const inSourceWal = run(dir, ["bundle", "docs", walTarget]);
+    expect(inSourceWal.code).toBe(1);
+    expect(inSourceWal.err).toContain("source index directory");
+    expect(fs.readFileSync(walTarget)).toEqual(walBefore);
+
+    const inSourceNew = run(dir, ["bundle", "docs", path.join(dir, "data", "docs", "new.tsb")]);
+    expect(inSourceNew.code).toBe(1);
+    expect(inSourceNew.err).toContain("source index directory");
+
+    if (process.platform !== "win32") {
+      const link = path.join(dir, "link.tsb");
+      fs.symlinkSync(out, link);
+      const viaLink = run(dir, ["bundle", "docs", link]);
+      expect(viaLink.code).toBe(1);
+      expect(fs.lstatSync(link).isSymbolicLink()).toBe(true);
     }
   });
 });

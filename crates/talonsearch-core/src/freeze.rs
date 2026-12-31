@@ -98,6 +98,13 @@ fn try_freeze(root: &Path, to: &Path) -> io::Result<Option<Frozen>> {
         fs::write(to.join("schema.json"), schema_bytes)?;
         files.push("schema.json".into());
     }
+    let sync_path = root.join(crate::PRIVATE_SYNC_FILE);
+    crate::own_file::check_regular_if_present(&sync_path)?;
+    if sync_path.exists() {
+        let sync_bytes = crate::own_file::read_regular(&sync_path)?;
+        fs::write(to.join(crate::PRIVATE_SYNC_FILE), sync_bytes)?;
+        files.push(crate::PRIVATE_SYNC_FILE.into());
+    }
     for segment in &manifest.segments {
         fs::create_dir(to.join(&segment.name))?;
         let mut parts: Vec<PathBuf> = segment.tombstone_file.iter().map(PathBuf::from).collect();
@@ -178,7 +185,10 @@ fn try_freeze(root: &Path, to: &Path) -> io::Result<Option<Frozen>> {
         sync_bytes[..8].copy_from_slice(&expected_sync.0.to_le_bytes());
         sync_bytes[8..].copy_from_slice(&expected_sync.1.to_le_bytes());
         fs::write(to.join("private").join(crate::PRIVATE_SYNC_FILE), sync_bytes)?;
-        files.push(Path::new("private").join(crate::PRIVATE_SYNC_FILE));
+        let sync_rel = Path::new("private").join(crate::PRIVATE_SYNC_FILE);
+        if !files.contains(&sync_rel) {
+            files.push(sync_rel);
+        }
         files.sort_unstable();
         // Re-check primary, `private/` SHM, and `primary.sync` after freezing `private/` so both
         // snapshots come from one quiet moment (including same-count in-place updates).
