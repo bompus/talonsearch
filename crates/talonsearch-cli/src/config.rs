@@ -3,12 +3,14 @@
 use crate::backup::names_in;
 use serde::de::Error as _;
 use serde::Deserialize;
+use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::fs::{self, File, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use talonsearch_cdc_common::RowPredicate;
 use talonsearch_core::own_file::open_or_create;
 use talonsearch_core::{
     delete_index, read_json_object, sync_dir, FieldList, IndexSchema, TalonEngine,
@@ -81,6 +83,13 @@ fn read_follow<'de, D: serde::Deserializer<'de>>(
     tables.into_iter().map(column).collect::<Result<_, _>>().map(Some)
 }
 
+/// Parses an explicit `source.where` value (rejecting `"where": null`; omitted `where` uses `default`).
+fn read_where<'de, D: serde::Deserializer<'de>>(
+    value: D,
+) -> Result<Option<RowPredicate>, D::Error> {
+    RowPredicate::deserialize(value).map(Some)
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Source {
@@ -98,6 +107,9 @@ pub(crate) struct Source {
     #[serde(default)]
     pub allow_writes: bool,
     pub soft_delete: Option<String>,
+    /// Optional structured row filter applied on initial copy and live CDC (`table` sources only).
+    #[serde(rename = "where", default, deserialize_with = "read_where")]
+    pub where_: Option<RowPredicate>,
     /// PostgreSQL replication slot (default `talonsearch_` and the name of the database) and publication
     /// (default `talonsearch`).
     pub slot: Option<String>,
@@ -151,11 +163,19 @@ impl Source {
                     "`soft_delete` works with `table`; filter deleted rows in `query`",
                 ))
             }
+            (None, Some(_)) if self.where_.is_some() => {
+                return Err(fail("`where` works with `table`; filter rows in `query`"))
+            }
             _ => {}
         }
         if let Some(follow) = &self.follow {
             if self.soft_delete.is_some() {
                 return Err(fail("`soft_delete` does not go with `follow`; leave deleted rows out in the view or the query"));
+            }
+            if self.where_.is_some() {
+                return Err(fail(
+                    "`where` does not go with `follow`; filter rows in the view or the query",
+                ));
             }
             if follow.is_empty() {
                 return Err(fail(
@@ -204,13 +224,28 @@ pub(crate) fn parse_duration(s: &str) -> io::Result<Duration> {
 }
 
 #[derive(Deserialize)]
-struct Ordered {
-    indexes: BTreeMap<String, Lists>,
+struct Ordered<'a> {
+    #[serde(borrow)]
+    indexes: BTreeMap<String, Lists<'a>>,
 }
 
 #[derive(Deserialize)]
-struct Lists {
+struct Lists<'a> {
     fields: Option<FieldList>,
+    #[serde(borrow)]
+    source: Option<RawSource<'a>>,
+}
+
+fn read_raw_where<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<&'de RawValue>, D::Error> {
+    <&'de RawValue>::deserialize(d).map(Some)
+}
+
+#[derive(Deserialize)]
+struct RawSource<'a> {
+    #[serde(rename = "where", default, deserialize_with = "read_raw_where", borrow)]
+    where_: Option<&'a RawValue>,
 }
 
 impl Config {
@@ -226,8 +261,47 @@ impl Config {
     }
 
     fn parse(raw: &[u8], base: &Path) -> io::Result<Self> {
+        // Capture raw `source.where` spans and `fields` order before `read_json_object` so exact
+        // high-precision NUMERIC literals inside `source.where` (e.g. 20-digit integers or
+        // 17-digit decimals) go straight to `RowPredicate::from_raw_json` without being rounded or
+        // rejected as lossy `f64`, while preserving duplicate-key, line-number, and numeric checks
+        // for the rest of the config.
+        let mut ordered = serde_json::from_slice::<Ordered<'_>>(raw).ok();
+        let mut sanitized;
+        let check_raw: &[u8] = if let Some(ref ord) = ordered {
+            let base_ptr = raw.as_ptr() as usize;
+            let mut spans = Vec::new();
+            for lists in ord.indexes.values() {
+                if let Some(raw_where) = lists.source.as_ref().and_then(|s| s.where_) {
+                    let bytes = raw_where.get().as_bytes();
+                    let ptr = bytes.as_ptr() as usize;
+                    if ptr >= base_ptr && ptr + bytes.len() <= base_ptr + raw.len() {
+                        spans.push((ptr - base_ptr, ptr - base_ptr + bytes.len()));
+                    }
+                }
+            }
+            if spans.is_empty() {
+                raw
+            } else {
+                sanitized = raw.to_vec();
+                for (start, end) in spans {
+                    let mut wrote_zero = false;
+                    for b in &mut sanitized[start..end] {
+                        if !wrote_zero {
+                            *b = b'0';
+                            wrote_zero = true;
+                        } else if *b != b'\n' && *b != b'\r' {
+                            *b = b' ';
+                        }
+                    }
+                }
+                &sanitized
+            }
+        } else {
+            raw
+        };
         let mut top: Map<String, Value> =
-            read_json_object(raw).map_err(|e| fail(format!("not valid JSON: {e}")))?;
+            read_json_object(check_raw).map_err(|e| fail(format!("not valid JSON: {e}")))?;
         top.remove("$schema");
         let mut text = |k: &str| match top.remove(k) {
             None | Some(Value::Null) => Ok(None),
@@ -286,26 +360,35 @@ impl Config {
             let Value::Object(mut o) = v else {
                 return Err(at("must be an object".to_owned()));
             };
+            let lists = ordered.as_mut().and_then(|ord| ord.indexes.remove(&name));
+            let raw_where = lists.as_ref().and_then(|l| l.source.as_ref().and_then(|s| s.where_));
             let source = match o.remove("source") {
                 None | Some(Value::Null) => None,
-                Some(s) => {
+                Some(mut s) => {
+                    if raw_where.is_some() {
+                        if let Value::Object(ref mut sm) = s {
+                            sm.remove("where");
+                        }
+                    }
                     let mut s: Source =
                         serde_json::from_value(s).map_err(|e| at(format!("source: {e}")))?;
+                    if let Some(raw_where) = raw_where {
+                        s.where_ = Some(
+                            RowPredicate::from_raw_json(raw_where.get())
+                                .map_err(|e| at(format!("source: {e}")))?,
+                        );
+                    }
                     s.read_query_file(base).map_err(|e| at(format!("source: {e}")))?;
                     s.validate().map_err(|e| at(format!("source: {e}")))?;
                     Some(s)
                 }
             };
-            let schema: IndexSchema =
+            let mut schema: IndexSchema =
                 serde_json::from_value(Value::Object(o)).map_err(|e| at(e.to_string()))?;
-            indexes.push(IndexConfig { name, schema, source });
-        }
-        // The objects above have lost the order of their names, and that of the fields means something.
-        let mut ordered: Ordered = serde_json::from_slice(raw)?;
-        for index in &mut indexes {
-            if let Some(fields) = ordered.indexes.remove(&index.name).and_then(|i| i.fields) {
-                index.schema.fields = fields;
+            if let Some(fields) = lists.and_then(|l| l.fields) {
+                schema.fields = fields;
             }
+            indexes.push(IndexConfig { name, schema, source });
         }
         Ok(Self {
             data_dir,
@@ -1074,5 +1157,130 @@ mod tests {
         )
         .unwrap();
         assert!(ok_query.index("a").unwrap().source.as_ref().unwrap().allow_writes);
+    }
+
+    #[test]
+    fn validates_source_where_predicates_and_source_compatibility() {
+        let ok = parse(
+            r#"{"indexes": {"products": {"source": {
+                "url": "postgres://h/db",
+                "table": "products",
+                "where": {
+                    "published": true,
+                    "status": ["active", "pending"],
+                    "archived_at": {"exists": false},
+                    "region": {"not": "blocked"}
+                }
+            }}}}"#,
+        )
+        .unwrap();
+        let src = ok.index("products").unwrap().source.as_ref().unwrap();
+        assert!(src.where_.is_some());
+
+        for (json, want) in [
+            (
+                r#"{"indexes": {"a": {"source": {"url": "x", "query": "SELECT 1", "where": {"published": true}}}}}"#,
+                "`where` works with `table`",
+            ),
+            (
+                r#"{"indexes": {"a": {"source": {"url": "x", "table": "v", "follow": {"t": "id"}, "where": {"published": true}}}}}"#,
+                "`where` does not go with `follow`",
+            ),
+            (
+                r#"{"indexes": {"a": {"source": {"url": "x", "table": "t", "where": null}}}}"#,
+                "`where` must be a JSON object",
+            ),
+            (
+                r#"{"indexes": {"a": {"source": {"url": "x", "table": "t", "where": {}}}}}"#,
+                "cannot be an empty object",
+            ),
+            (
+                r#"{"indexes": {"a": {"source": {"url": "x", "table": "t", "where": {"status": null}}}}}"#,
+                "cannot be null",
+            ),
+            (
+                r#"{"indexes": {"a": {"source": {"url": "x", "table": "t", "where": {"status": {}}}}}}"#,
+                "cannot be an empty object",
+            ),
+            (
+                r#"{"indexes": {"a": {"source": {"url": "x", "table": "t", "where": {"status": {"unknown": 1}}}}}}"#,
+                "unknown operator `unknown`",
+            ),
+            (
+                r#"{"indexes": {"a": {"source": {"url": "x", "table": "t", "where": {"bad col": 1}}}}}"#,
+                "invalid column name",
+            ),
+        ] {
+            let err = parse(json).unwrap_err().to_string();
+            assert!(err.contains(want), "{json}: {err}");
+        }
+
+        // Exact high-precision decimal and >u64::MAX integer literals in raw config JSON are
+        // preserved without f64 rounding or rejection and produce distinct predicates and source
+        // identities.
+        let cfg_one = parse(
+            r#"{"indexes": {"a": {"source": {"url": "postgres://u@127.0.0.1:5432/shop", "table": "t", "where": {"big_id": 18446744073709551616, "amount": 1.0000000000000000}}}}}"#,
+        )
+        .unwrap();
+        let cfg_tiny = parse(
+            r#"{"indexes": {"a": {"source": {"url": "postgres://u@127.0.0.1:5432/shop", "table": "t", "where": {"big_id": 18446744073709551617, "amount": 1.0000000000000001}}}}}"#,
+        )
+        .unwrap();
+        let src_one = cfg_one.index("a").unwrap().source.as_ref().unwrap();
+        let src_tiny = cfg_tiny.index("a").unwrap().source.as_ref().unwrap();
+        let p_one = src_one.where_.as_ref().unwrap();
+        let p_tiny = src_tiny.where_.as_ref().unwrap();
+        assert_ne!(p_one, p_tiny);
+        assert!(p_one.matches_row(|col| match col {
+            "big_id" => Some(std::borrow::Cow::Borrowed("18446744073709551616")),
+            "amount" => Some(std::borrow::Cow::Borrowed("1.0000000000000000")),
+            _ => None,
+        }));
+        assert!(!p_one.matches_row(|col| match col {
+            "big_id" => Some(std::borrow::Cow::Borrowed("18446744073709551617")),
+            "amount" => Some(std::borrow::Cow::Borrowed("1.0000000000000000")),
+            _ => None,
+        }));
+        assert!(p_tiny.matches_row(|col| match col {
+            "big_id" => Some(std::borrow::Cow::Borrowed("18446744073709551617")),
+            "amount" => Some(std::borrow::Cow::Borrowed("1.0000000000000001")),
+            _ => None,
+        }));
+        assert!(!p_tiny.matches_row(|col| match col {
+            "big_id" => Some(std::borrow::Cow::Borrowed("18446744073709551616")),
+            "amount" => Some(std::borrow::Cow::Borrowed("1.0000000000000001")),
+            _ => None,
+        }));
+        let db = crate::db::Database::connect_info("postgres://u@127.0.0.1:5432/shop").unwrap();
+        assert_ne!(db.rows_id(src_one), db.rows_id(src_tiny));
+
+        // Duplicate keys inside `where`, duplicate `where` keys, and over-precision numbers
+        // outside `where` are still rejected.
+        for (json, want) in [
+            (
+                r#"{"indexes": {"a": {"source": {"url": "x", "table": "t", "where": {"a": 1, "a": 2}}}}}"#,
+                "duplicate",
+            ),
+            (
+                r#"{"indexes": {"a": {"source": {"url": "x", "table": "t", "where": {"a": 1}, "where": {"b": 2}}}}}"#,
+                "duplicate field `where`",
+            ),
+            (
+                r#"{"slow_ms": 18446744073709551617, "indexes": {"a": {"source": {"url": "x", "table": "t", "where": {"a": 1}}}}}"#,
+                "more digits",
+            ),
+        ] {
+            let err = parse(json).unwrap_err().to_string();
+            assert!(err.contains(want), "{json}: {err}");
+        }
+
+        // Omitting `where` stays unfiltered and preserves the legacy source identity.
+        let cfg_omitted = parse(
+            r#"{"indexes": {"a": {"source": {"url": "postgres://u@127.0.0.1:5432/shop", "table": "t"}}}}"#,
+        )
+        .unwrap();
+        let src_omitted = cfg_omitted.index("a").unwrap().source.as_ref().unwrap();
+        assert!(src_omitted.where_.is_none());
+        assert_ne!(db.rows_id(src_omitted), db.rows_id(src_one));
     }
 }

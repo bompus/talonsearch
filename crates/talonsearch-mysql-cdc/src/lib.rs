@@ -18,9 +18,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use talonsearch_cdc_common::followed::{FollowedColumn, FollowedQuery, ReadRows};
 use talonsearch_cdc_common::ops::{DocOp, Targets, SAVE_EVERY};
-pub use talonsearch_cdc_common::TableMapping;
 use talonsearch_cdc_common::{write_atomic_file, TableEngines};
 use talonsearch_cdc_common::{Column, ColumnKind, RowLayout, RowReader};
+pub use talonsearch_cdc_common::{RowPredicate, TableMapping};
 use talonsearch_core::doc::DocInput;
 use talonsearch_core::mapping::DocRef;
 use talonsearch_core::{now_unix_ms, WriterHealthState};
@@ -64,6 +64,61 @@ struct ResolvedTable {
     engine_idx: usize,
     reader: Arc<RowReader>,
     layout: RowLayout,
+}
+
+/// Returns `true` when MySQL/MariaDB `CHARACTER_SET_NAME` is supported for live `source.where`
+/// value predicates (empty for non-character columns, `ascii`, or `utf8*`).
+pub fn is_supported_where_charset(charset: &str) -> bool {
+    charset.is_empty()
+        || charset.eq_ignore_ascii_case("ascii")
+        || charset.to_ascii_lowercase().starts_with("utf8")
+}
+
+/// Returns a reason string when a MySQL/MariaDB `COLUMN_TYPE` is unsupported for live
+/// `source.where` value predicates (`BINARY`/`VARBINARY`/`*BLOB`, `ZEROFILL`, `FLOAT`/`DOUBLE`/
+/// `REAL`, or `YEAR` columns whose SQL text formatting can differ from binlog decoding), or `None`
+/// when supported.
+pub fn unsupported_where_column_type(column_type: &str) -> Option<&'static str> {
+    let low = column_type.to_ascii_lowercase();
+    let base = low.split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or_default();
+    if matches!(base, "binary" | "varbinary" | "tinyblob" | "blob" | "mediumblob" | "longblob") {
+        return Some("binary/blob column type");
+    }
+    if matches!(base, "float" | "double" | "real") {
+        return Some("floating-point column type");
+    }
+    if base == "year" {
+        return Some("YEAR column type");
+    }
+    if !matches!(base, "enum" | "set")
+        && low.split(|c: char| !c.is_ascii_alphabetic()).any(|word| word == "zerofill")
+    {
+        return Some("ZEROFILL numeric column type");
+    }
+    None
+}
+
+pub(crate) fn unsupported_where_charset_error(label: &str, col: &str, charset: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "{label}: `where.{col}` uses MySQL character set `{charset}`; `where` value predicates on live MySQL tables require UTF-8 or ASCII columns (utf8mb4, utf8mb3, utf8, or ascii), or set `every` to poll instead"
+        ),
+    )
+}
+
+pub(crate) fn unsupported_where_column_type_error(
+    label: &str,
+    col: &str,
+    column_type: &str,
+    reason: &str,
+) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "{label}: `where.{col}` has unsupported MySQL {reason} `{column_type}`; `where` value predicates on live MySQL tables cannot use BINARY/VARBINARY/BLOB, ZEROFILL, FLOAT/DOUBLE/REAL, or YEAR columns (use `exists` only, or set `every` to poll instead)"
+        ),
+    )
 }
 
 /// The error when a file of the binlog is newer than the position in it, as after `RESET MASTER`. The names of
@@ -339,7 +394,11 @@ impl MysqlCdcProcessor {
     }
 
     pub(crate) fn set_charsets(&mut self, key: &str, charsets: Vec<(String, String)>) {
-        self.charsets.insert(key.to_owned(), charsets.into_iter().collect());
+        let map: FxHashMap<String, String> = charsets
+            .into_iter()
+            .map(|(col, cs)| (col.to_lowercase(), cs.to_ascii_lowercase()))
+            .collect();
+        self.charsets.insert(key.to_owned(), map);
     }
 
     /// Goes on from this position, and saves it.
@@ -448,7 +507,13 @@ impl MysqlCdcProcessor {
                     self.stats.truncates += 1;
                     self.apply_truncate(&table?.key(&schema), header.next_position)?;
                 } else {
-                    self.apply_ddl(&schema, &ddl::read(trimmed, escapes), header.next_position)?;
+                    let altered = ddl::altered_table(trimmed, escapes);
+                    self.apply_ddl(
+                        &schema,
+                        &ddl::read(trimmed, escapes),
+                        altered,
+                        header.next_position,
+                    )?;
                 }
             }
             BinlogEvent::Xid { .. } | BinlogEvent::XaPrepare { one_phase: true, .. } => {
@@ -472,8 +537,8 @@ impl MysqlCdcProcessor {
             BinlogEvent::WriteRows { table_id, rows } => {
                 self.note_rows(table_id, rows.iter());
                 for row in &rows {
-                    if let Some((engine_idx, is_del)) = self.check_soft_delete(table_id, row) {
-                        if !is_del {
+                    if let Some((engine_idx, excluded)) = self.check_row_excluded(table_id, row) {
+                        if !excluded {
                             if let Some(doc) = self.row_to_doc(table_id, row)? {
                                 self.targets.write(engine_idx, DocOp::Upsert(doc))?;
                                 self.stats.inserts += 1;
@@ -486,26 +551,52 @@ impl MysqlCdcProcessor {
             BinlogEvent::UpdateRows { table_id, rows } => {
                 self.note_rows(table_id, rows.iter().flat_map(|(before, after)| [before, after]));
                 for (before, after) in &rows {
-                    let old_id = self.extract_engine_and_id(table_id, before)?.map(|(_, id)| id);
-                    let new_pair = self.extract_engine_and_id(table_id, after)?;
-                    if let Some((engine_idx, new_id)) = new_pair {
-                        let pk_changed = old_id.as_ref().is_some_and(|oid| *oid != new_id);
-                        let is_del =
-                            self.check_soft_delete(table_id, after).is_some_and(|(_, d)| d);
-                        if is_del {
-                            if pk_changed {
-                                self.targets.write(engine_idx, DocOp::Delete(old_id.unwrap()))?;
+                    let Some((engine_idx, after_excluded)) =
+                        self.check_row_excluded(table_id, after)
+                    else {
+                        continue;
+                    };
+                    let has_filter =
+                        self.resolved.get(&table_id).is_some_and(|t| t.reader.has_row_filter());
+                    let before_excluded =
+                        self.check_row_excluded(table_id, before).is_some_and(|(_, d)| d);
+                    let old_id = if before_excluded {
+                        None
+                    } else if has_filter {
+                        self.extract_engine_and_id(table_id, before)
+                            .ok()
+                            .flatten()
+                            .map(|(_, id)| id)
+                    } else {
+                        self.extract_engine_and_id(table_id, before)?.map(|(_, id)| id)
+                    };
+                    if after_excluded {
+                        let new_id = self
+                            .extract_engine_and_id(table_id, after)
+                            .ok()
+                            .flatten()
+                            .map(|(_, id)| id);
+                        let mut deleted = false;
+                        if let Some(old_id) = old_id {
+                            if new_id.as_ref() != Some(&old_id) {
+                                self.targets.write(engine_idx, DocOp::Delete(old_id))?;
+                                deleted = true;
                             }
+                        }
+                        if let Some(new_id) = new_id {
                             self.targets.write(engine_idx, DocOp::Delete(new_id))?;
+                            deleted = true;
+                        }
+                        if deleted {
                             self.stats.deletes += 1;
-                        } else {
-                            if pk_changed {
-                                self.targets.write(engine_idx, DocOp::Delete(old_id.unwrap()))?;
-                            }
-                            if let Some(doc) = self.row_to_doc(table_id, after)? {
-                                self.targets.write(engine_idx, DocOp::Upsert(doc))?;
-                                self.stats.updates += 1;
-                            }
+                        }
+                    } else if let Some((_, new_id)) = self.extract_engine_and_id(table_id, after)? {
+                        if let Some(old_id) = old_id.filter(|oid| *oid != new_id) {
+                            self.targets.write(engine_idx, DocOp::Delete(old_id))?;
+                        }
+                        if let Some(doc) = self.row_to_doc(table_id, after)? {
+                            self.targets.write(engine_idx, DocOp::Upsert(doc))?;
+                            self.stats.updates += 1;
                         }
                     }
                 }
@@ -514,9 +605,28 @@ impl MysqlCdcProcessor {
             BinlogEvent::DeleteRows { table_id, rows } => {
                 self.note_rows(table_id, rows.iter());
                 for row in &rows {
-                    if let Some((engine_idx, id)) = self.extract_engine_and_id(table_id, row)? {
-                        self.targets.write(engine_idx, DocOp::Delete(id))?;
-                        self.stats.deletes += 1;
+                    if let Some((_, true)) = self.check_row_excluded(table_id, row) {
+                        continue;
+                    }
+                    match self.extract_engine_and_id(table_id, row) {
+                        Ok(Some((engine_idx, id))) => {
+                            self.targets.write(engine_idx, DocOp::Delete(id))?;
+                            self.stats.deletes += 1;
+                        }
+                        Ok(None) => {}
+                        Err(_)
+                            if self.resolved.get(&table_id).is_some_and(|t| {
+                                t.reader.has_row_filter()
+                                    && !matches!(
+                                        row.get(t.layout.id_index()),
+                                        None | Some(RowValue::Null)
+                                    )
+                            }) =>
+                        {
+                            // An explicitly present but unrepresentable key on a filtered table
+                            // could never have been indexed.
+                        }
+                        Err(e) => return Err(e),
                     }
                 }
                 self.reached(header.next_position, true)?;
@@ -543,11 +653,25 @@ impl MysqlCdcProcessor {
         }
     }
 
+    fn evict_table_metadata(&mut self, key: &str) {
+        self.table_columns.remove(key);
+        self.table_types.remove(key);
+        self.charsets.remove(key);
+    }
+
     /// The binlog has no rows for what these statements do to a table.
-    fn apply_ddl(&mut self, schema: &str, ddl: &Ddl, next_position: u32) -> io::Result<()> {
+    fn apply_ddl(
+        &mut self,
+        schema: &str,
+        ddl: &Ddl,
+        altered: Option<ddl::Name>,
+        next_position: u32,
+    ) -> io::Result<()> {
         let is_followed = |key: &String| self.targets.is_followed(key);
         // Before anything is emptied, so that searches keep the old rows until the new ones are read.
         if let Some(key) = ddl.replaced.iter().map(|n| n.key(schema)).find(is_followed) {
+            self.evict_table_metadata(&key);
+            self.gone.insert(key.clone());
             return Err(read_again(&format!("{key} was replaced")));
         }
         let mut gone: Vec<String> =
@@ -557,17 +681,35 @@ impl MysqlCdcProcessor {
             gone.extend(of_db.map(|m| format!("{}.{}", m.schema, m.table)));
         }
         let mut cleared = false;
-        for key in gone {
-            if self.targets.note_all_of(&key) {
+        for key in &gone {
+            if self.targets.note_all_of(key) {
+                self.evict_table_metadata(key);
+                self.gone.insert(key.clone());
                 return Err(read_again(&format!("{key} was dropped, and a query needs it")));
             }
-            let Some((_, engine_idx)) = self.targets.table(&key) else { continue };
+            let Some((_, engine_idx)) = self.targets.table(key) else { continue };
             self.targets.clear(engine_idx)?;
-            self.gone.insert(key);
+            self.evict_table_metadata(key);
+            self.gone.insert(key.clone());
             cleared = true;
         }
         if cleared {
             self.publish_ddl_clear(next_position)?;
+        }
+        // Any remaining ALTER TABLE on a table with a `source.where` predicate (value or
+        // `exists`-only) that was not already moved away via `ddl.gone` must re-introspect
+        // INFORMATION_SCHEMA and re-read so column drops/adds/defaults, types, collations, and
+        // charsets are revalidated before applying subsequent rows.
+        if let Some(key) = altered.map(|n| n.key(schema)).filter(|key| {
+            !gone.iter().any(|g| g == key)
+                && self
+                    .targets
+                    .table(key)
+                    .is_some_and(|(reader, _)| reader.row_predicate().is_some())
+        }) {
+            self.evict_table_metadata(&key);
+            self.gone.insert(key.clone());
+            return Err(read_again(&format!("{key} was altered")));
         }
         Ok(())
     }
@@ -646,6 +788,14 @@ impl MysqlCdcProcessor {
         if !self.targets.is_followed(&key) {
             return Ok(());
         }
+        // A dropped/recreated or altered filtered table must re-introspect INFORMATION_SCHEMA even
+        // when the binlog carries `binlog_row_metadata=FULL` column names, because the recreated
+        // table may have different column types or charsets.
+        if self.gone.contains(&key)
+            && self.targets.table(&key).is_some_and(|(reader, _)| reader.row_predicate().is_some())
+        {
+            return Err(read_again(&format!("{key} was dropped and made again")));
+        }
         let cols_slice: &[String] = if let Some(ref names) = tm.column_names {
             names.as_slice()
         } else if self.gone.contains(&key) {
@@ -693,6 +843,32 @@ impl MysqlCdcProcessor {
         let Some((reader, engine_idx)) = self.targets.table(&key) else {
             return Ok(());
         };
+        if let Some(pred) = reader.row_predicate() {
+            if let (Some(col_names), Some(col_types)) =
+                (self.table_columns.get(&key), self.table_types.get(&key))
+            {
+                for col in pred.value_columns() {
+                    if let Some((_, (raw_type, _))) =
+                        col_names.iter().zip(col_types).find(|(n, _)| n.eq_ignore_ascii_case(col))
+                    {
+                        if let Some(reason) = unsupported_where_column_type(raw_type) {
+                            return Err(unsupported_where_column_type_error(
+                                &key, col, raw_type, reason,
+                            ));
+                        }
+                    }
+                }
+            }
+            if let Some(charsets) = self.charsets.get(&key) {
+                for col in pred.value_columns() {
+                    if let Some(cs) = charsets.get(&col.to_lowercase()) {
+                        if !is_supported_where_charset(cs) {
+                            return Err(unsupported_where_charset_error(&key, col, cs));
+                        }
+                    }
+                }
+            }
+        }
         // The binlog does not say which `tinyint` is a `tinyint(1)`.
         let is_bool = |name: &String| {
             let at =
@@ -718,9 +894,9 @@ impl MysqlCdcProcessor {
         Ok(())
     }
 
-    fn check_soft_delete(&self, table_id: u64, row: &[RowValue]) -> Option<(usize, bool)> {
+    fn check_row_excluded(&self, table_id: u64, row: &[RowValue]) -> Option<(usize, bool)> {
         let t = self.resolved.get(&table_id)?;
-        Some((t.engine_idx, t.reader.is_deleted(&t.layout, |i| cell(row, i))))
+        Some((t.engine_idx, t.reader.is_excluded(&t.layout, |i| cell(row, i))))
     }
 
     fn extract_engine_and_id(
@@ -964,6 +1140,7 @@ mod tests {
             schema: "app".into(),
             table: table.into(),
             soft_delete_col: Some("del".into()),
+            row_predicate: None,
         };
 
         let mut proc = MysqlCdcProcessor::new_multi(
@@ -1298,6 +1475,77 @@ mod tests {
     }
 
     #[test]
+    fn where_predicate_filters_mysql_binlog_inserts_and_update_transitions() {
+        let dir = std::env::temp_dir().join(format!("talon_mysql_where_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let schema: IndexSchema =
+            serde_json::from_str(r#"{"fields": {"title": "title", "tenant_id": "customer"}}"#)
+                .unwrap();
+        let engine = Arc::new(TalonEngine::create_empty(&dir, schema).unwrap());
+        // `status` and `published` are NOT in `fields`; `published` arrives as MySQL TINYINT (1/0).
+        let pred = RowPredicate::from_json(&serde_json::json!({
+            "published": true,
+            "status": ["active", "pending"],
+            "tenant_id": {"not": 99}
+        }))
+        .unwrap();
+        let map = TableMapping {
+            schema: "app".into(),
+            table: "items".into(),
+            soft_delete_col: None,
+            row_predicate: Some(pred),
+        };
+        let mut proc =
+            MysqlCdcProcessor::new_multi(vec![(map, Arc::clone(&engine))], None).unwrap();
+        proc.apply_raw_event(&rotate_frame("mysql-bin.000001", 4, 0)).unwrap();
+        proc.apply_raw_event(&fde_crc32_frame()).unwrap();
+
+        let cols = ["id", "title", "status", "tenant_id", "published"];
+        proc.apply_raw_event(&table_map_frame(50, "app", "items", &cols, 200)).unwrap();
+
+        // INSERT excluded (published=0) and excluded (tenant_id=99) are skipped; matching row indexed.
+        proc.apply_raw_event(&write_rows_frame(
+            50,
+            &[
+                encode_row(1, "Draft Item", "active", 7, 0),
+                encode_row(2, "Blocked Tenant", "active", 99, 1),
+                encode_row(3, "Live Item", "active", 7, 1),
+            ],
+            320,
+        ))
+        .unwrap();
+        assert!(engine.get_doc(1).unwrap().is_none());
+        assert!(engine.get_doc(2).unwrap().is_none());
+        assert_eq!(engine.get_doc(3).unwrap().unwrap().title, "Live Item");
+        assert_eq!(proc.stats.inserts, 1);
+
+        // UPDATE match -> non-match (published: 1 -> 0) deletes id=3;
+        // UPDATE non-match -> match (published: 0 -> 1, status -> pending) upserts id=1.
+        proc.apply_raw_event(&update_rows_frame(
+            50,
+            &[
+                (
+                    encode_row(3, "Live Item", "active", 7, 1),
+                    encode_row(3, "Live Item", "active", 7, 0),
+                ),
+                (
+                    encode_row(1, "Draft Item", "active", 7, 0),
+                    encode_row(1, "Published Item", "pending", 7, 1),
+                ),
+            ],
+            480,
+        ))
+        .unwrap();
+        assert!(engine.get_doc(3).unwrap().is_none());
+        assert_eq!(engine.get_doc(1).unwrap().unwrap().title, "Published Item");
+        assert_eq!(proc.stats.deletes, 1);
+        assert_eq!(proc.stats.updates, 1);
+
+        drop((proc, engine));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn advancing_heartbeat_updates_cursor_without_advancing_last_sync_ms() {
         let dir =
             std::env::temp_dir().join(format!("talon_mysql_hb_nosync_{}", std::process::id()));
@@ -1352,6 +1600,273 @@ mod tests {
         assert!(h3.last_sync_ms > seeded_sync, "applied commit must advance last_sync_ms");
 
         drop((proc, reader, engine));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn non_utf8_where_value_column_is_rejected_and_charset_alter_triggers_reread() {
+        let dir = std::env::temp_dir().join(format!("talon_mysql_charset_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let schema: IndexSchema =
+            serde_json::from_str(r#"{"fields": {"title": "title"}}"#).unwrap();
+        let engine = Arc::new(TalonEngine::create_empty(&dir, schema).unwrap());
+        let cols = ["id", "title", "label", "tenant_id", "del"];
+
+        // Non-UTF-8 (`latin1`, `gbk`) value predicate is refused on TABLE_MAP.
+        let pred = RowPredicate::from_json(&serde_json::json!({"label": "café"})).unwrap();
+        let map = TableMapping {
+            schema: "app".into(),
+            table: "places".into(),
+            soft_delete_col: None,
+            row_predicate: Some(pred),
+        };
+        let mut proc =
+            MysqlCdcProcessor::new_multi(vec![(map.clone(), Arc::clone(&engine))], None).unwrap();
+        proc.set_charsets("app.places", vec![("label".into(), "latin1".into())]);
+        proc.apply_raw_event(&rotate_frame("mysql-bin.000001", 4, 0)).unwrap();
+        proc.apply_raw_event(&fde_crc32_frame()).unwrap();
+        let err = proc
+            .apply_raw_event(&table_map_frame(60, "app", "places", &cols, 200))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("latin1") && err.contains("UTF-8 or ASCII"), "{err}");
+
+        // UTF-8 (`utf8mb4`) passes, and any ALTER TABLE (charset, collation, MODIFY, CHANGE,
+        // DROP/ADD column) triggers READ_AGAIN for both value and `exists`-only predicates.
+        for ddl_sql in [
+            "ALTER TABLE places CONVERT TO CHARACTER SET latin1",
+            "ALTER TABLE places MODIFY label VARCHAR(32) COLLATE latin1_bin",
+            "ALTER TABLE places CHANGE label label BINARY(4)",
+            "ALTER TABLE places DROP COLUMN published, ADD COLUMN published TINYINT NOT NULL DEFAULT 0",
+        ] {
+            let mut proc_utf8 =
+                MysqlCdcProcessor::new_multi(vec![(map.clone(), Arc::clone(&engine))], None)
+                    .unwrap();
+            proc_utf8.set_charsets("app.places", vec![("label".into(), "utf8mb4".into())]);
+            proc_utf8.apply_raw_event(&rotate_frame("mysql-bin.000001", 4, 0)).unwrap();
+            proc_utf8.apply_raw_event(&fde_crc32_frame()).unwrap();
+            proc_utf8.apply_raw_event(&table_map_frame(60, "app", "places", &cols, 200)).unwrap();
+            let alter_err = proc_utf8
+                .apply_raw_event(&query_frame("app", ddl_sql, 260))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                alter_err.contains(READ_AGAIN) && alter_err.contains("was altered"),
+                "{ddl_sql}: {alter_err}"
+            );
+        }
+
+        // DROP TABLE followed by recreating the table with a full-metadata TableMap
+        // (`binlog_row_metadata=FULL`) evicts stale UTF-8 metadata and forces READ_AGAIN.
+        {
+            let mut proc_drop =
+                MysqlCdcProcessor::new_multi(vec![(map.clone(), Arc::clone(&engine))], None)
+                    .unwrap();
+            proc_drop.set_charsets("app.places", vec![("label".into(), "utf8mb4".into())]);
+            proc_drop.apply_raw_event(&rotate_frame("mysql-bin.000001", 4, 0)).unwrap();
+            proc_drop.apply_raw_event(&fde_crc32_frame()).unwrap();
+            proc_drop.apply_raw_event(&table_map_frame(60, "app", "places", &cols, 200)).unwrap();
+            proc_drop.apply_raw_event(&query_frame("app", "DROP TABLE places", 260)).unwrap();
+            let recreate_err = proc_drop
+                .apply_raw_event(&table_map_frame(61, "app", "places", &cols, 320))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                recreate_err.contains(READ_AGAIN)
+                    && recreate_err.contains("was dropped and made again"),
+                "{recreate_err}"
+            );
+        }
+
+        // BINARY/VARBINARY/BLOB, ZEROFILL, FLOAT/DOUBLE/REAL, and YEAR value predicates are
+        // rejected; exact numeric types and `exists` stay allowed.
+        for (col_name, col_type, pred_json, want) in [
+            ("label", "binary(4)", serde_json::json!({"label": "AB"}), "binary/blob"),
+            ("label", "varbinary(16)", serde_json::json!({"label": "AB"}), "binary/blob"),
+            ("label", "blob", serde_json::json!({"label": "AB"}), "binary/blob"),
+            (
+                "tenant_id",
+                "int(5) unsigned zerofill",
+                serde_json::json!({"tenant_id": "00007"}),
+                "ZEROFILL",
+            ),
+            ("tenant_id", "float", serde_json::json!({"tenant_id": 1.5}), "floating-point"),
+            ("tenant_id", "float(8,2)", serde_json::json!({"tenant_id": 1.5}), "floating-point"),
+            ("tenant_id", "double", serde_json::json!({"tenant_id": 1.5}), "floating-point"),
+            ("tenant_id", "double(8,2)", serde_json::json!({"tenant_id": 1.5}), "floating-point"),
+            ("tenant_id", "real", serde_json::json!({"tenant_id": 1.5}), "floating-point"),
+            ("tenant_id", "year", serde_json::json!({"tenant_id": 2026}), "YEAR"),
+            ("tenant_id", "year(2)", serde_json::json!({"tenant_id": 26}), "YEAR"),
+        ] {
+            let bad_map = TableMapping {
+                schema: "app".into(),
+                table: "places".into(),
+                soft_delete_col: None,
+                row_predicate: Some(RowPredicate::from_json(&pred_json).unwrap()),
+            };
+            let mut p =
+                MysqlCdcProcessor::new_multi(vec![(bad_map, Arc::clone(&engine))], None).unwrap();
+            let types = cols
+                .iter()
+                .map(|&c| {
+                    if c == col_name {
+                        col_type.to_owned()
+                    } else if c == "id" || c == "tenant_id" {
+                        "int".to_owned()
+                    } else if c == "del" {
+                        "tinyint(1)".to_owned()
+                    } else {
+                        "varchar(64)".to_owned()
+                    }
+                })
+                .collect();
+            p.set_table_metadata(
+                "app",
+                "places",
+                cols.iter().map(|s| (*s).to_owned()).collect(),
+                types,
+                vec![false; cols.len()],
+                vec![None; cols.len()],
+            );
+            p.apply_raw_event(&rotate_frame("mysql-bin.000001", 4, 0)).unwrap();
+            p.apply_raw_event(&fde_crc32_frame()).unwrap();
+            let err = p
+                .apply_raw_event(&table_map_frame(60, "app", "places", &cols, 200))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(want), "{col_type}: {err}");
+        }
+
+        // Exact numeric types remain allowed for value predicates.
+        assert_eq!(unsupported_where_column_type("int"), None);
+        assert_eq!(unsupported_where_column_type("bigint unsigned"), None);
+        assert_eq!(unsupported_where_column_type("decimal(12,2)"), None);
+        assert_eq!(unsupported_where_column_type("numeric(20,6)"), None);
+
+        // `exists`-only predicates remain allowed on non-UTF-8, BINARY, ZEROFILL, FLOAT/DOUBLE/REAL,
+        // and YEAR columns, and ALTER TABLE DROP/ADD still triggers READ_AGAIN for them.
+        let exists_map = TableMapping {
+            schema: "app".into(),
+            table: "places".into(),
+            soft_delete_col: None,
+            row_predicate: Some(
+                RowPredicate::from_json(&serde_json::json!({
+                    "label": {"exists": true},
+                    "tenant_id": {"exists": true}
+                }))
+                .unwrap(),
+            ),
+        };
+        for col_type in
+            ["int(5) unsigned zerofill", "float", "float(8,2)", "double", "real", "year", "year(2)"]
+        {
+            let mut proc_exists =
+                MysqlCdcProcessor::new_multi(vec![(exists_map.clone(), Arc::clone(&engine))], None)
+                    .unwrap();
+            proc_exists.set_table_metadata(
+                "app",
+                "places",
+                cols.iter().map(|s| (*s).to_owned()).collect(),
+                vec![
+                    "int".into(),
+                    "varchar(64)".into(),
+                    "binary(4)".into(),
+                    col_type.into(),
+                    "tinyint(1)".into(),
+                ],
+                vec![false, false, false, false, false],
+                vec![None; cols.len()],
+            );
+            proc_exists.set_charsets("app.places", vec![("label".into(), "latin1".into())]);
+            proc_exists.apply_raw_event(&rotate_frame("mysql-bin.000001", 4, 0)).unwrap();
+            proc_exists.apply_raw_event(&fde_crc32_frame()).unwrap();
+            proc_exists.apply_raw_event(&table_map_frame(60, "app", "places", &cols, 200)).unwrap();
+            let alter_err = proc_exists
+                .apply_raw_event(&query_frame(
+                    "app",
+                    "ALTER TABLE places DROP COLUMN published, ADD COLUMN published TINYINT NOT NULL DEFAULT 0",
+                    260,
+                ))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                alter_err.contains(READ_AGAIN) && alter_err.contains("was altered"),
+                "{col_type}: {alter_err}"
+            );
+        }
+
+        drop((proc, engine));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn excluded_row_with_unusable_negative_id_never_stalls_mysql_replication() {
+        let dir = std::env::temp_dir().join(format!("talon_mysql_neg_id_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let schema: IndexSchema =
+            serde_json::from_str(r#"{"fields": {"title": "title"}}"#).unwrap();
+        let engine = Arc::new(TalonEngine::create_empty(&dir, schema).unwrap());
+        let pred = RowPredicate::from_json(&serde_json::json!({"published": true})).unwrap();
+        let map = TableMapping {
+            schema: "app".into(),
+            table: "items".into(),
+            soft_delete_col: None,
+            row_predicate: Some(pred),
+        };
+        let mut proc =
+            MysqlCdcProcessor::new_multi(vec![(map, Arc::clone(&engine))], None).unwrap();
+        proc.apply_raw_event(&rotate_frame("mysql-bin.000001", 4, 0)).unwrap();
+        proc.apply_raw_event(&fde_crc32_frame()).unwrap();
+        let cols = ["id", "title", "status", "tenant_id", "published"];
+        proc.apply_raw_event(&table_map_frame(70, "app", "items", &cols, 200)).unwrap();
+
+        // Excluded negative-ID draft can be inserted, updated, and deleted without stalling.
+        proc.apply_raw_event(&write_rows_frame(
+            70,
+            &[encode_row(-1, "Draft", "draft", 1, 0), encode_row(42, "Published", "active", 1, 1)],
+            320,
+        ))
+        .unwrap();
+        assert_eq!(engine.get_doc(42).unwrap().unwrap().title, "Published");
+
+        proc.apply_raw_event(&update_rows_frame(
+            70,
+            &[(encode_row(-1, "Draft", "draft", 1, 0), encode_row(-1, "Draft v2", "draft", 1, 0))],
+            440,
+        ))
+        .unwrap();
+        proc.apply_raw_event(&delete_rows_frame(
+            70,
+            &[encode_row(-1, "Draft v2", "draft", 1, 0)],
+            520,
+        ))
+        .unwrap();
+        assert_eq!(engine.get_doc(42).unwrap().unwrap().title, "Published");
+
+        // Transitioning indexed id=42 to an excluded negative ID deletes id=42 cleanly.
+        proc.apply_raw_event(&update_rows_frame(
+            70,
+            &[(
+                encode_row(42, "Published", "active", 1, 1),
+                encode_row(-1, "Archived", "draft", 1, 0),
+            )],
+            640,
+        ))
+        .unwrap();
+        assert!(engine.get_doc(42).unwrap().is_none());
+
+        // Matching negative-ID row still fails loudly.
+        let err = proc
+            .apply_raw_event(&write_rows_frame(
+                70,
+                &[encode_row(-1, "Bad Live", "active", 1, 1)],
+                720,
+            ))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("must be a valid ID"), "{err}");
+
+        drop((proc, engine));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1590,5 +2105,75 @@ mod tests {
 
         drop((proc, r_a, r_b, eng_a, eng_b));
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn renaming_away_filtered_table_clears_index_and_keeps_other_tables_running() {
+        for (i, ddl_sql) in ["RENAME TABLE items TO archive", "ALTER TABLE items RENAME TO archive"]
+            .into_iter()
+            .enumerate()
+        {
+            let root =
+                std::env::temp_dir().join(format!("talon_mysql_rename_{}_{i}", std::process::id()));
+            let _ = fs::remove_dir_all(&root);
+            let schema: IndexSchema =
+                serde_json::from_str(r#"{"fields": {"title": "title"}}"#).unwrap();
+            let items_engine =
+                Arc::new(TalonEngine::create_empty(&root.join("items"), schema.clone()).unwrap());
+            let other_engine =
+                Arc::new(TalonEngine::create_empty(&root.join("other"), schema).unwrap());
+            let items_map = TableMapping {
+                schema: "app".into(),
+                table: "items".into(),
+                soft_delete_col: None,
+                row_predicate: Some(
+                    RowPredicate::from_json(&serde_json::json!({"published": true})).unwrap(),
+                ),
+            };
+            let other_map = TableMapping {
+                schema: "app".into(),
+                table: "other".into(),
+                soft_delete_col: None,
+                row_predicate: None,
+            };
+            let mut proc = MysqlCdcProcessor::new_multi(
+                vec![
+                    (items_map, Arc::clone(&items_engine)),
+                    (other_map, Arc::clone(&other_engine)),
+                ],
+                None,
+            )
+            .unwrap();
+            proc.apply_raw_event(&rotate_frame("mysql-bin.000001", 4, 0)).unwrap();
+            proc.apply_raw_event(&fde_crc32_frame()).unwrap();
+            let cols = ["id", "title", "status", "tenant_id", "published"];
+            proc.apply_raw_event(&table_map_frame(80, "app", "items", &cols, 200)).unwrap();
+            proc.apply_raw_event(&table_map_frame(81, "app", "other", &cols, 240)).unwrap();
+
+            // Seed a matching doc into `items`.
+            proc.apply_raw_event(&write_rows_frame(
+                80,
+                &[encode_row(1, "Keep Me", "active", 1, 1)],
+                300,
+            ))
+            .unwrap();
+            assert_eq!(items_engine.get_doc(1).unwrap().unwrap().title, "Keep Me");
+
+            // Renaming `items` away clears its index cleanly without aborting the group.
+            proc.apply_raw_event(&query_frame("app", ddl_sql, 360)).unwrap();
+            assert!(items_engine.get_doc(1).unwrap().is_none(), "{ddl_sql}");
+
+            // A subsequent insert into another table in the same replication group still applies.
+            proc.apply_raw_event(&write_rows_frame(
+                81,
+                &[encode_row(2, "Other Row", "active", 1, 1)],
+                420,
+            ))
+            .unwrap();
+            assert_eq!(other_engine.get_doc(2).unwrap().unwrap().title, "Other Row", "{ddl_sql}");
+
+            drop((proc, items_engine, other_engine));
+            let _ = fs::remove_dir_all(&root);
+        }
     }
 }

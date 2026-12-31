@@ -208,6 +208,21 @@ pub(crate) fn read(sql: &str, escapes: Escapes) -> Ddl {
     out
 }
 
+/// Returns the target table of an `ALTER [ONLINE|IGNORE] TABLE [IF EXISTS] <name>` statement,
+/// or `None` for any other statement.
+pub(crate) fn altered_table(sql: &str, escapes: Escapes) -> Option<Name> {
+    let mut r = Reader(sql, escapes);
+    if !r.skip(&["ALTER"]) {
+        return None;
+    }
+    while r.skip(&["ONLINE", "IGNORE"]) {}
+    if !r.skip(&["TABLE"]) {
+        return None;
+    }
+    r.skip_if_exists();
+    r.table()
+}
+
 fn read_alter(mut r: Reader<'_>, table: Name, out: &mut Ddl) {
     // Once each, however often the statement says it: the name can be long.
     let (mut is_gone, mut is_replaced) = (false, false);
