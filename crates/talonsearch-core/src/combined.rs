@@ -32,7 +32,7 @@ impl Lists {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct Size {
     pub(crate) parts: usize,
     pub(crate) words: usize,
@@ -106,7 +106,12 @@ fn add_up(query: &QueryKind, depth: usize, in_none: bool, size: &mut Size) -> Re
             return Ok(());
         }
         match query {
-            QueryKind::MatchAll => return Ok(()),
+            QueryKind::MatchAll => {
+                if depth > 0 {
+                    size.parts += 1;
+                }
+                return Ok(());
+            }
             QueryKind::Terms { terms, .. } => {
                 let words: usize = terms.iter().map(|t| cjk_expanded_len(t)).sum();
                 size.words += words;
@@ -163,9 +168,13 @@ fn add_up(query: &QueryKind, depth: usize, in_none: bool, size: &mut Size) -> Re
                 return Ok(());
             }
             QueryKind::InfixTerms { needles, .. } => {
+                let mut seen: KeyedSet<String> = KeyedSet::default();
                 let mut words = 0usize;
                 let mut parts = 0usize;
                 for n in needles {
+                    if !seen.insert(lowercase(n)) {
+                        continue;
+                    }
                     if is_cjk_compound(n) {
                         let len = cjk_expanded_len(n);
                         words += len;
@@ -514,10 +523,50 @@ fn charge_synonym_phrase(budget: &mut Size, syn: &str) -> io::Result<()> {
     Ok(())
 }
 
+fn collect_colliding_typed_terms(
+    query: &QueryKind,
+    schema: &IndexSchema,
+    skip_synonyms: &KeyedSet<String>,
+    force_expand: &mut KeyedSet<String>,
+) {
+    if skip_synonyms.is_empty() {
+        return;
+    }
+    match query {
+        QueryKind::Terms { terms, .. } => {
+            for term in terms {
+                let low = lowercase(term);
+                if skip_synonyms.contains(&low)
+                    && !force_expand.contains(&low)
+                    && schema.synonyms.has(&low)
+                {
+                    force_expand.insert(low);
+                }
+            }
+        }
+        QueryKind::Prefix { prefix, prefer_exact: true, .. } => {
+            let low = lowercase(prefix);
+            if skip_synonyms.contains(&low)
+                && !force_expand.contains(&low)
+                && schema.synonyms.has(&low)
+            {
+                force_expand.insert(low);
+            }
+        }
+        QueryKind::Combined { all, any, prefer, .. } => {
+            for child in all.iter().chain(any).chain(prefer) {
+                collect_colliding_typed_terms(child, schema, skip_synonyms, force_expand);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn normalize_query(
     query: &QueryKind,
     schema: &IndexSchema,
     scored: bool,
+    force_expand: &KeyedSet<String>,
     skip_synonyms: &mut KeyedSet<String>,
     syn_budget: &mut Size,
 ) -> io::Result<Option<QueryKind>> {
@@ -616,10 +665,12 @@ fn normalize_query(
                     continue;
                 }
                 let low = lowercase(term);
-                // Only expand synonyms here when this specific word belongs to a group that
-                // contains a CJK compound; ordinary non-CJK synonym groups stay on the O(1)
-                // downstream path without touching large ASCII groups.
-                let has_syn = check_syns && schema.synonyms.has_compound_in_group(&low);
+                // Expand synonyms here when this word's group contains a CJK compound OR when it
+                // was explicitly typed alongside another expanded term that put it in
+                // `skip_synonyms`; ordinary untouched ASCII groups stay on the O(1) path.
+                let has_syn = check_syns
+                    && (schema.synonyms.has_compound_in_group(&low)
+                        || (force_expand.contains(&low) && schema.synonyms.has(&low)));
                 if !compound && !has_syn {
                     plain.push(term.clone());
                     continue;
@@ -747,7 +798,8 @@ fn normalize_query(
             let has_syn = *prefer_exact
                 && scored
                 && schema.synonyms.has_cjk_compounds()
-                && schema.synonyms.has_compound_in_group(&low);
+                && (schema.synonyms.has_compound_in_group(&low)
+                    || (force_expand.contains(&low) && schema.synonyms.has(&low)));
             if !compound && !has_syn {
                 return Ok(None);
             }
@@ -826,9 +878,13 @@ fn normalize_query(
             if !needles.iter().any(|n| is_cjk_compound(n)) {
                 return Ok(None);
             }
+            let mut seen: KeyedSet<String> = KeyedSet::default();
             let mut plain = Vec::new();
             let mut phrases = Vec::new();
             for needle in needles {
+                if !seen.insert(lowercase(needle)) {
+                    continue;
+                }
                 if is_cjk_compound(needle) {
                     phrases.push(cjk_compound_phrase_open(needle, *field_mask, true, true));
                 } else {
@@ -869,7 +925,14 @@ fn normalize_query(
                     let mut changed = false;
                     let mut out = Vec::with_capacity(list.len());
                     for q in list {
-                        match normalize_query(q, schema, scored, skip_synonyms, syn_budget)? {
+                        match normalize_query(
+                            q,
+                            schema,
+                            scored,
+                            force_expand,
+                            skip_synonyms,
+                            syn_budget,
+                        )? {
                             Some(n) => {
                                 changed = true;
                                 out.push(n);
@@ -905,15 +968,32 @@ fn normalize_cjk_and_synonyms(
     if has_user_cjk_compound(req) || query_has_cjk_cont_phrase(&req.query) {
         req.check_size().map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
     }
-    let mut syn_budget = size_of(&req.query).unwrap_or_default();
+    let mut base_budget = size_of(&req.query).unwrap_or_default();
     for term in &req.exclude_terms {
         if is_cjk_compound(term) {
-            syn_budget.parts += 1;
-            syn_budget.phrase_words += cjk_expanded_len(term);
+            base_budget.parts += 1;
+            base_budget.phrase_words += cjk_expanded_len(term);
         }
     }
     let mut skip_synonyms: KeyedSet<String> = KeyedSet::default();
-    let query_opt = normalize_query(&req.query, schema, true, &mut skip_synonyms, &mut syn_budget)?;
+    let mut force_expand: KeyedSet<String> = KeyedSet::default();
+    let query_opt = loop {
+        skip_synonyms.clear();
+        let mut syn_budget = base_budget;
+        let q = normalize_query(
+            &req.query,
+            schema,
+            true,
+            &force_expand,
+            &mut skip_synonyms,
+            &mut syn_budget,
+        )?;
+        let before = force_expand.len();
+        collect_colliding_typed_terms(&req.query, schema, &skip_synonyms, &mut force_expand);
+        if force_expand.len() == before {
+            break q;
+        }
+    };
     let has_compound_exclude = req.exclude_terms.iter().any(|t| is_cjk_compound(t));
     if query_opt.is_none() && !has_compound_exclude {
         return Ok(None);

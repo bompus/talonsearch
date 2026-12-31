@@ -5411,3 +5411,297 @@ fn cjk_default_and_preserved_across_explicit_or_and_parentheses() {
         check("(Rust検索) OR Osaka", &[3, 4, 6]);
     }
 }
+
+#[test]
+fn cjk_dead_mixed_prefix_last_term_preserves_and_with_typos_and_suggestions() {
+    use talonsearch_core::DefaultOperator;
+
+    let dir = temp_dir("cjk_dead_mixed_prefix_and");
+    let engine = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
+    let mut batch: Vec<DocInput> =
+        (1..=35).map(|id| doc(id, "general attendance", "", "attendance log")).collect();
+    batch.push(doc(100, "東京", "", "東京のみの文書"));
+    batch.push(doc(101, "東京attendance", "", "東京attendanceの記録"));
+    engine.upsert_batch_live(batch).unwrap();
+
+    for flush in [false, true] {
+        if flush {
+            engine.flush_l0(1).unwrap();
+        }
+        // Dead tail `東京zzzz` under prefix_last_term + default AND MUST exclude Tokyo-only doc 100
+        // whether allow_typos or suggest_spelling is enabled.
+        for (allow_typos, suggest_spelling) in [(true, false), (false, true), (true, true)] {
+            let dead = ParsedSearchRequest {
+                query: "東京zzzz".into(),
+                default_operator: DefaultOperator::And,
+                prefix_last_term: true,
+                allow_typos,
+                suggest_spelling,
+                ..ParsedSearchRequest::default()
+            }
+            .into_search_request(engine.mapper())
+            .unwrap();
+            let hits: Vec<u64> =
+                engine.search(&dead).unwrap().hits.into_iter().map(|h| h.id).collect();
+            assert!(
+                hits.is_empty(),
+                "東京zzzz must exclude Tokyo-only doc (typos={allow_typos}, suggest={suggest_spelling}, flush={flush}): {hits:?}"
+            );
+        }
+
+        // Valid corrected tail `東京atendance` still matches doc 101 while excluding Tokyo-only 100.
+        let near_req = ParsedSearchRequest {
+            query: "東京atendance".into(),
+            default_operator: DefaultOperator::And,
+            prefix_last_term: true,
+            allow_typos: true,
+            suggest_spelling: true,
+            ..ParsedSearchRequest::default()
+        }
+        .into_search_request(engine.mapper())
+        .unwrap();
+        let hits: Vec<u64> =
+            engine.search(&near_req).unwrap().hits.into_iter().map(|h| h.id).collect();
+        assert_eq!(hits, [101], "corrected tail flush={flush}");
+    }
+}
+
+#[test]
+fn cjk_fuzzy_mixed_compound_shares_surface_matches_across_several_indexes() {
+    use talonsearch_core::SeveralIndexes;
+
+    let dir_a = temp_dir("cjk_fuzzy_multi_a");
+    let dir_b = temp_dir("cjk_fuzzy_multi_b");
+    let dir_all = temp_dir("cjk_fuzzy_multi_all");
+    let schema = IndexSchema { language: StemmerMode::English, ..IndexSchema::default() };
+    let eng_a = TalonEngine::create_empty(&dir_a.0, schema.clone()).unwrap();
+    let eng_b = TalonEngine::create_empty(&dir_b.0, schema.clone()).unwrap();
+    let eng_all = TalonEngine::create_empty(&dir_all.0, schema).unwrap();
+
+    let doc_a = doc(1, "leaving東京", "", "leaving東京");
+    let doc_b = doc(2, "leave東京", "", "leave東京");
+    eng_a.upsert_batch_live(vec![doc_a.clone()]).unwrap();
+    eng_b.upsert_batch_live(vec![doc_b.clone()]).unwrap();
+    eng_all.upsert_batch_live(vec![doc_a, doc_b]).unwrap();
+
+    for flush in [false, true] {
+        if flush {
+            eng_a.flush_l0(1).unwrap();
+            eng_b.flush_l0(1).unwrap();
+            eng_all.flush_l0(1).unwrap();
+        }
+        let req = ParsedSearchRequest {
+            query: "leavinx東京~1".into(),
+            ..ParsedSearchRequest::default()
+        }
+        .into_search_request(eng_all.mapper())
+        .unwrap();
+        let several = SeveralIndexes::new(vec![("a", &eng_a), ("b", &eng_b)]).unwrap();
+        let mut multi_ids: Vec<u64> =
+            several.search(&req).unwrap().hits.into_iter().map(|h| h.id).collect();
+        multi_ids.sort_unstable();
+        let mut single_ids: Vec<u64> =
+            eng_all.search(&req).unwrap().hits.into_iter().map(|h| h.id).collect();
+        single_ids.sort_unstable();
+        assert_eq!(multi_ids, [1, 2], "SeveralIndexes flush={flush}");
+        assert_eq!(multi_ids, single_ids, "agrees with single index flush={flush}");
+    }
+}
+
+#[test]
+fn cjk_synonym_or_branch_does_not_suppress_explicitly_typed_peer_synonyms() {
+    let dir = temp_dir("cjk_syn_peer_no_suppress");
+    let schema: IndexSchema = serde_json::from_value(serde_json::json!({
+        "synonyms": [
+            ["韓国語", "korean"],
+            ["korean", "hangul"],
+            ["hangul", "alphabet"],
+        ],
+        "fields": { "title": "title", "body": "text" }
+    }))
+    .unwrap();
+    let engine = TalonEngine::create_empty(&dir.0, schema).unwrap();
+    let docs = serde_json::json!([
+        { "id": 1, "title": "韓国語", "body": "韓国語の本" },
+        { "id": 2, "title": "korean", "body": "korean guide" },
+        { "id": 3, "title": "hangul", "body": "hangul chart" },
+        { "id": 4, "title": "alphabet", "body": "alphabet primer" },
+    ]);
+    let parsed = engine.mapper().parse_docs(&serde_json::to_vec(&docs).unwrap()).unwrap();
+    engine.upsert_batch_live(parsed).unwrap();
+
+    for flush in [false, true] {
+        if flush {
+            engine.flush_l0(1).unwrap();
+        }
+        let check = |q: &str, expected: &[u64]| {
+            let req = ParsedSearchRequest { query: q.into(), ..ParsedSearchRequest::default() }
+                .into_search_request(engine.mapper())
+                .unwrap();
+            let mut from_search: Vec<u64> =
+                engine.search(&req).unwrap().hits.into_iter().map(|h| h.id).collect();
+            from_search.sort_unstable();
+            let mut from_ids = Vec::new();
+            let mut reader = engine.search_ids(&req, None).unwrap();
+            while reader.left() > 0 {
+                reader.read_numbers(&mut from_ids);
+            }
+            from_ids.sort_unstable();
+            assert_eq!(from_search, expected, "search `{q}` flush={flush}");
+            assert_eq!(from_ids, expected, "search_ids `{q}` flush={flush}");
+        };
+
+        // `korean` alone still blocks the 2nd hop to `alphabet`.
+        check("korean", &[1, 2, 3]);
+        // Explicitly typing `korean OR hangul` preserves `hangul -> alphabet`.
+        check("korean OR hangul", &[1, 2, 3, 4]);
+    }
+}
+
+#[test]
+fn cjk_fuzzy_compound_composes_two_distinct_boundary_insertions_at_dist_2() {
+    let dir = temp_dir("cjk_fuzzy_two_boundary_ins");
+    let engine = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
+    engine
+        .upsert_batch_live(vec![
+            doc(1, "東x京y駅", "", "東x京y駅"),
+            doc(2, "東 x 京 y 駅", "", "東 x 京 y 駅"),
+            doc(3, "東京駅", "", "東京駅"),
+        ])
+        .unwrap();
+
+    for flush in [false, true] {
+        if flush {
+            engine.flush_l0(1).unwrap();
+        }
+        let check = |dist: u8, expected: &[u64]| {
+            let req = SearchRequest {
+                query: QueryKind::Fuzzy {
+                    term: "東京駅".into(),
+                    max_dist: dist,
+                    field_mask: FieldMask::All,
+                    highlight: true,
+                },
+                ..SearchRequest::default()
+            };
+            let mut from_search: Vec<u64> =
+                engine.search(&req).unwrap().hits.into_iter().map(|h| h.id).collect();
+            from_search.sort_unstable();
+            let mut from_ids = Vec::new();
+            let mut reader = engine.search_ids(&req, None).unwrap();
+            while reader.left() > 0 {
+                reader.read_numbers(&mut from_ids);
+            }
+            from_ids.sort_unstable();
+            assert_eq!(from_search, expected, "search 東京駅~{dist} flush={flush}");
+            assert_eq!(from_ids, expected, "search_ids 東京駅~{dist} flush={flush}");
+        };
+        check(1, &[3]);
+        check(2, &[1, 3]);
+    }
+}
+
+#[test]
+fn cjk_match_all_parts_infix_terms_part_limits_and_duplicate_infix_dedup() {
+    let dir = temp_dir("cjk_match_all_and_infix_limits");
+    let engine = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
+    engine.upsert_batch_live(vec![doc(1, "東京都庁", "", "東京都庁")]).unwrap();
+
+    // 1. `MatchAll` inside `Combined` charges 1 part: 32 pass, 33 fail.
+    for (n, ok) in [(32usize, true), (33, false)] {
+        let req = SearchRequest {
+            query: QueryKind::Combined {
+                all: Vec::new(),
+                any: vec![QueryKind::MatchAll; n],
+                none: Vec::new(),
+                prefer: Vec::new(),
+                highlight: false,
+            },
+            ..SearchRequest::default()
+        };
+        assert_eq!(req.check_size().is_ok(), ok, "combined.any MatchAll n={n}");
+    }
+
+    // 2. Top-level `InfixTerms` with CJK compounds enforces the same 32-part limit as `Combined`,
+    //    including weighted cut-end costs (`a東京` has open_start 1-char `a` => cut_end = 8).
+    for (n, ok) in [(31usize, true), (32, true), (33, false)] {
+        let needles: Vec<String> = (0..n)
+            .map(|i| {
+                let ch = char::from_u32(0x4E00 + i as u32).unwrap();
+                format!("東京{ch}")
+            })
+            .collect();
+        let top = SearchRequest {
+            query: QueryKind::InfixTerms {
+                needles: needles.clone(),
+                require_all: false,
+                field_mask: FieldMask::All,
+                highlight: false,
+            },
+            ..SearchRequest::default()
+        };
+        let comb = SearchRequest {
+            query: QueryKind::Combined {
+                all: Vec::new(),
+                any: needles
+                    .into_iter()
+                    .map(|needle| QueryKind::Infix {
+                        needle,
+                        field_mask: FieldMask::All,
+                        highlight: false,
+                    })
+                    .collect(),
+                none: Vec::new(),
+                prefer: Vec::new(),
+                highlight: false,
+            },
+            ..SearchRequest::default()
+        };
+        assert_eq!(top.check_size().is_ok(), ok, "top infix_terms n={n}");
+        assert_eq!(comb.check_size().is_ok(), ok, "combined infix n={n}");
+        assert_eq!(engine.search(&top).is_ok(), ok, "search top infix_terms n={n}");
+        assert_eq!(engine.search_ids(&top, None).is_ok(), ok, "ids top infix_terms n={n}");
+    }
+    // Weighted cut-end cost: 4 x `a東京<ch>` => 4 * 8 = 32 parts (ok), 5 x => 40 parts (err).
+    for (n, ok) in [(4usize, true), (5, false)] {
+        let needles: Vec<String> = (0..n)
+            .map(|i| {
+                let ch = char::from_u32(0x4E00 + i as u32).unwrap();
+                format!("a東京{ch}")
+            })
+            .collect();
+        let top = SearchRequest {
+            query: QueryKind::InfixTerms {
+                needles,
+                require_all: false,
+                field_mask: FieldMask::All,
+                highlight: false,
+            },
+            ..SearchRequest::default()
+        };
+        assert_eq!(top.check_size().is_ok(), ok, "weighted cut-end infix_terms n={n}");
+        assert_eq!(engine.search(&top).is_ok(), ok, "search weighted infix_terms n={n}");
+    }
+
+    // 3. Duplicate CJK infix needles (1, 2, and 129 copies of `東京都`) deduplicate before sizing
+    //    and scoring so validation, hits, and BM25 scores are identical.
+    let mut scores = Vec::new();
+    for copies in [1usize, 2, 129] {
+        let req = SearchRequest {
+            query: QueryKind::InfixTerms {
+                needles: vec!["東京都".into(); copies],
+                require_all: false,
+                field_mask: FieldMask::All,
+                highlight: false,
+            },
+            ..SearchRequest::default()
+        };
+        assert!(req.check_size().is_ok(), "copies={copies} should pass after dedup");
+        let resp = engine.search(&req).unwrap();
+        assert_eq!(resp.hits.len(), 1, "copies={copies}");
+        assert_eq!(resp.hits[0].id, 1, "copies={copies}");
+        scores.push(resp.hits[0].score);
+    }
+    assert_eq!(scores[0], scores[1], "1 vs 2 copies score");
+    assert_eq!(scores[0], scores[2], "1 vs 129 copies score");
+}

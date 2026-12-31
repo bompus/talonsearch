@@ -43,12 +43,24 @@ use std::sync::{Arc, OnceLock};
 /// Below this many documents with a word of the search, waking other threads takes longer.
 const PARALLEL_DOCS: u64 = 4096;
 
+/// Precomputed distance-partitioned slot stem lists for one fuzzy CJK compound across all indexes.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct FuzzyCompoundSlots {
+    pub(super) term: String,
+    pub(super) max_dist: u8,
+    pub(super) field_mask: crate::doc::FieldMask,
+    pub(super) parts: Vec<Vec<Vec<String>>>,
+}
+
 /// The stems that a search looks for, in order.
 #[derive(Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Stems {
     pub(super) all: Vec<String>,
     /// For each prefix, part or typo of the search, where its stems are in `all`, in order.
     pub(super) of_pattern: Vec<Vec<usize>>,
+    /// Global fuzzy CJK compound plans resolved across all participating indexes.
+    #[serde(default)]
+    pub(super) fuzzy_compounds: Vec<FuzzyCompoundSlots>,
 }
 
 /// What one index counts, or the sums of several.
@@ -136,7 +148,7 @@ impl Stems {
             ticks.tick(1);
             stem.to_owned()
         };
-        Self { all: all.into_iter().map(owned).collect(), of_pattern }
+        Self { all: all.into_iter().map(owned).collect(), of_pattern, fuzzy_compounds: Vec::new() }
     }
 }
 
@@ -253,7 +265,7 @@ fn stems_of_words(
     all.extend(stems_near(similar).cloned());
     all.sort_unstable();
     all.dedup();
-    Some(Stems { all, of_pattern: Vec::new() })
+    Some(Stems { all, of_pattern: Vec::new(), fuzzy_compounds: Vec::new() })
 }
 
 /// Whether `Planner` looks up the words of a search. It has whole words and patterns together.
@@ -281,6 +293,14 @@ fn stems_of_tree(parts: &[Part<'_>], schema: &IndexSchema, query: &QueryKind) ->
     // The whole words are one more list, which belongs to no pattern.
     let mut words = Vec::new();
     plan::stems_of_words(query, schema, &mut words);
+    let fuzzy_compounds = plan::collect_fuzzy_compounds(parts, schema, query);
+    for fc in &fuzzy_compounds {
+        for part_slots in &fc.parts {
+            for slot in part_slots {
+                words.extend(slot.iter().cloned());
+            }
+        }
+    }
     words.extend(stems_near(parts.first().and_then(|part| part.similar)).cloned());
     for lists in &mut found {
         lists.push(StemList::default());
@@ -290,6 +310,7 @@ fn stems_of_tree(parts: &[Part<'_>], schema: &IndexSchema, query: &QueryKind) ->
     }
     let mut stems = Stems::join(&found, patterns.len() + 1, look.clock);
     stems.of_pattern.pop();
+    stems.fuzzy_compounds = fuzzy_compounds;
     stems
 }
 

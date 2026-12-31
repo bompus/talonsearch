@@ -773,6 +773,9 @@ const CJK_MAX_CANDIDATES: usize = MOST_NAMED;
 /// Maximum distinct accent/shown spelling variants kept per folded CJK completion candidate.
 const CJK_MAX_FORMS_PER_CAND: usize = 8;
 
+#[cfg(test)]
+static CJK_DOCS_INSPECTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Bounded Space-Saving heavy-hitter table for CJK completions. Keeps at most `CJK_MAX_CANDIDATES`
 /// distinct folded spellings in memory while ensuring frequent later candidates always displace
 /// low-frequency singletons instead of being permanently dropped.
@@ -840,13 +843,18 @@ impl CjkHeavyHitters {
     }
 
     fn merge_scaled(&mut self, local: Self, weight: f64) {
-        for (key, cand) in local.entries {
-            // Use the guaranteed lower bound (`count - err`) from the local sketch so singletons
-            // that evicted another singleton inside a shard do not inflate their merged weight.
-            let delta = (cand.count - cand.err).max(0.0) * weight;
-            if delta <= 0.0 {
-                continue;
-            }
+        // Sort entries and display forms deterministically so randomized hash iteration order
+        // never changes tie evictions or the 8 retained display spellings across runs.
+        let mut ordered: Vec<(f64, String, CjkCandidate)> = local
+            .entries
+            .into_iter()
+            .filter_map(|(key, cand)| {
+                let delta = (cand.count - cand.err).max(0.0) * weight;
+                (delta > 0.0).then_some((delta, key, cand))
+            })
+            .collect();
+        ordered.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        for (delta, key, cand) in ordered {
             let entry = if let Some(existing) = self.entries.get_mut(&key) {
                 existing.count += delta;
                 existing
@@ -859,7 +867,9 @@ impl CjkHeavyHitters {
                     forms: KeyedMap::default(),
                 })
             };
-            for (form, count) in cand.forms {
+            let mut forms: Vec<(String, u32)> = cand.forms.into_iter().collect();
+            forms.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            for (form, count) in forms {
                 if let Some(existing) = entry.forms.get_mut(form.as_str()) {
                     *existing = existing.saturating_add(count);
                 } else if entry.forms.len() < CJK_MAX_FORMS_PER_CAND {
@@ -1012,6 +1022,7 @@ fn complete_cjk(
     clock: &Clock,
 ) -> io::Result<Vec<String>> {
     const PHASE1: usize = STEPS / 2;
+    const PHASE1_MAX_INSPECTED: usize = STEPS + PHASE1;
     const PHASE2: usize = STEPS / 2;
     const L0_EXACT_RESERVOIR_MAX: usize = 16_384;
     const L0_BUCKET_PROBES: usize = 64;
@@ -1033,6 +1044,8 @@ fn complete_cjk(
     let mut cand_folded = String::with_capacity(CJK_MAX_COMPLETION_BYTES);
 
     let mut visit_doc = |doc: &DocInput, local: &mut CjkHeavyHitters| -> bool {
+        #[cfg(test)]
+        CJK_DOCS_INSPECTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         seen_in_doc.clear();
         for text in [&doc.title, &doc.heading, &doc.code, &doc.body] {
             read_cjk_completions(
@@ -1069,8 +1082,10 @@ fn complete_cjk(
             let table_filter = TableFilter::new(l0_part, &part_filter, &ticks);
             let mut p1_local = CjkHeavyHitters::default();
             let mut p1_helpful = 0usize;
+            let mut p1_inspected = 0usize;
             let mut pos = 0usize;
-            while pos < lists[0].len() && p1_helpful < PHASE1 {
+            while pos < lists[0].len() && p1_helpful < PHASE1 && p1_inspected < PHASE1_MAX_INSPECTED
+            {
                 ticks.tick(1);
                 let d = lists[0][pos].local_idx();
                 pos += 1;
@@ -1081,6 +1096,7 @@ fn complete_cjk(
                 {
                     ticks.look();
                     if let Some(entry) = l0_part.docs.get(d as usize) {
+                        p1_inspected += 1;
                         p1_helpful += usize::from(visit_doc(&entry.doc, &mut p1_local));
                     }
                 }
@@ -1190,7 +1206,7 @@ fn complete_cjk(
             let mut p1_matched = 0usize;
             let mut next_doc = 0u32;
             let mut exhausted = false;
-            'p1: while p1_helpful < PHASE1 {
+            'p1: while p1_helpful < PHASE1 && p1_matched < PHASE1_MAX_INSPECTED {
                 ticks.tick(1);
                 let doc_id = cursors[0].advance_to(bp, next_doc);
                 if doc_id == u32::MAX {
@@ -1454,5 +1470,114 @@ mod tests {
 
         drop(engine);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn cjk_complete_exact_only_corpus_bounds_stored_doc_reads() {
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let measure_docs = |n_docs: u64, flush: bool| -> usize {
+            let dir = std::env::temp_dir()
+                .join(format!("talon_cjk_exact_bound_{n_docs}_{flush}_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let engine = crate::TalonEngine::create_empty(&dir, IndexSchema::default()).unwrap();
+            let batch: Vec<DocInput> = (1..=n_docs)
+                .map(|id| DocInput { id, title: "東京".into(), ..DocInput::default() })
+                .collect();
+            engine.upsert_batch_live(batch).unwrap();
+            if flush {
+                engine.flush_l0(1).unwrap();
+            }
+            let snap = engine.snap.load();
+            let clock = Clock::new(Some(0), None);
+            let part = Part::new(None, &snap.segments, &snap.tombstones, &snap.l0, &clock);
+            CJK_DOCS_INSPECTED.store(0, Relaxed);
+            let got =
+                complete(&[part], engine.schema(), "東京", &FilterSpec::default(), 5).unwrap();
+            let visited = CJK_DOCS_INSPECTED.load(Relaxed);
+            assert!(got.is_empty(), "exact-only corpus should return no longer completions");
+            drop(engine);
+            let _ = std::fs::remove_dir_all(&dir);
+            visited
+        };
+
+        for flush in [false, true] {
+            let docs_1k = measure_docs(1_000, flush);
+            let docs_8k = measure_docs(8_000, flush);
+            // Stored-doc reads are strictly bounded at PHASE1_MAX_INSPECTED (384) + Phase 2
+            // (<= 256), never scaling linearly with exact-only corpus size.
+            assert!(
+                docs_1k <= 640 && docs_8k <= 640,
+                "flush={flush}: docs_1k={docs_1k}, docs_8k={docs_8k}"
+            );
+        }
+    }
+
+    #[test]
+    fn cjk_heavy_hitters_merge_is_deterministic_across_insertion_orders_and_ties() {
+        let make_shard = |reverse: bool| -> CjkHeavyHitters {
+            let mut hh = CjkHeavyHitters::default();
+            // Fill to exact capacity (`CJK_MAX_CANDIDATES`) with identical entries in opposite
+            // insertion orders (no pre-merge eviction), plus tied counts and 8 display forms.
+            let keys: Vec<String> =
+                (0..(CJK_MAX_CANDIDATES - 1)).map(|i| format!("東京{i:04}")).collect();
+            if reverse {
+                for (idx, k) in keys.iter().enumerate().rev() {
+                    let count = if idx % 10 == 0 { 3.0 } else { 1.0 };
+                    hh.record_one(k, count, k.clone());
+                }
+            } else {
+                for (idx, k) in keys.iter().enumerate() {
+                    let count = if idx % 10 == 0 { 3.0 } else { 1.0 };
+                    hh.record_one(k, count, k.clone());
+                }
+            }
+            let forms: Vec<String> =
+                (0..CJK_MAX_FORMS_PER_CAND).map(|i| format!("東京大学_s{i:02}")).collect();
+            if reverse {
+                for (i, f) in forms.iter().enumerate().rev() {
+                    for _ in 0..=(i % 3) {
+                        hh.record_one("東京大学", 1.0, f.clone());
+                    }
+                }
+            } else {
+                for (i, f) in forms.iter().enumerate() {
+                    for _ in 0..=(i % 3) {
+                        hh.record_one("東京大学", 1.0, f.clone());
+                    }
+                }
+            }
+            hh
+        };
+
+        let run_merge = |reverse_shard: bool| {
+            let mut global = CjkHeavyHitters::default();
+            for i in 0..(CJK_MAX_CANDIDATES - 1) {
+                let k = format!("東京前{i:04}");
+                global.record_one(&k, 1.0, k.clone());
+            }
+            for i in 0..5 {
+                global.record_one("東京大学", 1.0, format!("東京大学_g{i:02}"));
+            }
+            // Over-capacity merge: 512 global + 512 shard entries (> 512) and 5 + 8 forms (> 8).
+            global.merge_scaled(make_shard(reverse_shard), 1.0);
+            let mut ranked: Vec<(String, f64)> = global
+                .entries
+                .iter()
+                .map(|(k, c)| (k.clone(), (c.count - c.err).max(0.0)))
+                .collect();
+            ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            let mut dom_forms: Vec<(String, u32)> =
+                global.entries.get("東京大学").unwrap().forms.clone().into_iter().collect();
+            dom_forms.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            (ranked, dom_forms)
+        };
+
+        let (ranked_fwd, forms_fwd) = run_merge(false);
+        let (ranked_rev, forms_rev) = run_merge(true);
+        assert_eq!(ranked_fwd.first().map(|(k, _)| k.as_str()), Some("東京大学"));
+        assert_eq!(ranked_fwd, ranked_rev, "merged heavy-hitter rankings must be order-invariant");
+        assert_eq!(forms_fwd.len(), CJK_MAX_FORMS_PER_CAND);
+        assert_eq!(forms_fwd, forms_rev, "retained display forms must be order-invariant");
     }
 }

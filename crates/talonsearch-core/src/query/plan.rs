@@ -6,10 +6,12 @@ use super::expand::{
     expand_everywhere, expand_weighed, non_cjk_stems_of_len_everywhere, surfaces_near_everywhere,
     Lookup, Pattern, Searched,
 };
-use super::many::Weights;
+use super::many::{FuzzyCompoundSlots, Weights};
 use super::parts::{Mark, Shown};
 use super::scorers::{MAX_BOOSTED_TERMS, PROXIMITY_SHARE};
-use super::{customer_idfs, customer_idfs_and_present, lookup_terms_across_segments};
+use super::{
+    customer_idfs, customer_idfs_and_present, lookup_terms_across_segments, Part as SearchPart,
+};
 use crate::analyzer::{
     byte_edits_bounded, cjk_cluster_len, is_cjk_compound, is_cjk_start, lowercase, words,
     words_grouped_cjk, words_with_cont, Analyzer,
@@ -162,6 +164,483 @@ fn patterns_in(query: &QueryKind, out: &mut Vec<(Asked, FieldMask)>) {
         }
         QueryKind::Terms { .. } | QueryKind::MatchAll => {}
     }
+}
+
+/// Collects global distance-partitioned slot stem lists for every fuzzy CJK compound in `query`
+/// across all participating indexes so cross-index surface spellings (such as `leaving東京` in
+/// index A and `leave東京` in index B) resolve consistently everywhere.
+pub(super) fn collect_fuzzy_compounds(
+    parts: &[SearchPart<'_>],
+    schema: &IndexSchema,
+    query: &QueryKind,
+) -> Vec<FuzzyCompoundSlots> {
+    fn gather(query: &QueryKind, out: &mut Vec<(String, u8, FieldMask)>) {
+        match query {
+            QueryKind::Fuzzy { term, max_dist, field_mask, .. } if is_cjk_compound(term) => {
+                out.push((term.clone(), *max_dist, *field_mask));
+            }
+            QueryKind::Combined { all, any, none, prefer, .. } => {
+                for child in all.iter().chain(any).chain(none).chain(prefer) {
+                    gather(child, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut asked = Vec::new();
+    gather(query, &mut asked);
+    if asked.is_empty() {
+        return Vec::new();
+    }
+    let Some(clock) = parts.first().map(|p| p.clock) else {
+        return Vec::new();
+    };
+    let sources: Vec<(&[Arc<MmapSegment>], &L0Memtable)> =
+        parts.iter().map(|p| (p.segments, p.l0)).collect();
+    let analyzer = Analyzer::new(schema.language);
+    let mut seen: KeyedSet<(String, u8, FieldMask)> = KeyedSet::default();
+    let mut out = Vec::new();
+    for (term, max_dist, field_mask) in asked {
+        if !seen.insert((term.clone(), max_dist, field_mask)) {
+            continue;
+        }
+        let query_text = format!("{term}~{max_dist}");
+        let parts_slots = compute_fuzzy_compound_slots(
+            &sources,
+            analyzer,
+            clock,
+            &term,
+            max_dist,
+            field_mask,
+            &query_text,
+        );
+        out.push(FuzzyCompoundSlots { term, max_dist, field_mask, parts: parts_slots });
+    }
+    out
+}
+
+/// Computes the deduplicated, distance-ordered slot stem lists for one fuzzy CJK compound across
+/// `sources`, composing up to `max_dist.min(2)` boundary-changing edits (including two 1-byte
+/// insertions/deletions at distinct boundaries such as `東京駅~2` -> `東x京y駅`).
+#[cold]
+#[inline(never)]
+fn compute_fuzzy_compound_slots(
+    sources: &[(&[Arc<MmapSegment>], &L0Memtable)],
+    analyzer: Analyzer,
+    clock: &Clock,
+    term: &str,
+    max_dist: u8,
+    field_mask: FieldMask,
+    query_text: &str,
+) -> Vec<Vec<Vec<String>>> {
+    const MAX_CJK_DFS_STEPS: usize = 65_536;
+    const MAX_CJK_CHAINS: usize = 256;
+
+    type SurfaceCand<'a> = (&'a str, &'a str, u8);
+    type FirstMap<'a> = KeyedMap<&'a str, Vec<SurfaceCand<'a>>>;
+    type NearCache = KeyedMap<(String, u8), Vec<(String, String, u8)>>;
+
+    #[derive(Clone, PartialEq, Eq, Hash)]
+    enum Run {
+        NonCjk(String),
+        Cjk(String),
+        AnyNonCjk(usize),
+    }
+
+    #[derive(Clone)]
+    enum RunOption {
+        One(Vec<String>),
+        Chain(Vec<String>),
+    }
+
+    fn merge_runs(runs: Vec<Run>) -> Vec<Run> {
+        let mut out: Vec<Run> = Vec::with_capacity(runs.len());
+        for run in runs {
+            if let (Some(Run::Cjk(prev)), Run::Cjk(next)) = (out.last_mut(), &run) {
+                prev.push_str(next);
+            } else {
+                out.push(run);
+            }
+        }
+        out
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "bounded DFS over overlapping CJK bigrams")]
+    fn cjk_chain_dfs<'a>(
+        depth: usize,
+        first_cands: &[SurfaceCand<'a>],
+        by_first: &[FirstMap<'a>],
+        target: &[u8],
+        max_b: u8,
+        query_text: &str,
+        ticks: &Ticks<'_>,
+        steps: &mut usize,
+        path: &mut Vec<&'a str>,
+        cand: &mut String,
+        out_chains: &mut Vec<(u8, Vec<String>)>,
+    ) {
+        if depth == by_first.len() + 1 {
+            if let Some(dist) = byte_edits_bounded(target, cand.as_bytes(), max_b) {
+                if out_chains.len() >= MAX_CJK_CHAINS {
+                    stop(Stopped::Words(query_text.to_owned()).into());
+                }
+                out_chains.push((dist, path.iter().map(|s| (*s).to_owned()).collect()));
+            }
+            return;
+        }
+        let choices: &[SurfaceCand<'a>] = if depth == 0 {
+            first_cands
+        } else {
+            let prev = path[depth - 1];
+            let c1 = cjk_cluster_len(prev);
+            let prev_c2 = &prev[c1..];
+            by_first[depth - 1].get(prev_c2).map_or(&[], Vec::as_slice)
+        };
+        for &(surf, stem, _) in choices {
+            *steps += 1;
+            ticks.tick(1);
+            if *steps > MAX_CJK_DFS_STEPS {
+                stop(Stopped::Words(query_text.to_owned()).into());
+            }
+            let prev_len = cand.len();
+            let piece = if depth == 0 {
+                surf
+            } else {
+                let c1 = cjk_cluster_len(surf);
+                &surf[c1..]
+            };
+            if prev_len + piece.len() <= target.len() + usize::from(max_b) {
+                cand.push_str(piece);
+                path.push(stem);
+                cjk_chain_dfs(
+                    depth + 1,
+                    first_cands,
+                    by_first,
+                    target,
+                    max_b,
+                    query_text,
+                    ticks,
+                    steps,
+                    path,
+                    cand,
+                    out_chains,
+                );
+                path.pop();
+                cand.truncate(prev_len);
+            }
+        }
+    }
+
+    fn combine_runs(
+        idx: usize,
+        budget: u8,
+        per_run: &[Vec<Vec<RunOption>>],
+        chosen: &mut Vec<RunOption>,
+        emit: &mut impl FnMut(&[RunOption]),
+    ) {
+        if idx == per_run.len() {
+            if budget == 0 {
+                emit(chosen);
+            }
+            return;
+        }
+        for cost in 0..=budget {
+            for opt in &per_run[idx][usize::from(cost)] {
+                chosen.push(opt.clone());
+                combine_runs(idx + 1, budget - cost, per_run, chosen, emit);
+                chosen.pop();
+            }
+        }
+    }
+
+    let lower = lowercase(term);
+    let toks: Vec<(&str, bool)> = words_with_cont(&lower).collect();
+    if toks.is_empty() {
+        return Vec::new();
+    }
+    let d = max_dist.min(2);
+    if d == 0 || (d == 2 && lower.len() > 63) {
+        let exact = toks.iter().map(|&(t, _)| vec![analyzer.stem_lower(t).into_owned()]).collect();
+        return vec![exact];
+    }
+
+    let base_runs: Vec<Run> = words_grouped_cjk(&lower)
+        .map(|w| {
+            if w.chars().next().is_some_and(is_cjk_start) {
+                Run::Cjk(w.to_owned())
+            } else {
+                Run::NonCjk(w.to_owned())
+            }
+        })
+        .collect();
+    if base_runs.is_empty() {
+        return Vec::new();
+    }
+
+    let ticks = Ticks::new(clock);
+    let mut near_cache: NearCache = KeyedMap::default();
+    let mut wild_cache: KeyedMap<usize, Vec<String>> = KeyedMap::default();
+
+    let mut get_near = |tok: &str, lim: u8| -> Vec<(String, String, u8)> {
+        let key = (tok.to_owned(), lim);
+        if let Some(cached) = near_cache.get(&key) {
+            return cached.clone();
+        }
+        let res = surfaces_near_everywhere(sources, analyzer, tok, lim, field_mask, clock);
+        near_cache.insert(key, res.clone());
+        res
+    };
+
+    let mut get_wild = |len: usize| -> Vec<String> {
+        if let Some(cached) = wild_cache.get(&len) {
+            return cached.clone();
+        }
+        let res = non_cjk_stems_of_len_everywhere(sources, len, field_mask, clock);
+        wild_cache.insert(len, res.clone());
+        res
+    };
+
+    // Compose up to `d` boundary-changing edits (non-CJK deletions merging adjacent CJK runs, and
+    // internal non-CJK insertions splitting CJK runs) via a deduplicated worklist keeping each
+    // unique run sequence at its maximum remaining edit budget.
+    let mut best_rem: KeyedMap<Vec<Run>, u8> = KeyedMap::default();
+    let mut queue: std::collections::VecDeque<(Vec<Run>, u8)> = std::collections::VecDeque::new();
+    let mut variant_order: Vec<Vec<Run>> = Vec::new();
+    best_rem.insert(base_runs.clone(), d);
+    queue.push_back((base_runs, d));
+
+    while let Some((runs, rem)) = queue.pop_front() {
+        if best_rem.get(&runs).copied() != Some(rem) {
+            continue;
+        }
+        variant_order.push(runs.clone());
+        if rem == 0 {
+            continue;
+        }
+        let mut enqueue = |next: Vec<Run>, next_rem: u8| {
+            let merged = merge_runs(next);
+            if merged.is_empty() {
+                return;
+            }
+            if best_rem.get(&merged).is_none_or(|&prev| next_rem > prev) {
+                best_rem.insert(merged.clone(), next_rem);
+                queue.push_back((merged, next_rem));
+            }
+        };
+
+        // 1. Delete any non-CJK run with byte length `<= rem`.
+        if runs.len() > 1 {
+            for (i, run) in runs.iter().enumerate() {
+                if let Run::NonCjk(s) = run {
+                    if s.len() <= usize::from(rem) {
+                        let mut v = Vec::with_capacity(runs.len() - 1);
+                        v.extend(runs[..i].iter().cloned());
+                        v.extend(runs[i + 1..].iter().cloned());
+                        enqueue(v, rem - s.len() as u8);
+                    }
+                }
+            }
+        }
+        // 2. Insert a 1..=rem byte non-CJK token at any internal CJK cluster boundary (only when
+        //    non-CJK tokens of that byte length exist in the index).
+        for (i, run) in runs.iter().enumerate() {
+            let Run::Cjk(s) = run else { continue };
+            let mut pos = cjk_cluster_len(s);
+            while pos < s.len() {
+                let left = &s[..pos];
+                let right = &s[pos..];
+                for ins_len in 1..=usize::from(rem) {
+                    if get_wild(ins_len).is_empty() {
+                        continue;
+                    }
+                    let next_rem = rem - ins_len as u8;
+                    let mut v = Vec::with_capacity(runs.len() + 2);
+                    v.extend(runs[..i].iter().cloned());
+                    v.push(Run::Cjk(left.to_owned()));
+                    v.push(Run::AnyNonCjk(ins_len));
+                    v.push(Run::Cjk(right.to_owned()));
+                    v.extend(runs[i + 1..].iter().cloned());
+                    enqueue(v, next_rem);
+                }
+                pos += cjk_cluster_len(&s[pos..]);
+            }
+        }
+    }
+
+    let mut seen_parts: KeyedSet<Vec<Vec<String>>> = KeyedSet::default();
+    let mut out_parts: Vec<Vec<Vec<String>>> = Vec::new();
+
+    for runs in variant_order {
+        let Some(&rem_d) = best_rem.get(&runs) else { continue };
+        let k = runs.len();
+        let mut per_run: Vec<Vec<Vec<RunOption>>> = Vec::with_capacity(k);
+        let mut possible = true;
+        for run in &runs {
+            let mut by_cost: Vec<Vec<RunOption>> = vec![Vec::new(); usize::from(rem_d) + 1];
+            match run {
+                Run::NonCjk(s) => {
+                    let cands = get_near(s, rem_d);
+                    let mut min_dist: KeyedMap<String, u8> = KeyedMap::default();
+                    for (_, stem, dist) in cands {
+                        min_dist
+                            .entry(stem)
+                            .and_modify(|prev| *prev = (*prev).min(dist))
+                            .or_insert(dist);
+                    }
+                    let mut grouped: Vec<Vec<String>> = vec![Vec::new(); usize::from(rem_d) + 1];
+                    for (stem, dist) in min_dist {
+                        if usize::from(dist) < grouped.len() {
+                            grouped[usize::from(dist)].push(stem);
+                        }
+                    }
+                    for (cost, stems) in grouped.into_iter().enumerate() {
+                        if !stems.is_empty() {
+                            by_cost[cost].push(RunOption::One(stems));
+                        }
+                    }
+                }
+                Run::AnyNonCjk(len) => {
+                    let stems = get_wild(*len);
+                    if !stems.is_empty() {
+                        by_cost[0].push(RunOption::One(stems));
+                    }
+                }
+                Run::Cjk(s) => {
+                    let bgs: Vec<&str> = words(s).collect();
+                    if bgs.is_empty() {
+                        possible = false;
+                        break;
+                    }
+                    if bgs.len() == 1 {
+                        let need_bg = is_cjk_bigram(bgs[0]);
+                        let cands = get_near(bgs[0], rem_d);
+                        let mut min_dist: KeyedMap<String, u8> = KeyedMap::default();
+                        for (surf, stem, dist) in cands {
+                            let ok = if need_bg {
+                                is_cjk_bigram(&surf)
+                            } else {
+                                surf.chars().next().is_some_and(is_cjk_start)
+                            };
+                            if ok {
+                                min_dist
+                                    .entry(stem)
+                                    .and_modify(|prev| *prev = (*prev).min(dist))
+                                    .or_insert(dist);
+                            }
+                        }
+                        let mut grouped: Vec<Vec<String>> =
+                            vec![Vec::new(); usize::from(rem_d) + 1];
+                        for (stem, dist) in min_dist {
+                            if usize::from(dist) < grouped.len() {
+                                grouped[usize::from(dist)].push(stem);
+                            }
+                        }
+                        for (cost, stems) in grouped.into_iter().enumerate() {
+                            if !stems.is_empty() {
+                                by_cost[cost].push(RunOption::One(stems));
+                            }
+                        }
+                    } else {
+                        let mut raw_slots: Vec<Vec<(String, String, u8)>> =
+                            Vec::with_capacity(bgs.len());
+                        let mut ok_all = true;
+                        for &bg in &bgs {
+                            let cands: Vec<(String, String, u8)> = get_near(bg, rem_d)
+                                .into_iter()
+                                .filter(|(surf, _, _)| is_cjk_bigram(surf))
+                                .collect();
+                            if cands.is_empty() {
+                                ok_all = false;
+                                break;
+                            }
+                            raw_slots.push(cands);
+                        }
+                        if ok_all {
+                            let first_cands: Vec<SurfaceCand<'_>> = raw_slots[0]
+                                .iter()
+                                .map(|(sf, st, dist)| (sf.as_str(), st.as_str(), *dist))
+                                .collect();
+                            let mut by_first: Vec<FirstMap<'_>> = Vec::with_capacity(bgs.len() - 1);
+                            for slot in &raw_slots[1..] {
+                                let mut map: FirstMap<'_> = KeyedMap::default();
+                                for (sf, st, dist) in slot {
+                                    let c1 = cjk_cluster_len(sf);
+                                    map.entry(&sf[..c1]).or_default().push((
+                                        sf.as_str(),
+                                        st.as_str(),
+                                        *dist,
+                                    ));
+                                }
+                                by_first.push(map);
+                            }
+                            let mut steps = 0usize;
+                            let mut path: Vec<&str> = Vec::with_capacity(bgs.len());
+                            let mut cand = String::with_capacity(s.len() + usize::from(rem_d));
+                            let mut chains: Vec<(u8, Vec<String>)> = Vec::new();
+                            cjk_chain_dfs(
+                                0,
+                                &first_cands,
+                                &by_first,
+                                s.as_bytes(),
+                                rem_d,
+                                query_text,
+                                &ticks,
+                                &mut steps,
+                                &mut path,
+                                &mut cand,
+                                &mut chains,
+                            );
+                            chains
+                                .sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+                            chains.dedup_by(|a, b| a.1 == b.1);
+                            for (cost, chain) in chains {
+                                if usize::from(cost) < by_cost.len() {
+                                    by_cost[usize::from(cost)].push(RunOption::Chain(chain));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if by_cost.iter().all(Vec::is_empty) {
+                possible = false;
+                break;
+            }
+            per_run.push(by_cost);
+        }
+        if !possible {
+            continue;
+        }
+
+        let mut chosen: Vec<RunOption> = Vec::with_capacity(k);
+        let mut emit = |chosen: &[RunOption]| {
+            let mut slot_keys: Vec<Vec<String>> = Vec::new();
+            for opt in chosen {
+                match opt {
+                    RunOption::One(stems) => {
+                        let mut s = stems.clone();
+                        s.sort_unstable();
+                        s.dedup();
+                        slot_keys.push(s);
+                    }
+                    RunOption::Chain(chain) => {
+                        for stem in chain {
+                            slot_keys.push(vec![stem.clone()]);
+                        }
+                    }
+                }
+            }
+            if !slot_keys.is_empty() && seen_parts.insert(slot_keys.clone()) {
+                out_parts.push(slot_keys);
+            }
+        };
+        for total_b in 0..=rem_d {
+            combine_runs(0, total_b, &per_run, &mut chosen, &mut emit);
+        }
+    }
+
+    out_parts
 }
 
 /// The different patterns of a search, each with its fields.
@@ -673,13 +1152,9 @@ impl Planner<'_> {
         })
     }
 
-    /// Plans a fuzzy query on a CJK or mixed-script compound (`max_dist` in UTF-8 bytes) by:
-    /// 1. Splitting into maximal alternating CJK and non-CJK runs whose edits are additive.
-    /// 2. Generating bounded boundary-changing variants (deleting 1-2 byte non-CJK runs and
-    ///    merging adjacent CJK runs, or inserting 1-2 byte non-CJK runs inside a CJK run).
-    /// 3. Matching surface spellings (preserving surface edit cost under stemming) and emitting
-    ///    distance-partitioned `Look::CutPhrase` slots so independent non-CJK runs never suffer
-    ///    Cartesian dictionary blowup or drop the exact chain.
+    /// Plans a fuzzy query on a CJK or mixed-script compound (`max_dist` in UTF-8 bytes) using
+    /// precomputed cross-index slot stem lists when running under `SeveralIndexes`, or computing
+    /// them directly on this index for single-index search.
     #[cold]
     #[inline(never)]
     fn fuzzy_cjk_compound(
@@ -691,504 +1166,101 @@ impl Planner<'_> {
         scored: bool,
         out: &mut Vec<Shown>,
     ) -> Plan {
-        const MAX_CJK_DFS_STEPS: usize = 65_536;
-        const MAX_CJK_CHAINS: usize = 256;
-
-        type SurfaceCand<'a> = (&'a str, &'a str, u8);
-        type FirstMap<'a> = KeyedMap<&'a str, Vec<SurfaceCand<'a>>>;
-        type NearCache = KeyedMap<(String, u8), Vec<(String, String, u8)>>;
-
-        #[derive(Clone, PartialEq, Eq, Hash)]
-        enum Run {
-            NonCjk(String),
-            Cjk(String),
-            AnyNonCjk(usize),
-        }
-
-        #[derive(Clone)]
-        enum RunOption {
-            /// One multi-stem slot (exact or surface-near stems for a non-CJK run, a 1-2 char
-            /// CJK run, or a 1-2 byte non-CJK insertion wildcard).
-            One(Vec<String>),
-            /// Multiple overlapping single-stem CJK bigram slots (for a 3+ cluster CJK run).
-            Chain(Vec<String>),
-        }
-
-        fn merge_runs(runs: Vec<Run>) -> Vec<Run> {
-            let mut out: Vec<Run> = Vec::with_capacity(runs.len());
-            for run in runs {
-                if let (Some(Run::Cjk(prev)), Run::Cjk(next)) = (out.last_mut(), &run) {
-                    prev.push_str(next);
-                } else {
-                    out.push(run);
-                }
-            }
-            out
-        }
-
-        #[expect(clippy::too_many_arguments, reason = "bounded DFS over overlapping CJK bigrams")]
-        fn cjk_chain_dfs<'a>(
-            depth: usize,
-            first_cands: &[SurfaceCand<'a>],
-            by_first: &[FirstMap<'a>],
-            target: &[u8],
-            max_b: u8,
-            query_text: &str,
-            ticks: &Ticks<'_>,
-            steps: &mut usize,
-            path: &mut Vec<&'a str>,
-            cand: &mut String,
-            out_chains: &mut Vec<(u8, Vec<String>)>,
-        ) {
-            if depth == by_first.len() + 1 {
-                if let Some(dist) = byte_edits_bounded(target, cand.as_bytes(), max_b) {
-                    if out_chains.len() >= MAX_CJK_CHAINS {
-                        stop(Stopped::Words(query_text.to_owned()).into());
-                    }
-                    out_chains.push((dist, path.iter().map(|s| (*s).to_owned()).collect()));
-                }
-                return;
-            }
-            let choices: &[(&str, &str, u8)] = if depth == 0 {
-                first_cands
-            } else {
-                let prev = path[depth - 1];
-                let c1 = cjk_cluster_len(prev);
-                let prev_c2 = &prev[c1..];
-                by_first[depth - 1].get(prev_c2).map_or(&[], Vec::as_slice)
-            };
-            for &(surf, stem, _) in choices {
-                *steps += 1;
-                ticks.tick(1);
-                if *steps > MAX_CJK_DFS_STEPS {
-                    stop(Stopped::Words(query_text.to_owned()).into());
-                }
-                let prev_len = cand.len();
-                let piece = if depth == 0 {
-                    surf
-                } else {
-                    let c1 = cjk_cluster_len(surf);
-                    &surf[c1..]
-                };
-                if prev_len + piece.len() <= target.len() + usize::from(max_b) {
-                    cand.push_str(piece);
-                    path.push(stem);
-                    cjk_chain_dfs(
-                        depth + 1,
-                        first_cands,
-                        by_first,
-                        target,
-                        max_b,
-                        query_text,
-                        ticks,
-                        steps,
-                        path,
-                        cand,
-                        out_chains,
-                    );
-                    path.pop();
-                    cand.truncate(prev_len);
-                }
-            }
-        }
-
-        fn combine_runs(
-            idx: usize,
-            budget: u8,
-            per_run: &[Vec<Vec<RunOption>>],
-            chosen: &mut Vec<RunOption>,
-            emit: &mut impl FnMut(&[RunOption]),
-        ) {
-            if idx == per_run.len() {
-                if budget == 0 {
-                    emit(chosen);
-                }
-                return;
-            }
-            for cost in 0..=budget {
-                for opt in &per_run[idx][usize::from(cost)] {
-                    chosen.push(opt.clone());
-                    combine_runs(idx + 1, budget - cost, per_run, chosen, emit);
-                    chosen.pop();
-                }
-            }
-        }
-
-        let lower = lowercase(term);
-        let toks: Vec<(&str, bool)> = words_with_cont(&lower).collect();
-        if toks.is_empty() {
-            return Plan::Nothing;
-        }
-        let d = max_dist.min(2);
-        if d == 0 || (d == 2 && lower.len() > 63) {
-            let cjk_cont: Vec<bool> = toks.iter().map(|&(_, c)| c).collect();
-            let cjk_cont_vec = if cjk_cont.iter().any(|&c| c) { cjk_cont } else { Vec::new() };
-            let stems =
-                toks.iter().map(|&(t, _)| self.analyzer.stem_lower(t).into_owned()).collect();
-            let part = Part {
-                cjk_cont: cjk_cont_vec,
-                ..self.part(Look::Phrase { slop: 0 }, field_mask, scored)
-            };
-            return self.words(part, stems, text_of(query), out);
-        }
-
-        let base_runs: Vec<Run> = words_grouped_cjk(&lower)
-            .map(|w| {
-                if w.chars().next().is_some_and(is_cjk_start) {
-                    Run::Cjk(w.to_owned())
-                } else {
-                    Run::NonCjk(w.to_owned())
-                }
-            })
-            .collect();
-        if base_runs.is_empty() {
-            return Plan::Nothing;
-        }
-
-        // Build bounded boundary-changing variants: base, 1-2 byte non-CJK deletions (re-merging
-        // adjacent CJK runs), and 1-2 byte internal non-CJK insertions inside CJK runs.
-        let mut variants: Vec<(Vec<Run>, u8)> = vec![(base_runs.clone(), d)];
-        let mut seen_variants: KeyedSet<Vec<Run>> = KeyedSet::default();
-        seen_variants.insert(base_runs.clone());
-
-        let mut push_variant = |runs: Vec<Run>, rem: u8| {
-            let merged = merge_runs(runs);
-            if !merged.is_empty() && seen_variants.insert(merged.clone()) {
-                variants.push((merged, rem));
-            }
-        };
-
-        // Single non-CJK run deletions (`len <= d`).
-        if base_runs.len() > 1 {
-            for (i, run) in base_runs.iter().enumerate() {
-                if let Run::NonCjk(s) = run {
-                    if s.len() <= usize::from(d) {
-                        let mut v = Vec::with_capacity(base_runs.len() - 1);
-                        v.extend(base_runs[..i].iter().cloned());
-                        v.extend(base_runs[i + 1..].iter().cloned());
-                        push_variant(v, d - s.len() as u8);
-                    }
-                }
-            }
-        }
-        // Two 1-byte non-CJK run deletions when `d == 2`.
-        if d == 2 && base_runs.len() > 2 {
-            for i in 0..base_runs.len() {
-                let Run::NonCjk(si) = &base_runs[i] else { continue };
-                if si.len() != 1 {
-                    continue;
-                }
-                for j in (i + 1)..base_runs.len() {
-                    let Run::NonCjk(sj) = &base_runs[j] else { continue };
-                    if sj.len() != 1 {
-                        continue;
-                    }
-                    let mut v = Vec::with_capacity(base_runs.len() - 2);
-                    for (k, r) in base_runs.iter().enumerate() {
-                        if k != i && k != j {
-                            v.push(r.clone());
-                        }
-                    }
-                    push_variant(v, 0);
-                }
-            }
-        }
-        // Internal 1-2 byte non-CJK insertions inside a CJK run (e.g. `東京駅~1` -> `東京x駅`).
-        for (i, run) in base_runs.iter().enumerate() {
-            let Run::Cjk(s) = run else { continue };
-            let mut pos = cjk_cluster_len(s);
-            while pos < s.len() {
-                let left = &s[..pos];
-                let right = &s[pos..];
-                for ins_len in 1..=usize::from(d) {
-                    let rem = d - ins_len as u8;
-                    let mut v = Vec::with_capacity(base_runs.len() + 2);
-                    v.extend(base_runs[..i].iter().cloned());
-                    v.push(Run::Cjk(left.to_owned()));
-                    v.push(Run::AnyNonCjk(ins_len));
-                    v.push(Run::Cjk(right.to_owned()));
-                    v.extend(base_runs[i + 1..].iter().cloned());
-                    push_variant(v, rem);
-                }
-                pos += cjk_cluster_len(&s[pos..]);
-            }
-        }
-
         let query_text = text_of(query);
-        let ticks = Ticks::new(self.clock);
-        let mut near_cache: NearCache = KeyedMap::default();
-        let mut wild_cache: KeyedMap<usize, Vec<String>> = KeyedMap::default();
-        let mut meant_cache: KeyedMap<Vec<String>, Option<Meant>> = KeyedMap::default();
-
-        let mut get_near = |tok: &str, lim: u8| -> Vec<(String, String, u8)> {
-            let key = (tok.to_owned(), lim);
-            if let Some(cached) = near_cache.get(&key) {
-                return cached.clone();
-            }
-            let res = surfaces_near_everywhere(
-                self.segments,
-                self.l0,
+        let precomputed = self.counted.and_then(|counted| {
+            counted
+                .stems
+                .fuzzy_compounds
+                .iter()
+                .find(|fc| {
+                    fc.term == term && fc.max_dist == max_dist && fc.field_mask == field_mask
+                })
+                .map(|fc| fc.parts.as_slice())
+        });
+        let owned_slots;
+        let part_slots: &[Vec<Vec<String>>] = if let Some(slots) = precomputed {
+            slots
+        } else {
+            let sources = [(self.segments, self.l0)];
+            owned_slots = compute_fuzzy_compound_slots(
+                &sources,
                 self.analyzer,
-                tok,
-                lim,
-                field_mask,
                 self.clock,
+                term,
+                max_dist,
+                field_mask,
+                &query_text,
             );
-            near_cache.insert(key, res.clone());
-            res
+            &owned_slots
         };
+        if part_slots.is_empty() {
+            return Plan::Nothing;
+        }
 
-        let mut get_wild = |len: usize| -> Vec<String> {
-            if let Some(cached) = wild_cache.get(&len) {
+        let mut meant_cache: KeyedMap<Vec<String>, Option<Meant>> = KeyedMap::default();
+        let mut get_meant = |stems: &[String]| -> Option<Meant> {
+            if let Some(cached) = meant_cache.get(stems) {
                 return cached.clone();
             }
-            let res = non_cjk_stems_of_len_everywhere(
-                self.segments,
-                self.l0,
-                len,
-                field_mask,
-                self.clock,
-            );
-            wild_cache.insert(len, res.clone());
-            res
-        };
-
-        let mut get_meant = |stems: Vec<String>| -> Option<Meant> {
-            let mut key = stems;
-            key.sort_unstable();
-            key.dedup();
-            if let Some(cached) = meant_cache.get(&key) {
-                return cached.clone();
-            }
+            let key = stems.to_vec();
             let built = self.meant_from_stems(key.clone());
             meant_cache.insert(key, built.clone());
             built
         };
 
-        // Emit parts ordered by total edit cost (distance 0 exact chain first).
-        let mut seen_parts: KeyedSet<Vec<Vec<String>>> = KeyedSet::default();
-        let mut parts: Vec<Plan> = Vec::new();
-
-        for (runs, rem_d) in variants {
-            let k = runs.len();
-            // For each run, collect its `RunOption` choices grouped by exact edit cost `0..=rem_d`.
-            let mut per_run: Vec<Vec<Vec<RunOption>>> = Vec::with_capacity(k);
-            let mut possible = true;
-            for run in &runs {
-                let mut by_cost: Vec<Vec<RunOption>> = vec![Vec::new(); usize::from(rem_d) + 1];
-                match run {
-                    Run::NonCjk(s) => {
-                        let cands = get_near(s, rem_d);
-                        let mut min_dist: KeyedMap<String, u8> = KeyedMap::default();
-                        for (_, stem, dist) in cands {
-                            min_dist
-                                .entry(stem)
-                                .and_modify(|prev| *prev = (*prev).min(dist))
-                                .or_insert(dist);
-                        }
-                        let mut grouped: Vec<Vec<String>> =
-                            vec![Vec::new(); usize::from(rem_d) + 1];
-                        for (stem, dist) in min_dist {
-                            if usize::from(dist) < grouped.len() {
-                                grouped[usize::from(dist)].push(stem);
-                            }
-                        }
-                        for (cost, stems) in grouped.into_iter().enumerate() {
-                            if !stems.is_empty() {
-                                by_cost[cost].push(RunOption::One(stems));
-                            }
-                        }
-                    }
-                    Run::AnyNonCjk(len) => {
-                        let stems = get_wild(*len);
-                        if !stems.is_empty() {
-                            by_cost[0].push(RunOption::One(stems));
-                        }
-                    }
-                    Run::Cjk(s) => {
-                        let bgs: Vec<&str> = words(s).collect();
-                        if bgs.is_empty() {
-                            possible = false;
-                            break;
-                        }
-                        if bgs.len() == 1 {
-                            let need_bg = is_cjk_bigram(bgs[0]);
-                            let cands = get_near(bgs[0], rem_d);
-                            let mut min_dist: KeyedMap<String, u8> = KeyedMap::default();
-                            for (surf, stem, dist) in cands {
-                                let ok = if need_bg {
-                                    is_cjk_bigram(&surf)
-                                } else {
-                                    surf.chars().next().is_some_and(is_cjk_start)
-                                };
-                                if ok {
-                                    min_dist
-                                        .entry(stem)
-                                        .and_modify(|prev| *prev = (*prev).min(dist))
-                                        .or_insert(dist);
-                                }
-                            }
-                            let mut grouped: Vec<Vec<String>> =
-                                vec![Vec::new(); usize::from(rem_d) + 1];
-                            for (stem, dist) in min_dist {
-                                if usize::from(dist) < grouped.len() {
-                                    grouped[usize::from(dist)].push(stem);
-                                }
-                            }
-                            for (cost, stems) in grouped.into_iter().enumerate() {
-                                if !stems.is_empty() {
-                                    by_cost[cost].push(RunOption::One(stems));
-                                }
-                            }
-                        } else {
-                            // 3+ cluster CJK run: enumerate overlapping bigram chains with exact
-                            // `byte_edits_bounded` verification (exact chain first).
-                            let mut raw_slots: Vec<Vec<(String, String, u8)>> =
-                                Vec::with_capacity(bgs.len());
-                            let mut ok_all = true;
-                            for &bg in &bgs {
-                                let cands: Vec<(String, String, u8)> = get_near(bg, rem_d)
-                                    .into_iter()
-                                    .filter(|(surf, _, _)| is_cjk_bigram(surf))
-                                    .collect();
-                                if cands.is_empty() {
-                                    ok_all = false;
-                                    break;
-                                }
-                                raw_slots.push(cands);
-                            }
-                            if ok_all {
-                                let first_cands: Vec<(&str, &str, u8)> = raw_slots[0]
-                                    .iter()
-                                    .map(|(sf, st, dist)| (sf.as_str(), st.as_str(), *dist))
-                                    .collect();
-                                let mut by_first: Vec<FirstMap<'_>> =
-                                    Vec::with_capacity(bgs.len() - 1);
-                                for slot in &raw_slots[1..] {
-                                    let mut map: FirstMap<'_> = KeyedMap::default();
-                                    for (sf, st, dist) in slot {
-                                        let c1 = cjk_cluster_len(sf);
-                                        map.entry(&sf[..c1]).or_default().push((
-                                            sf.as_str(),
-                                            st.as_str(),
-                                            *dist,
-                                        ));
-                                    }
-                                    by_first.push(map);
-                                }
-                                let mut steps = 0usize;
-                                let mut path: Vec<&str> = Vec::with_capacity(bgs.len());
-                                let mut cand = String::with_capacity(s.len() + usize::from(rem_d));
-                                let mut chains: Vec<(u8, Vec<String>)> = Vec::new();
-                                cjk_chain_dfs(
-                                    0,
-                                    &first_cands,
-                                    &by_first,
-                                    s.as_bytes(),
-                                    rem_d,
-                                    &query_text,
-                                    &ticks,
-                                    &mut steps,
-                                    &mut path,
-                                    &mut cand,
-                                    &mut chains,
-                                );
-                                chains.sort_unstable_by(|a, b| {
-                                    a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1))
-                                });
-                                chains.dedup_by(|a, b| a.1 == b.1);
-                                for (cost, chain) in chains {
-                                    if usize::from(cost) < by_cost.len() {
-                                        by_cost[usize::from(cost)].push(RunOption::Chain(chain));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                if by_cost.iter().all(Vec::is_empty) {
-                    possible = false;
-                    break;
-                }
-                per_run.push(by_cost);
-            }
-            if !possible {
-                continue;
-            }
-
-            // Emit combinations for each total edit budget `0..=rem_d`.
-            let mut chosen: Vec<RunOption> = Vec::with_capacity(k);
-            let mut emit = |chosen: &[RunOption]| {
-                let mut slot_keys: Vec<Vec<String>> = Vec::new();
-                for opt in chosen {
-                    match opt {
-                        RunOption::One(stems) => {
-                            let mut s = stems.clone();
-                            s.sort_unstable();
-                            s.dedup();
-                            slot_keys.push(s);
-                        }
-                        RunOption::Chain(chain) => {
-                            for stem in chain {
-                                slot_keys.push(vec![stem.clone()]);
-                            }
-                        }
-                    }
-                }
-                if slot_keys.is_empty() || !seen_parts.insert(slot_keys.clone()) {
-                    return;
-                }
-                if slot_keys.len() == 1 {
-                    let Some(meant) = get_meant(slot_keys.pop().unwrap()) else {
-                        return;
-                    };
-                    if self.keep && scored {
-                        out.push(Shown {
-                            text: query_text.clone(),
-                            fields: field_mask,
-                            mark: Mark::Stems,
-                            words: Arc::clone(&meant.words),
-                            best: true,
-                        });
-                    }
-                    parts.push(Plan::Part(Part {
-                        segments: meant.segments,
-                        stems: meant.stems,
-                        idfs: meant.idfs,
-                        ..self.part(Look::Best, field_mask, scored)
-                    }));
-                    return;
-                }
-                let mut slots: Vec<Meant> = Vec::with_capacity(slot_keys.len());
-                for sk in slot_keys {
-                    let Some(meant) = get_meant(sk) else {
-                        return;
-                    };
-                    slots.push(meant);
-                }
-                let mut cjk_cont = vec![true; slots.len()];
-                cjk_cont[0] = false;
+        let mut parts: Vec<Plan> = Vec::with_capacity(part_slots.len());
+        for slot_keys in part_slots {
+            if slot_keys.len() == 1 {
+                let Some(meant) = get_meant(&slot_keys[0]) else {
+                    continue;
+                };
                 if self.keep && scored {
-                    let words = slots.iter().map(|s| Arc::clone(&s.words)).collect();
-                    let mark = Mark::Phrase { words, slop: 0, cjk_cont: cjk_cont.clone() };
                     out.push(Shown {
                         text: query_text.clone(),
                         fields: field_mask,
-                        mark,
-                        words: Arc::default(),
+                        mark: Mark::Stems,
+                        words: Arc::clone(&meant.words),
                         best: true,
                     });
                 }
                 parts.push(Plan::Part(Part {
-                    slots,
-                    cjk_cont,
-                    ..self.part(Look::CutPhrase { slop: 0 }, field_mask, scored)
+                    segments: meant.segments,
+                    stems: meant.stems,
+                    idfs: meant.idfs,
+                    ..self.part(Look::Best, field_mask, scored)
                 }));
-            };
-
-            for total_b in 0..=rem_d {
-                combine_runs(0, total_b, &per_run, &mut chosen, &mut emit);
+                continue;
             }
+            let mut slots: Vec<Meant> = Vec::with_capacity(slot_keys.len());
+            let mut all_present = true;
+            for sk in slot_keys {
+                let Some(meant) = get_meant(sk) else {
+                    all_present = false;
+                    break;
+                };
+                slots.push(meant);
+            }
+            if !all_present {
+                continue;
+            }
+            let mut cjk_cont = vec![true; slots.len()];
+            cjk_cont[0] = false;
+            if self.keep && scored {
+                let words = slots.iter().map(|s| Arc::clone(&s.words)).collect();
+                let mark = Mark::Phrase { words, slop: 0, cjk_cont: cjk_cont.clone() };
+                out.push(Shown {
+                    text: query_text.clone(),
+                    fields: field_mask,
+                    mark,
+                    words: Arc::default(),
+                    best: true,
+                });
+            }
+            parts.push(Plan::Part(Part {
+                slots,
+                cjk_cont,
+                ..self.part(Look::CutPhrase { slop: 0 }, field_mask, scored)
+            }));
         }
 
         if parts.is_empty() {

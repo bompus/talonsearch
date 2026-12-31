@@ -821,7 +821,8 @@ pub(super) fn demote_dead_prefer_exact_prefixes(
     ) -> bool {
         match query {
             QueryKind::Prefix { prefix, field_mask, highlight, prefer_exact: true } => {
-                let live = if is_cjk_compound(prefix) {
+                let compound = is_cjk_compound(prefix);
+                let live = if compound {
                     let low = lowercase(prefix);
                     schema.synonyms.has_compound_in_group(&low)
                         || crate::combined::split_mixed_prefix_tail(prefix).is_some_and(
@@ -837,7 +838,7 @@ pub(super) fn demote_dead_prefer_exact_prefixes(
                 } else {
                     *query = QueryKind::Terms {
                         terms: vec![std::mem::take(prefix)],
-                        require_all: false,
+                        require_all: compound,
                         field_mask: *field_mask,
                         highlight: *highlight,
                     };
