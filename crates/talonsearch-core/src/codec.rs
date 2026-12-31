@@ -361,7 +361,7 @@ pub fn pack_bm25f_tf(
     (q << 3) | (in_heading << 2) | (in_title << 1) | in_title_code
 }
 
-/// Compact Segment v2.1 varint-delta posting block header (~6–7 bytes for typical full blocks):
+/// Compact Segment v2.3 varint-delta posting block header (~6–7 bytes for typical full blocks):
 /// `varint(first_doc_delta)`, `varint(span)`, `varint((pos_len << 2) | pos_tag)`,
 /// `doc_bits: u8`, `tf_meta: u8`, `max_qtf_and_flags: u8`, plus tail-only `count_m1: u8`.
 #[derive(Debug, Default, Clone, Copy)]
@@ -1449,7 +1449,7 @@ pub(crate) fn prepare_checked_positions(
     prepare_block_positions(positions.raw(), pos_offset, pos_byte_len, doc_count, cache);
 }
 
-/// Parses Segment v2.1 position block metadata in O(1) for `all_single` blocks (or from adaptive
+/// Parses Segment v2.3 position block metadata in O(1) for `all_single` blocks (or from adaptive
 /// sparse/bitmap multiplicity otherwise), deferring PFOR chunk decoding until `extract_doc_positions`.
 pub fn prepare_block_positions(
     positions_mmap: &[u8],

@@ -299,6 +299,6 @@ The pre-built `.tsb` browser bundle is timed in [the browser comparison](compari
 
 ## Notes & limits
 
-- **Storage & execution details:** See [docs/architecture.md](architecture.md) for the `segment-v2.2` / `dict.zst` layout, disk breakdown, and memory architecture.
+- **Storage & execution details:** See [docs/architecture.md](architecture.md) for the `segment-v2.3` / `dict.zst` layout, disk breakdown, and memory architecture.
 - **Q3 ranking note:** TalonSearch's Q3 Boolean OR latency includes its default `3×` title-weighted proximity boost via exact title-first Block-Max WAND.
 - **Limits:** Synthetic English corpora do not replace domain-specific relevance testing. CJK text is matched as overlapping character bigrams, not split into words (28 Snowball stemmers are built in for other languages). Contiguous-range ACL pushdown depends on [the order on disk](fields.md#the-words): the customer, the first `filter`, and the first `number` or `date`. Other filters read the values of their field.
