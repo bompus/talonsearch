@@ -1,5 +1,6 @@
 use super::cursor::{push_top_k, PostingCursor, ScoredDoc, ScoredMeta, TopK};
 use super::profile::count_doc_block;
+use super::scorers::{ScoreWindow, SlotSet, WINDOW_LAST, WINDOW_STEPS};
 use crate::checked::Checked;
 use crate::clock::{in_pieces, Clock, Ticks, PIECE_STEPS};
 use crate::codec::{decode_block_docs, for_each_run, BLOCK_LEN};
@@ -12,7 +13,29 @@ use roaring::RoaringBitmap;
 use rustc_hash::FxHashMap;
 use std::borrow::Cow;
 use std::collections::BinaryHeap;
+use std::ops::ControlFlow;
 use std::sync::Arc;
+
+#[cfg(test)]
+thread_local! {
+    static COLLECTOR_HIGH_WATER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_collector_high_water() {
+    COLLECTOR_HIGH_WATER.set(0);
+}
+
+#[cfg(test)]
+pub(crate) fn collector_high_water() -> usize {
+    COLLECTOR_HIGH_WATER.get()
+}
+
+#[cfg(test)]
+#[inline]
+pub(super) fn note_collector_len(len: usize) {
+    COLLECTOR_HIGH_WATER.set(COLLECTOR_HIGH_WATER.get().max(len));
+}
 
 pub(super) fn doc_range(docs: std::ops::Range<u32>) -> RoaringBitmap {
     let mut all = RoaringBitmap::new();
@@ -521,6 +544,8 @@ fn build_built_in_bitmap_within<'a>(
 pub(super) struct DocCollector {
     dense: Vec<u8>,
     sparse: RoaringBitmap,
+    #[cfg(test)]
+    inserted: usize,
 }
 
 impl DocCollector {
@@ -529,31 +554,52 @@ impl DocCollector {
         let docs = seg.meta.doc_count as usize;
         let bytes =
             if expected.saturating_mul(64) >= docs as u64 { docs.div_ceil(64) * 8 } else { 0 };
-        Self { dense: vec![0; bytes], sparse: RoaringBitmap::new() }
+        Self {
+            dense: vec![0; bytes],
+            sparse: RoaringBitmap::new(),
+            #[cfg(test)]
+            inserted: 0,
+        }
     }
 
     /// Returns `true` when `doc` was not in the set yet.
     #[inline]
     pub(super) fn insert(&mut self, doc: u32) -> bool {
-        let Some(byte) = self.dense.get_mut((doc >> 3) as usize) else {
-            return self.sparse.insert(doc);
+        let new = if let Some(byte) = self.dense.get_mut((doc >> 3) as usize) {
+            let bit = 1u8 << (doc & 7);
+            let new = *byte & bit == 0;
+            *byte |= bit;
+            new
+        } else {
+            self.sparse.insert(doc)
         };
-        let bit = 1u8 << (doc & 7);
-        let new = *byte & bit == 0;
-        *byte |= bit;
+        #[cfg(test)]
+        if new {
+            self.inserted += 1;
+            note_collector_len(self.inserted);
+        }
         new
     }
 
     pub(super) fn into_bitmap(self) -> RoaringBitmap {
-        if self.dense.is_empty() {
-            return self.sparse;
-        }
-        RoaringBitmap::from_lsb0_bytes(0, &self.dense)
+        let bm = if self.dense.is_empty() {
+            self.sparse
+        } else {
+            RoaringBitmap::from_lsb0_bytes(0, &self.dense)
+        };
+        #[cfg(test)]
+        note_collector_len(bm.len() as usize);
+        bm
     }
 
     /// Adds docs in rising order. The bits of 64 neighbours are put together before they are written,
     /// because a write that waits for the one before it takes most of the time.
     fn insert_rising(&mut self, docs: &[u32]) {
+        #[cfg(test)]
+        {
+            self.inserted = self.inserted.saturating_add(docs.len());
+            note_collector_len(self.inserted);
+        }
         if self.dense.is_empty() {
             self.sparse.extend(docs);
             return;
@@ -576,6 +622,11 @@ impl DocCollector {
 
     /// Adds `len` docs from `first` on. Only for a dense set.
     fn insert_run(&mut self, first: u32, len: u32) {
+        #[cfg(test)]
+        {
+            self.inserted = self.inserted.saturating_add(len as usize);
+            note_collector_len(self.inserted);
+        }
         let (words, _) = self.dense.as_chunks_mut::<8>();
         let (mut at, end) = (first, first + len);
         while at < end {
@@ -670,6 +721,207 @@ pub(super) fn docs_with_any(
         docs -= tombstones.to_roaring().as_ref();
     }
     docs
+}
+
+/// Live docs matching any term in `metas` and passing the filter, stopping before buffering more
+/// than `max_matches` docs. Returns `Err(count)` (`count == max_matches + 1`) on overflow.
+#[expect(clippy::too_many_arguments, reason = "bounded companion to docs_with_any")]
+pub(super) fn docs_with_any_capped(
+    seg: &MmapSegment,
+    postings: &Checked,
+    bp: BitPacker4x,
+    metas: &[ScoredMeta],
+    filter_bm: Option<&RoaringBitmap>,
+    filter_range: Option<(u32, u32)>,
+    tombstones: &SegmentTombstones,
+    max_matches: u64,
+    ticks: &Ticks<'_>,
+) -> Result<RoaringBitmap, u64> {
+    if metas.is_empty() || seg.meta.doc_count == 0 {
+        return Ok(RoaringBitmap::new());
+    }
+    let (lo, hi) = filter_doc_bounds(filter_bm, filter_range)
+        .unwrap_or((0, seg.meta.doc_count.saturating_sub(1)));
+    let hi = hi.min(seg.meta.doc_count - 1);
+    if lo > hi {
+        return Ok(RoaringBitmap::new());
+    }
+    let has_tombstones = !tombstones.is_empty();
+    let mut out = RoaringBitmap::new();
+    let mut count = 0u64;
+
+    if let [sm] = metas {
+        if sm.meta.is_pulsed() {
+            let d = sm.meta.pulsed_doc();
+            if d >= lo
+                && d <= hi
+                && doc_passes_filter(d, filter_bm, filter_range, has_tombstones, tombstones)
+            {
+                count += 1;
+                if count > max_matches {
+                    return Err(count);
+                }
+                out.insert(d);
+                #[cfg(test)]
+                note_collector_len(out.len() as usize);
+            }
+            return Ok(out);
+        }
+        let mut docs_buf = [0u32; BLOCK_LEN];
+        let mut cursor = PostingCursor::new(postings, *sm);
+        if lo > 0 && !cursor.seek_block(lo) {
+            return Ok(out);
+        }
+        let mut block = 0usize;
+        loop {
+            ticks.turn(block);
+            block += 1;
+            let hdr = cursor.hdr;
+            if hdr.first_doc > hi {
+                break;
+            }
+            let skip_block = filter_bm
+                .is_some_and(|fbm| fbm.range_cardinality(hdr.first_doc..=hdr.last_doc) == 0);
+            if !skip_block {
+                let payload = &cursor.postings_slice[cursor.block_offset + hdr.header_bytes()..];
+                count_doc_block();
+                decode_block_docs(bp, &hdr, payload, &mut docs_buf);
+                let whole = hdr.first_doc >= lo && hdr.last_doc <= hi;
+                let mut docs = &docs_buf[..hdr.count()];
+                if !whole {
+                    let from = docs.partition_point(|&d| d < lo);
+                    docs = &docs[from..docs.partition_point(|&d| d <= hi)];
+                }
+                for &d in docs {
+                    if filter_bm.is_some_and(|fbm| !fbm.contains(d))
+                        || (has_tombstones && tombstones.contains(d))
+                    {
+                        continue;
+                    }
+                    count += 1;
+                    if count > max_matches {
+                        return Err(count);
+                    }
+                    out.insert(d);
+                    #[cfg(test)]
+                    note_collector_len(out.len() as usize);
+                }
+            }
+            if hdr.last_doc >= hi || !cursor.advance_block() {
+                break;
+            }
+        }
+        return Ok(out);
+    }
+
+    // Multi-term OR: sweep one `WINDOW` (4,096 docs) at a time with a 512-byte stack `SlotSet`,
+    // stopping before inserting more than `max_matches` docs into `out`.
+    if metas.len() <= 256 {
+        let mut cursors: Vec<PostingCursor<'_>> = metas
+            .iter()
+            .filter_map(|&sm| {
+                let mut c = PostingCursor::new(postings, sm);
+                if lo > 0 {
+                    c.advance_to(bp, lo);
+                }
+                (!c.exhausted && c.current_doc() <= hi).then_some(c)
+            })
+            .collect();
+        while let Some(base) =
+            ScoreWindow::next_base(cursors.iter().map(PostingCursor::current_doc), hi)
+        {
+            let last = hi.min(base + WINDOW_LAST);
+            ticks.tick(WINDOW_STEPS);
+            let mut seen = SlotSet::default();
+            for c in &mut cursors {
+                let mut d = c.current_doc();
+                while !c.exhausted && d <= last {
+                    if doc_passes_filter(d, filter_bm, filter_range, has_tombstones, tombstones) {
+                        seen.insert((d - base) as usize);
+                    }
+                    d = c.next_doc(bp);
+                }
+            }
+            if seen
+                .try_each(|slot| {
+                    count += 1;
+                    if count > max_matches {
+                        return ControlFlow::Break(());
+                    }
+                    out.insert(base + slot as u32);
+                    #[cfg(test)]
+                    note_collector_len(out.len() as usize);
+                    ControlFlow::Continue(())
+                })
+                .is_break()
+            {
+                return Err(count);
+            }
+        }
+        return Ok(out);
+    }
+
+    // Very wide OR (> 256 terms): keep only 4 bytes (`next_doc`) per term instead of holding all
+    // `PostingCursor`s open simultaneously.
+    let mut next_doc: Vec<u32> = metas
+        .iter()
+        .map(|sm| {
+            if sm.meta.is_pulsed() {
+                let d = sm.meta.pulsed_doc();
+                if d >= lo && d <= hi {
+                    d
+                } else {
+                    u32::MAX
+                }
+            } else {
+                lo
+            }
+        })
+        .collect();
+    while let Some(base) = ScoreWindow::next_base(next_doc.iter().copied(), hi) {
+        let last = hi.min(base + WINDOW_LAST);
+        ticks.tick(WINDOW_STEPS);
+        let mut seen = SlotSet::default();
+        for (&sm, next) in metas.iter().zip(&mut next_doc) {
+            if *next > last {
+                continue;
+            }
+            ticks.tick(1);
+            if sm.meta.is_pulsed() {
+                let d = *next;
+                if doc_passes_filter(d, filter_bm, filter_range, has_tombstones, tombstones) {
+                    seen.insert((d - base) as usize);
+                }
+                *next = u32::MAX;
+                continue;
+            }
+            let mut c = PostingCursor::new(postings, sm);
+            let mut d = c.advance_to(bp, *next);
+            while !c.exhausted && d <= last {
+                if doc_passes_filter(d, filter_bm, filter_range, has_tombstones, tombstones) {
+                    seen.insert((d - base) as usize);
+                }
+                d = c.next_doc(bp);
+            }
+            *next = if c.exhausted || d > hi { u32::MAX } else { d };
+        }
+        if seen
+            .try_each(|slot| {
+                count += 1;
+                if count > max_matches {
+                    return ControlFlow::Break(());
+                }
+                out.insert(base + slot as u32);
+                #[cfg(test)]
+                note_collector_len(out.len() as usize);
+                ControlFlow::Continue(())
+            })
+            .is_break()
+        {
+            return Err(count);
+        }
+    }
+    Ok(out)
 }
 
 /// Builds a sparse bitmap containing ONLY documents matching any excluded stem (clipped to
@@ -1126,8 +1378,11 @@ mod tests {
     #[test]
     fn runs_and_lists_of_docs_set_the_same_bits() {
         for (first, len) in [(0, 128), (1, 63), (60, 8), (64, 64), (63, 1), (130, 126), (5, 200)] {
-            let empty =
-                || DocCollector { dense: vec![0; 256], sparse: RoaringBitmap::from([1_000]) };
+            let empty = || DocCollector {
+                dense: vec![0; 256],
+                sparse: RoaringBitmap::from([1_000]),
+                inserted: 0,
+            };
             let (mut run, mut list) = (empty(), empty());
             run.insert_run(first, len);
             list.insert_rising(&(first..first + len).collect::<Vec<_>>());
