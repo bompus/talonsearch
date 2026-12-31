@@ -254,6 +254,7 @@ fn a_search_of_own_fields_stopped_at_any_look_leaves_nothing_behind() {
             json!({ "filter": { "name": ["Name 4", "name 7", "Name 90"], "price": { "min": 5 } } }),
             json!({ "filter": { "tags": { "all": ["tag 7", "Tag 7"] }, "sizes": [1, 3, 5, 7, 9, 60] } }),
             json!({ "filter": { "color": { "not": ["red", "blue"] } }, "sort": "-id" }),
+            json!({ "filter": { "color": "blue", "any": [{ "tags": "tag 1" }, { "price": { "min": 5e9 } }, { "tags": { "not": "tag 5" } }] } }),
             json!({ "facets": ["color", "name", "tags", "price", "sizes"] }),
             json!({ "facets": ["color", { "field": "made", "every": "month" }], "filter": { "color": "red" } }),
             json!({ "facets": [{ "field": "price", "buckets": [10, 1e9] }, { "field": "sizes", "limit": 2 }] }),

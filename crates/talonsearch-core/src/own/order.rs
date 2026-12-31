@@ -789,7 +789,12 @@ impl<'a> SegmentOrder<'a> {
             };
             checks.push((column.column, check));
         }
-        let found = narrow_by(self.seg.meta.doc_count, checks, Some(docs.clone()), &self.ticks);
+        let found = narrow_by(
+            self.seg.meta.doc_count,
+            checks,
+            Some(std::borrow::Cow::Borrowed(docs)),
+            &self.ticks,
+        );
         if self.columns.iter().all(|column| column.column.ends.is_none()) {
             return found;
         }

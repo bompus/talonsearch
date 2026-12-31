@@ -712,5 +712,5 @@ pub(crate) fn having(
     filter: &OwnFilter,
     ticks: &Ticks<'_>,
 ) -> u64 {
-    narrow(seg, std::slice::from_ref(filter), Some(docs.clone()), ticks).len()
+    narrow(seg, std::slice::from_ref(filter), Some(std::borrow::Cow::Borrowed(docs)), ticks).len()
 }

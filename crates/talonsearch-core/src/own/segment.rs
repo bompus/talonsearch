@@ -8,6 +8,7 @@ use crate::clock::Ticks;
 use crate::column::BLOCK;
 use crate::segment::MmapSegment;
 use roaring::RoaringBitmap;
+use std::borrow::Cow;
 use std::ops::Range;
 
 /// One document by itself costs about as much as so many in a row of a column.
@@ -37,7 +38,7 @@ fn resolve<'a>(
 pub(crate) fn narrow(
     seg: &MmapSegment,
     filters: &[OwnFilter],
-    among: Option<RoaringBitmap>,
+    among: Option<Cow<'_, RoaringBitmap>>,
     ticks: &Ticks<'_>,
 ) -> RoaringBitmap {
     let docs = seg.meta.doc_count;
@@ -55,7 +56,7 @@ pub(crate) fn narrow(
 pub(super) fn narrow_by(
     docs: u32,
     mut checks: Vec<(OwnColumn<'_>, Check)>,
-    among: Option<RoaringBitmap>,
+    among: Option<Cow<'_, RoaringBitmap>>,
     ticks: &Ticks<'_>,
 ) -> RoaringBitmap {
     // The cheap ones first, and those that leave out before those that let through nearly all.
@@ -73,22 +74,35 @@ pub(super) fn narrow_by(
             (Some(first), Some(last)) => first..last + 1,
             _ => 0..0,
         });
-        left = Some(match left {
+        left = Some(Cow::Owned(match left {
             Some(left) if are_few(&left, &column, &span) => passing(&left, &column, &check, ticks),
-            Some(left) if check.is_exclusion() => left - with_any(&column, &check, span, ticks),
-            Some(left) => left & with(&column, &check, span, ticks),
+            Some(left) if check.is_exclusion() => {
+                let excl = with_any(&column, &check, span, ticks);
+                match left {
+                    Cow::Owned(bm) => bm - excl,
+                    Cow::Borrowed(bm) => bm - &excl,
+                }
+            }
+            Some(left) => match left {
+                Cow::Owned(bm) => bm & with(&column, &check, span, ticks),
+                Cow::Borrowed(bm) => {
+                    let mut hits = with(&column, &check, span, ticks);
+                    hits &= bm;
+                    hits
+                }
+            },
             None if check.is_exclusion() => {
                 let mut all = RoaringBitmap::new();
                 all.insert_range(span.clone());
                 all - with_any(&column, &check, span, ticks)
             }
             None => with(&column, &check, span, ticks),
-        });
-        if left.as_ref().is_some_and(RoaringBitmap::is_empty) {
+        }));
+        if left.as_ref().is_some_and(|bm| bm.is_empty()) {
             break;
         }
     }
-    let mut left = left.unwrap_or_default();
+    let mut left = left.map(Cow::into_owned).unwrap_or_default();
     // Searches read it faster so, and it is kept in memory.
     left.optimize();
     left
@@ -200,6 +214,16 @@ fn with_any(
 thread_local! {
     /// How often `in_ranges` looked through a column.
     static LOOKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_looks() {
+    LOOKS.set(0);
+}
+
+#[cfg(test)]
+pub(crate) fn looks() -> u32 {
+    LOOKS.get()
 }
 
 /// The documents with a value in one of the ranges, in `span` at least.

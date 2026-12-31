@@ -27,61 +27,157 @@ fn build_filter_bitmap<'a>(
     filter: &FilterSpec,
     ticks: &Ticks<'_>,
 ) -> Option<Cow<'a, RoaringBitmap>> {
-    let built_in = build_built_in_bitmap(seg, filter, ticks);
+    build_filter_bitmap_within(seg, filter, None, ticks)
+}
+
+/// Evaluates `filter` restricted to `scope` (or the whole segment when `scope` is `None`).
+///
+/// Returns `None` when `filter` matches every document in `scope`, or `Some(bm)` with `bm`
+/// containing the exact matching subset of `scope` (`bm ⊆ scope` when `scope` is `Some`).
+fn build_filter_bitmap_within<'a>(
+    seg: &'a MmapSegment,
+    filter: &FilterSpec,
+    scope: Option<&RoaringBitmap>,
+    ticks: &Ticks<'_>,
+) -> Option<Cow<'a, RoaringBitmap>> {
+    if scope.is_some_and(RoaringBitmap::is_empty) {
+        return Some(Cow::Owned(RoaringBitmap::new()));
+    }
+    let built_in = build_built_in_bitmap_within(seg, filter, scope, ticks);
+    if built_in.as_ref().is_some_and(|bm| bm.is_empty()) {
+        return built_in;
+    }
     let acc = if filter.own.is_empty() {
         built_in
     } else {
-        Some(Cow::Owned(own::segment::narrow(
-            seg,
-            &filter.own,
-            built_in.map(Cow::into_owned),
-            ticks,
-        )))
+        let among = built_in.or_else(|| scope.map(Cow::Borrowed));
+        Some(Cow::Owned(own::segment::narrow(seg, &filter.own, among, ticks)))
     };
+    if acc.as_ref().is_some_and(|bm| bm.is_empty()) {
+        return acc;
+    }
     if let Some(ref groups) = filter.any {
         if !groups.is_empty() {
-            return narrow_any_groups(seg, acc, groups, ticks);
+            return narrow_any_groups(seg, acc, scope, groups, ticks);
         }
     }
     acc
+}
+
+/// Reuses an already-cached flat branch resolution on unscoped OR queries without polluting the
+/// segment's bounded filter cache or holding any lock across evaluation.
+fn cached_unscoped_branch(seg: &MmapSegment, branch: &FilterSpec) -> Option<CachedFilter> {
+    if branch.is_empty() || branch.has_any() || branch.steps() > 16 {
+        return None;
+    }
+    seg.get_cached_filter(branch)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many `any` branches were evaluated by `narrow_any_groups`.
+    static BRANCH_EVALS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 #[inline(never)]
 fn narrow_any_groups<'a>(
     seg: &'a MmapSegment,
     mut acc: Option<Cow<'a, RoaringBitmap>>,
+    outer_scope: Option<&RoaringBitmap>,
     groups: &[Vec<FilterSpec>],
     ticks: &Ticks<'_>,
 ) -> Option<Cow<'a, RoaringBitmap>> {
-    if acc.as_ref().is_some_and(|bm| bm.is_empty()) {
-        return acc;
+    if acc.as_ref().is_some_and(|bm| bm.is_empty())
+        || outer_scope.is_some_and(RoaringBitmap::is_empty)
+    {
+        return Some(Cow::Owned(RoaringBitmap::new()));
     }
     for group in groups {
         let mut group_bm = RoaringBitmap::new();
         let mut matches_all = false;
-        for branch in group {
-            ticks.tick(1);
-            match build_filter_bitmap(seg, branch, ticks) {
-                None => {
-                    matches_all = true;
-                    break;
-                }
-                Some(bm) => {
-                    group_bm |= bm.as_ref();
+        if let Some(scope) = acc.as_deref().or(outer_scope) {
+            let last_idx = group.len().saturating_sub(1);
+            let mut remaining = Cow::Borrowed(scope);
+            for (idx, branch) in group.iter().enumerate() {
+                ticks.tick(1);
+                #[cfg(test)]
+                BRANCH_EVALS.set(BRANCH_EVALS.get() + 1);
+                match build_filter_bitmap_within(seg, branch, Some(remaining.as_ref()), ticks) {
+                    None => {
+                        matches_all = true;
+                        break;
+                    }
+                    Some(bm) if bm.is_empty() => {}
+                    Some(bm) => {
+                        if idx < last_idx {
+                            let rem = remaining.to_mut();
+                            *rem -= bm.as_ref();
+                            if rem.is_empty() {
+                                matches_all = true;
+                                break;
+                            }
+                        }
+                        if group_bm.is_empty() {
+                            group_bm = bm.into_owned();
+                        } else {
+                            group_bm |= bm.as_ref();
+                        }
+                    }
                 }
             }
-        }
-        if matches_all {
-            continue;
-        }
-        acc = match acc {
-            None => Some(Cow::Owned(group_bm)),
-            Some(existing) => {
-                let mut narrowed = existing.into_owned();
-                narrowed &= &group_bm;
-                Some(Cow::Owned(narrowed))
+            if matches_all {
+                continue;
             }
-        };
+            // Every branch result was evaluated within `scope`, so `group_bm ⊆ scope`.
+            acc = Some(Cow::Owned(group_bm));
+        } else {
+            for branch in group {
+                ticks.tick(1);
+                #[cfg(test)]
+                BRANCH_EVALS.set(BRANCH_EVALS.get() + 1);
+                if let Some(hit) = cached_unscoped_branch(seg, branch) {
+                    match hit {
+                        CachedFilter::Empty => {}
+                        CachedFilter::Range(lo, hi) => {
+                            if lo == 0 && hi.checked_add(1) == Some(seg.meta.doc_count) {
+                                matches_all = true;
+                                break;
+                            }
+                            group_bm.insert_range(lo..=hi);
+                        }
+                        CachedFilter::Bitmap(bm) => {
+                            group_bm |= bm.as_ref();
+                        }
+                        CachedFilter::Exclude(excl) => {
+                            let included = doc_range(0..seg.meta.doc_count) - excl.as_ref();
+                            if group_bm.is_empty() {
+                                group_bm = included;
+                            } else {
+                                group_bm |= included;
+                            }
+                        }
+                    }
+                    continue;
+                }
+                match build_filter_bitmap_within(seg, branch, None, ticks) {
+                    None => {
+                        matches_all = true;
+                        break;
+                    }
+                    Some(bm) => {
+                        if group_bm.is_empty() {
+                            group_bm = bm.into_owned();
+                        } else {
+                            group_bm |= bm.as_ref();
+                        }
+                    }
+                }
+            }
+            if matches_all {
+                continue;
+            }
+            acc = Some(Cow::Owned(group_bm));
+        }
         if acc.as_ref().is_some_and(|bm| bm.is_empty()) {
             return acc;
         }
@@ -90,12 +186,19 @@ fn narrow_any_groups<'a>(
 }
 
 #[inline(never)]
-fn id_inclusion_bitmap(seg: &MmapSegment, ids: &[u64], ticks: &Ticks<'_>) -> RoaringBitmap {
+fn id_inclusion_bitmap(
+    seg: &MmapSegment,
+    ids: &[u64],
+    scope: Option<&RoaringBitmap>,
+    ticks: &Ticks<'_>,
+) -> RoaringBitmap {
     let mut u = RoaringBitmap::new();
     for &ext_id in ids {
         ticks.tick(1);
         if let Some(doc) = seg.find_internal_id_by_ext_id(ext_id) {
-            u.insert(doc);
+            if scope.is_none_or(|s| s.contains(doc)) {
+                u.insert(doc);
+            }
         }
     }
     u
@@ -108,10 +211,16 @@ fn remove_excluded_ids(
     acc: &mut RoaringBitmap,
     ticks: &Ticks<'_>,
 ) {
+    if acc.is_empty() {
+        return;
+    }
     for &ext_id in ex_ids {
         ticks.tick(1);
         if let Some(doc) = seg.find_internal_id_by_ext_id(ext_id) {
             acc.remove(doc);
+            if acc.is_empty() {
+                return;
+            }
         }
     }
 }
@@ -131,10 +240,86 @@ fn insert_excluded_ids(
     }
 }
 
-/// Smallest-bitmap-first intersection of all conditions but those on own fields.
-fn build_built_in_bitmap<'a>(
+fn union_in_scope<K: Eq + std::hash::Hash>(
+    map: &KeyedMap<K, RoaringBitmap>,
+    keys: &[K],
+    scope: Option<&RoaringBitmap>,
+    ticks: &Ticks<'_>,
+) -> RoaringBitmap {
+    let mut u = RoaringBitmap::new();
+    for k in keys {
+        ticks.tick(1);
+        if let Some(bm) = map.get(k) {
+            if let Some(s) = scope {
+                if s.len() < bm.len() {
+                    u |= s & bm;
+                } else {
+                    u |= bm;
+                }
+            } else {
+                u |= bm;
+            }
+        }
+    }
+    u
+}
+
+/// Narrows `base` to documents whose year is in `ymin..=ymax`. Returns `base` unchanged (still
+/// `Cow::Borrowed` if passed borrowed) when every year in `rm.years` falls within the range.
+fn filter_years_within<'b>(
+    rm: &RoaringMaps,
+    ymin: u32,
+    ymax: u32,
+    base: Cow<'b, RoaringBitmap>,
+    ticks: &Ticks<'_>,
+) -> Cow<'b, RoaringBitmap> {
+    let mut inc_cnt = 0usize;
+    let mut exc_cnt = 0usize;
+    for &y in rm.years.keys() {
+        ticks.tick(1);
+        if y >= ymin && y <= ymax {
+            inc_cnt += 1;
+        } else {
+            exc_cnt += 1;
+        }
+    }
+    if inc_cnt == 0 {
+        return Cow::Owned(RoaringBitmap::new());
+    }
+    if exc_cnt == 0 {
+        return base;
+    }
+    if exc_cnt <= inc_cnt {
+        let mut acc = base.into_owned();
+        for (&y, bm) in &rm.years {
+            ticks.tick(1);
+            if y < ymin || y > ymax {
+                acc -= bm;
+                if acc.is_empty() {
+                    break;
+                }
+            }
+        }
+        Cow::Owned(acc)
+    } else {
+        let mut filtered = RoaringBitmap::new();
+        let base = base.as_ref();
+        for (&y, bm) in &rm.years {
+            ticks.tick(1);
+            if y >= ymin && y <= ymax {
+                filtered |= base & bm;
+            }
+        }
+        Cow::Owned(filtered)
+    }
+}
+
+/// Smallest-bitmap-first intersection of all conditions but those on own fields, optionally
+/// restricted to `scope`.
+fn build_built_in_bitmap_within<'a>(
     seg: &'a MmapSegment,
     filter: &FilterSpec,
+    scope: Option<&RoaringBitmap>,
     ticks: &Ticks<'_>,
 ) -> Option<Cow<'a, RoaringBitmap>> {
     if filter.has_only_own_local() {
@@ -143,13 +328,13 @@ fn build_built_in_bitmap<'a>(
     let mut borrowed: Vec<&'a RoaringBitmap> = Vec::with_capacity(4);
     let mut owned_conjuncts: Vec<RoaringBitmap> = Vec::new();
     if let Some(ids) = filter.id_filter.as_deref().and_then(|idf| idf.ids.as_ref()) {
-        let u = id_inclusion_bitmap(seg, ids, ticks);
+        let u = id_inclusion_bitmap(seg, ids, scope, ticks);
         if u.is_empty() {
             return Some(Cow::Owned(u));
         }
         owned_conjuncts.push(u);
     }
-    let rm = filter.needs_roaring().then(|| seg.roaring());
+    let rm = filter.needs_roaring_local().then(|| seg.roaring());
     if let Some(rm) = rm {
         if let Some(t) = filter.tenant_id {
             match rm.tenants.get(&t) {
@@ -158,13 +343,7 @@ fn build_built_in_bitmap<'a>(
             }
         }
         if let Some(ref ts) = filter.tenant_ids {
-            let mut u = RoaringBitmap::new();
-            for &t in ts {
-                ticks.tick(1);
-                if let Some(bm) = rm.tenants.get(&t) {
-                    u |= bm;
-                }
-            }
+            let u = union_in_scope(&rm.tenants, ts, scope, ticks);
             if u.is_empty() {
                 return Some(Cow::Owned(u));
             }
@@ -177,13 +356,7 @@ fn build_built_in_bitmap<'a>(
             }
         }
         if let Some(ref ss) = filter.statuses {
-            let mut u = RoaringBitmap::new();
-            for s in ss {
-                ticks.tick(1);
-                if let Some(bm) = rm.statuses.get(s) {
-                    u |= bm;
-                }
-            }
+            let u = union_in_scope(&rm.statuses, ss, scope, ticks);
             if u.is_empty() {
                 return Some(Cow::Owned(u));
             }
@@ -196,13 +369,7 @@ fn build_built_in_bitmap<'a>(
             }
         }
         if let Some(ref cs) = filter.categories {
-            let mut u = RoaringBitmap::new();
-            for c in cs {
-                ticks.tick(1);
-                if let Some(bm) = rm.categories.get(c) {
-                    u |= bm;
-                }
-            }
+            let u = union_in_scope(&rm.categories, cs, scope, ticks);
             if u.is_empty() {
                 return Some(Cow::Owned(u));
             }
@@ -232,21 +399,43 @@ fn build_built_in_bitmap<'a>(
         has_year = false;
     }
 
-    if !has_year && !has_exclusions && owned_conjuncts.is_empty() && borrowed.len() == 1 {
+    if scope.is_none()
+        && !has_year
+        && !has_exclusions
+        && owned_conjuncts.is_empty()
+        && borrowed.len() == 1
+    {
         return Some(Cow::Borrowed(borrowed[0]));
     }
 
     let mut acc = if !borrowed.is_empty() || !owned_conjuncts.is_empty() {
         crate::sort::unstable_by(&mut borrowed, |a, b| a.len().cmp(&b.len()));
         crate::sort::unstable_by(&mut owned_conjuncts, |a, b| a.len().cmp(&b.len()));
-        let mut a = if borrowed.is_empty() {
+        let mut a = if let Some(s) = scope {
+            if !borrowed.is_empty()
+                && (owned_conjuncts.is_empty() || borrowed[0].len() <= owned_conjuncts[0].len())
+            {
+                s & borrowed.remove(0)
+            } else {
+                let first = owned_conjuncts.remove(0);
+                if s.len() < first.len() {
+                    s & &first
+                } else {
+                    let mut first = first;
+                    first &= s;
+                    first
+                }
+            }
+        } else if borrowed.is_empty() {
             owned_conjuncts.remove(0)
         } else if owned_conjuncts.is_empty() || borrowed[0].len() <= owned_conjuncts[0].len() {
-            let first = borrowed.remove(0);
-            first.clone()
+            borrowed.remove(0).clone()
         } else {
             owned_conjuncts.remove(0)
         };
+        if a.is_empty() {
+            return Some(Cow::Owned(a));
+        }
         for bm in borrowed {
             a &= bm;
             if a.is_empty() {
@@ -261,53 +450,39 @@ fn build_built_in_bitmap<'a>(
         }
         a
     } else if has_year {
-        let mut a = RoaringBitmap::new();
-        if let Some(rm) = rm {
-            for (&y, bm) in &rm.years {
-                ticks.tick(1);
-                if y >= ymin && y <= ymax {
-                    a |= bm;
-                }
-            }
-        }
         has_year = false;
-        a
+        if let Some(rm) = rm {
+            if let Some(s) = scope {
+                match filter_years_within(rm, ymin, ymax, Cow::Borrowed(s), ticks) {
+                    Cow::Borrowed(_) if !has_exclusions => return None,
+                    Cow::Borrowed(_) => s.clone(),
+                    Cow::Owned(a) if a.is_empty() => return Some(Cow::Owned(a)),
+                    Cow::Owned(a) => a,
+                }
+            } else {
+                let mut a = RoaringBitmap::new();
+                for (&y, bm) in &rm.years {
+                    ticks.tick(1);
+                    if y >= ymin && y <= ymax {
+                        a |= bm;
+                    }
+                }
+                a
+            }
+        } else {
+            RoaringBitmap::new()
+        }
     } else if has_exclusions {
-        doc_range(0..seg.meta.doc_count)
+        scope.map_or_else(|| doc_range(0..seg.meta.doc_count), RoaringBitmap::clone)
     } else {
         return None;
     };
 
     if has_year {
         if let Some(rm) = rm {
-            let mut inc_cnt = 0usize;
-            let mut exc_cnt = 0usize;
-            for &y in rm.years.keys() {
-                ticks.tick(1);
-                if y >= ymin && y <= ymax {
-                    inc_cnt += 1;
-                } else {
-                    exc_cnt += 1;
-                }
-            }
-            if inc_cnt == 0 {
-                acc.clear();
-            } else if exc_cnt <= inc_cnt {
-                for (&y, bm) in &rm.years {
-                    ticks.tick(1);
-                    if y < ymin || y > ymax {
-                        acc -= bm;
-                    }
-                }
-            } else {
-                let mut filtered = RoaringBitmap::new();
-                for (&y, bm) in &rm.years {
-                    ticks.tick(1);
-                    if y >= ymin && y <= ymax {
-                        filtered |= &acc & bm;
-                    }
-                }
-                acc = filtered;
+            acc = filter_years_within(rm, ymin, ymax, Cow::Owned(acc), ticks).into_owned();
+            if acc.is_empty() {
+                return Some(Cow::Owned(acc));
             }
         }
     }
@@ -317,6 +492,9 @@ fn build_built_in_bitmap<'a>(
                 ticks.tick(1);
                 if let Some(bm) = rm.statuses.get(s) {
                     acc -= bm;
+                    if acc.is_empty() {
+                        return Some(Cow::Owned(acc));
+                    }
                 }
             }
         }
@@ -325,6 +503,9 @@ fn build_built_in_bitmap<'a>(
                 ticks.tick(1);
                 if let Some(bm) = rm.categories.get(c) {
                     acc -= bm;
+                    if acc.is_empty() {
+                        return Some(Cow::Owned(acc));
+                    }
                 }
             }
         }
@@ -983,5 +1164,639 @@ mod tests {
         );
         drop((seg, engine));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn materialize_bitmap(
+        seg: &MmapSegment,
+        res: Option<Cow<'_, RoaringBitmap>>,
+        scope: Option<&RoaringBitmap>,
+    ) -> RoaringBitmap {
+        match res {
+            Some(bm) => bm.into_owned(),
+            None => scope.map_or_else(|| doc_range(0..seg.meta.doc_count), RoaringBitmap::clone),
+        }
+    }
+
+    fn expected_ids(docs: &[crate::doc::DocInput], filter: &FilterSpec) -> Vec<u64> {
+        let mut out: Vec<u64> =
+            docs.iter().filter(|d| filter.matches_doc(d)).map(|d| d.id).collect();
+        out.sort_unstable();
+        out
+    }
+
+    fn bitmap_ext_ids(seg: &MmapSegment, bm: &RoaringBitmap) -> Vec<u64> {
+        let mut out: Vec<u64> = bm.iter().map(|d| seg.external_id(d)).collect();
+        out.sort_unstable();
+        out
+    }
+
+    fn assert_scoped_matches_unscoped(
+        seg: &MmapSegment,
+        docs: &[crate::doc::DocInput],
+        filter: &FilterSpec,
+        scopes: &[RoaringBitmap],
+        label: &str,
+    ) {
+        let clock = Clock::new(Some(0), None);
+        let ticks = Ticks::new(&clock);
+        let unscoped = materialize_bitmap(seg, build_filter_bitmap(seg, filter, &ticks), None);
+        assert_eq!(bitmap_ext_ids(seg, &unscoped), expected_ids(docs, filter), "unscoped {label}");
+        for (i, scope) in scopes.iter().enumerate() {
+            let scoped_res = build_filter_bitmap_within(seg, filter, Some(scope), &ticks);
+            if let Some(ref bm) = scoped_res {
+                assert!(bm.is_subset(scope), "scoped result not subset of scope[{i}] for {label}");
+            }
+            let scoped = materialize_bitmap(seg, scoped_res, Some(scope));
+            let expected = &unscoped & scope;
+            assert_eq!(scoped, expected, "scoped[{i}] mismatch for {label}");
+        }
+    }
+
+    #[test]
+    fn scoped_and_unscoped_builtin_or_filters_are_equivalent() {
+        let dir = std::env::temp_dir().join(format!("talon_or_builtin_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let engine = crate::TalonEngine::create_empty(&dir, crate::IndexSchema::default()).unwrap();
+        let statuses = ["active", "draft", "archived", "deleted"];
+        let categories = ["docs", "notes", "tickets", "reports"];
+        let docs: Vec<crate::doc::DocInput> = (0..400u64)
+            .map(|i| crate::doc::DocInput {
+                id: 1000 + i,
+                tenant_id: (1 + i / 20) as u32,
+                status: statuses[(i % 4) as usize].to_owned(),
+                category: categories[((i / 3) % 4) as usize].to_owned(),
+                year: 2015 + (i % 10) as u32,
+                title: format!("doc {i}"),
+                ..crate::doc::DocInput::default()
+            })
+            .collect();
+        engine.upsert(docs.clone()).unwrap();
+        engine.compact(1).unwrap();
+        let snap = engine.snap.load_full();
+        let seg = &snap.segments[0];
+
+        let mut small_scope = RoaringBitmap::new();
+        for d in [0, 5, 19, 20, 21, 77, 199, 399] {
+            small_scope.insert(d);
+        }
+        let mut wide_scope = RoaringBitmap::new();
+        wide_scope.insert_range(50..350);
+        let scopes =
+            [RoaringBitmap::new(), small_scope, wide_scope, doc_range(0..seg.meta.doc_count)];
+
+        let with_any = |mut base: FilterSpec, groups: Vec<Vec<FilterSpec>>| {
+            base.extend_any_groups(groups);
+            base
+        };
+
+        let mut id_only = FilterSpec::default();
+        id_only.id_filter_mut().ids = Some(vec![1000, 1005, 1019, 1020, 1399, 999_999]);
+        let mut id_empty = FilterSpec::default();
+        id_empty.id_filter_mut().ids = Some(Vec::new());
+        let mut excl_ids = FilterSpec::default();
+        excl_ids.id_filter_mut().exclude_ids = Some(vec![1000, 1001, 1005, 1019, 1020]);
+        let mut ids_and_excl = FilterSpec::default();
+        ids_and_excl.id_filter_mut().ids = Some(vec![1000, 1001, 1002, 1005, 1020]);
+        ids_and_excl.id_filter_mut().exclude_ids = Some(vec![1001, 1005]);
+
+        let cases: Vec<(&str, FilterSpec)> = vec![
+            // Exclusion-only branches under selective tenant
+            (
+                "excl_only_branches",
+                with_any(
+                    FilterSpec { tenant_id: Some(1), ..FilterSpec::default() },
+                    vec![vec![
+                        FilterSpec {
+                            exclude_statuses: Some(vec!["deleted".into(), "archived".into()]),
+                            ..FilterSpec::default()
+                        },
+                        FilterSpec {
+                            exclude_categories: Some(vec!["docs".into(), "notes".into()]),
+                            ..FilterSpec::default()
+                        },
+                        excl_ids.clone(),
+                    ]],
+                ),
+            ),
+            // Empty exclusion vecs & match-all branches
+            (
+                "match_all_branch_default",
+                with_any(
+                    FilterSpec { tenant_id: Some(2), ..FilterSpec::default() },
+                    vec![vec![
+                        FilterSpec { status: Some("draft".into()), ..FilterSpec::default() },
+                        FilterSpec::default(),
+                        FilterSpec { status: Some("active".into()), ..FilterSpec::default() },
+                    ]],
+                ),
+            ),
+            (
+                "empty_exclusion_vec_match_all",
+                with_any(
+                    FilterSpec { tenant_id: Some(2), ..FilterSpec::default() },
+                    vec![vec![FilterSpec {
+                        exclude_statuses: Some(Vec::new()),
+                        ..FilterSpec::default()
+                    }]],
+                ),
+            ),
+            // Year ranges: narrow (inc < exc), wide (exc <= inc), single year, out of range, inverted, all-years
+            (
+                "year_ranges_mixed",
+                with_any(
+                    FilterSpec { tenant_id: Some(3), ..FilterSpec::default() },
+                    vec![vec![
+                        FilterSpec {
+                            year_min: Some(2016),
+                            year_max: Some(2017),
+                            ..FilterSpec::default()
+                        },
+                        FilterSpec {
+                            year_min: Some(2022),
+                            year_max: Some(2022),
+                            ..FilterSpec::default()
+                        },
+                        FilterSpec {
+                            year_min: Some(2099),
+                            year_max: Some(2100),
+                            ..FilterSpec::default()
+                        },
+                        FilterSpec {
+                            year_min: Some(2025),
+                            year_max: Some(2010),
+                            ..FilterSpec::default()
+                        },
+                    ]],
+                ),
+            ),
+            (
+                "year_wide_exc_le_inc_and_all_years",
+                with_any(
+                    FilterSpec { tenant_id: Some(4), ..FilterSpec::default() },
+                    vec![
+                        vec![FilterSpec {
+                            year_min: Some(2016),
+                            year_max: Some(2024),
+                            exclude_statuses: Some(vec!["deleted".into()]),
+                            ..FilterSpec::default()
+                        }],
+                        vec![
+                            FilterSpec {
+                                year_min: Some(2000),
+                                year_max: Some(2099),
+                                ..FilterSpec::default()
+                            },
+                            FilterSpec { status: Some("active".into()), ..FilterSpec::default() },
+                        ],
+                    ],
+                ),
+            ),
+            (
+                "year_all_with_exclusion",
+                with_any(
+                    FilterSpec { tenant_id: Some(4), ..FilterSpec::default() },
+                    vec![vec![FilterSpec {
+                        year_min: Some(2000),
+                        year_max: Some(2099),
+                        exclude_categories: Some(vec!["reports".into()]),
+                        ..FilterSpec::default()
+                    }]],
+                ),
+            ),
+            // Multi-value unions (statuses, categories, tenant_ids) + ID filters
+            (
+                "multi_value_and_ids",
+                with_any(
+                    FilterSpec { tenant_ids: Some(vec![1, 2, 3]), ..FilterSpec::default() },
+                    vec![
+                        vec![
+                            FilterSpec {
+                                statuses: Some(vec!["active".into(), "draft".into()]),
+                                categories: Some(vec!["docs".into(), "reports".into()]),
+                                ..FilterSpec::default()
+                            },
+                            id_only.clone(),
+                            id_empty.clone(),
+                            ids_and_excl.clone(),
+                        ],
+                        vec![
+                            FilterSpec {
+                                exclude_statuses: Some(vec!["deleted".into()]),
+                                ..FilterSpec::default()
+                            },
+                            FilterSpec { year_min: Some(2020), ..FilterSpec::default() },
+                        ],
+                    ],
+                ),
+            ),
+            // 3-level nested any/all with a branch carrying no local predicates
+            (
+                "nested_three_levels",
+                with_any(
+                    FilterSpec { tenant_id: Some(1), ..FilterSpec::default() },
+                    vec![vec![
+                        with_any(
+                            FilterSpec::default(),
+                            vec![vec![
+                                FilterSpec {
+                                    status: Some("active".into()),
+                                    ..FilterSpec::default()
+                                },
+                                with_any(
+                                    FilterSpec::default(),
+                                    vec![vec![
+                                        FilterSpec {
+                                            category: Some("tickets".into()),
+                                            year_min: Some(2018),
+                                            ..FilterSpec::default()
+                                        },
+                                        excl_ids.clone(),
+                                    ]],
+                                ),
+                            ]],
+                        ),
+                        FilterSpec { status: Some("archived".into()), ..FilterSpec::default() },
+                    ]],
+                ),
+            ),
+            // Empty outer acc & empty any group
+            (
+                "empty_outer_tenant",
+                with_any(
+                    FilterSpec { tenant_id: Some(999_999), ..FilterSpec::default() },
+                    vec![vec![
+                        FilterSpec { status: Some("active".into()), ..FilterSpec::default() },
+                        FilterSpec::default(),
+                    ]],
+                ),
+            ),
+            (
+                "empty_any_group",
+                with_any(
+                    FilterSpec { tenant_id: Some(1), ..FilterSpec::default() },
+                    vec![Vec::new()],
+                ),
+            ),
+            // Unscoped group 1 narrows acc for group 2
+            (
+                "unscoped_group1_scopes_group2",
+                with_any(
+                    FilterSpec::default(),
+                    vec![
+                        vec![FilterSpec { tenant_id: Some(5), ..FilterSpec::default() }],
+                        vec![
+                            FilterSpec {
+                                exclude_statuses: Some(vec!["deleted".into(), "archived".into()]),
+                                ..FilterSpec::default()
+                            },
+                            FilterSpec { year_min: Some(2023), ..FilterSpec::default() },
+                        ],
+                    ],
+                ),
+            ),
+        ];
+
+        for (label, filter) in &cases {
+            assert_scoped_matches_unscoped(seg, &docs, filter, &scopes, label);
+        }
+
+        drop((snap, engine));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scoped_and_unscoped_own_field_or_filters_are_equivalent() {
+        let dir = std::env::temp_dir().join(format!("talon_or_own_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let schema: crate::IndexSchema = serde_json::from_value(serde_json::json!({
+            "fields": {
+                "id": "id",
+                "shop": "customer",
+                "title": "title",
+                "kind": "filter",
+                "tags": "filter",
+                "score": "number",
+                "published": "date"
+            }
+        }))
+        .unwrap();
+        let engine = crate::TalonEngine::create_empty(&dir, schema).unwrap();
+        let kinds = ["public", "draft", "internal", "archived"];
+        let raw_docs: Vec<serde_json::Value> = (0..300u64)
+            .map(|i| {
+                let mut v = serde_json::json!({
+                    "id": i + 1,
+                    "shop": 1 + i / 25,
+                    "title": "handbook",
+                    "kind": kinds[(i % 4) as usize],
+                    "tags": [format!("t{}", i % 7), format!("g{}", i % 5)],
+                    "score": (i * 13) % 100
+                });
+                if i % 3 != 0 {
+                    v["published"] =
+                        serde_json::json!(format!("{}-0{}-10", 2020 + (i % 6), 1 + (i % 9)));
+                }
+                v
+            })
+            .collect();
+        let docs = engine.mapper().docs_from_value(raw_docs.into()).unwrap();
+        engine.upsert(docs.clone()).unwrap();
+        engine.compact(1).unwrap();
+        let snap = engine.snap.load_full();
+        let seg = &snap.segments[0];
+
+        let mut small_scope = RoaringBitmap::new();
+        for d in [0, 1, 2, 10, 24, 25, 100, 299] {
+            small_scope.insert(d);
+        }
+        let scopes = [RoaringBitmap::new(), small_scope, doc_range(0..seg.meta.doc_count)];
+
+        let read = |val: serde_json::Value| engine.mapper().read_filter(val).unwrap();
+        let cases: Vec<(&str, FilterSpec)> = vec![
+            (
+                "own_mixed_types_and_exclusions",
+                read(serde_json::json!({
+                    "shop": 1,
+                    "any": [
+                        { "kind": "public", "score": { "min": 40 } },
+                        { "tags": { "all": ["t1", "g1"] } },
+                        { "published": { "exists": false } },
+                        { "kind": { "not": ["archived", "draft"] }, "published": { "max": "2023-01-01" } }
+                    ]
+                })),
+            ),
+            (
+                "own_nested_all_any",
+                read(serde_json::json!({
+                    "shop": 2,
+                    "all": [
+                        { "any": [{ "kind": "public" }, { "kind": "draft", "score": { "max": 50 } }] },
+                        { "any": [{ "published": { "exists": false } }, { "published": { "min": "2023-01-01" } }] }
+                    ]
+                })),
+            ),
+            (
+                "own_branch1_covers_all_of_shop",
+                read(serde_json::json!({
+                    "shop": 3,
+                    "any": [
+                        { "score": { "min": 0 } },
+                        { "kind": "draft" },
+                        { "published": { "exists": false } }
+                    ]
+                })),
+            ),
+            (
+                "own_two_branches_partition_shop",
+                read(serde_json::json!({
+                    "shop": 4,
+                    "any": [
+                        { "score": { "max": 49 } },
+                        { "score": { "min": 50 } },
+                        { "tags": "t0" }
+                    ]
+                })),
+            ),
+            (
+                "own_outer_and_inner_exclusions",
+                read(serde_json::json!({
+                    "shop": 5,
+                    "kind": { "not": "archived" },
+                    "any": [
+                        { "tags": { "not": "t0" } },
+                        { "published": { "min": "2024-01-01" } }
+                    ]
+                })),
+            ),
+        ];
+
+        for (label, filter) in &cases {
+            assert_scoped_matches_unscoped(seg, &docs, filter, &scopes, label);
+        }
+
+        drop((snap, engine));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scoped_or_short_circuits_and_avoids_full_own_scans() {
+        let dir =
+            std::env::temp_dir().join(format!("talon_or_shortcircuit_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let schema: crate::IndexSchema = serde_json::from_value(serde_json::json!({
+            "fields": {
+                "id": "id",
+                "shop": "customer",
+                "title": "title",
+                "n": "number",
+                "tag": "filter"
+            }
+        }))
+        .unwrap();
+        let engine = crate::TalonEngine::create_empty(&dir, schema).unwrap();
+        let raw_docs: Vec<serde_json::Value> = (0..5_000u64)
+            .map(|i| {
+                serde_json::json!({
+                    "id": i + 1,
+                    "shop": 1 + i / 20,
+                    "title": "x",
+                    "n": i % 100,
+                    "tag": if i % 2 == 0 { "even" } else { "odd" }
+                })
+            })
+            .collect();
+        let docs = engine.mapper().docs_from_value(raw_docs.into()).unwrap();
+        engine.upsert(docs.clone()).unwrap();
+        engine.compact(1).unwrap();
+        let snap = engine.snap.load_full();
+        let seg = &snap.segments[0];
+        let clock = Clock::new(Some(0), None);
+        let ticks = Ticks::new(&clock);
+
+        // 1. Branch 1 covers 100% of shop=1 (20 docs): branches 2 and 3 must not run, and own::segment
+        //    takes the doc-by-doc `are_few` path with 0 full-column scans.
+        let cover_one = engine
+            .mapper()
+            .read_filter(serde_json::json!({
+                "shop": 1,
+                "any": [
+                    { "n": { "min": 0 } },
+                    { "n": { "min": 50 } },
+                    { "tag": "odd" }
+                ]
+            }))
+            .unwrap();
+        BRANCH_EVALS.set(0);
+        own::segment::reset_looks();
+        let bm = materialize_bitmap(seg, build_filter_bitmap(seg, &cover_one, &ticks), None);
+        assert_eq!(bitmap_ext_ids(seg, &bm), expected_ids(&docs, &cover_one));
+        assert_eq!(BRANCH_EVALS.get(), 1, "should short-circuit after branch 1 covers 100%");
+        assert_eq!(own::segment::looks(), 0, "should not scan whole own column on 20-doc scope");
+
+        // 2. Branch 1 + Branch 2 together cover 100% of shop=1: branch 3 must not run.
+        let cover_two = engine
+            .mapper()
+            .read_filter(serde_json::json!({
+                "shop": 1,
+                "any": [
+                    { "tag": "even" },
+                    { "tag": "odd" },
+                    { "n": { "min": 10, "max": 90 } }
+                ]
+            }))
+            .unwrap();
+        BRANCH_EVALS.set(0);
+        own::segment::reset_looks();
+        let bm = materialize_bitmap(seg, build_filter_bitmap(seg, &cover_two, &ticks), None);
+        assert_eq!(bitmap_ext_ids(seg, &bm), expected_ids(&docs, &cover_two));
+        assert_eq!(BRANCH_EVALS.get(), 2, "should short-circuit after branch 2 finishes remaining");
+        assert_eq!(own::segment::looks(), 0, "should not scan whole own column on 20-doc scope");
+
+        // 3. Empty outer acc (missing shop): zero branches evaluated.
+        let empty_outer = engine
+            .mapper()
+            .read_filter(serde_json::json!({
+                "shop": 999_999,
+                "any": [{ "n": { "min": 0 } }, { "tag": "even" }]
+            }))
+            .unwrap();
+        BRANCH_EVALS.set(0);
+        own::segment::reset_looks();
+        let bm = materialize_bitmap(seg, build_filter_bitmap(seg, &empty_outer, &ticks), None);
+        assert!(bm.is_empty());
+        assert_eq!(BRANCH_EVALS.get(), 0, "should skip all branches when outer acc is empty");
+        assert_eq!(own::segment::looks(), 0);
+
+        // 4. Match-all branch (`FilterSpec::default()`) short-circuits remaining branches.
+        let mut match_all_branch = FilterSpec { tenant_id: Some(1), ..FilterSpec::default() };
+        match_all_branch.push_any_group(vec![
+            FilterSpec::default(),
+            engine.mapper().read_filter(serde_json::json!({ "n": { "min": 10 } })).unwrap(),
+        ]);
+        BRANCH_EVALS.set(0);
+        let bm = materialize_bitmap(seg, build_filter_bitmap(seg, &match_all_branch, &ticks), None);
+        assert_eq!(bitmap_ext_ids(seg, &bm), expected_ids(&docs, &match_all_branch));
+        assert_eq!(BRANCH_EVALS.get(), 1);
+
+        drop((snap, engine));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unscoped_or_reuses_cached_flat_branches() {
+        let dir = std::env::temp_dir().join(format!("talon_or_cache_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let schema: crate::IndexSchema = serde_json::from_value(serde_json::json!({
+            "fields": {
+                "id": "id",
+                "shop": "customer",
+                "title": "title",
+                "n": "number",
+                "tag": "filter"
+            }
+        }))
+        .unwrap();
+        let engine = crate::TalonEngine::create_empty(&dir, schema).unwrap();
+        let raw_docs: Vec<serde_json::Value> = (0..1_000u64)
+            .map(|i| {
+                serde_json::json!({
+                    "id": i + 1,
+                    "shop": 1 + i / 200,
+                    "title": "x",
+                    "n": i % 50,
+                    "tag": if i % 4 == 0 { "rare" } else { "common" }
+                })
+            })
+            .collect();
+        let docs = engine.mapper().docs_from_value(raw_docs.into()).unwrap();
+        engine.upsert(docs.clone()).unwrap();
+        engine.compact(1).unwrap();
+        let snap = engine.snap.load_full();
+        let seg = &snap.segments[0];
+        let clock = Clock::new(Some(0), None);
+        let ticks = Ticks::new(&clock);
+
+        let b_empty = engine.mapper().read_filter(serde_json::json!({ "n": 999 })).unwrap();
+        let b_range = engine.mapper().read_filter(serde_json::json!({ "shop": 1 })).unwrap();
+        let b_bitmap =
+            engine.mapper().read_filter(serde_json::json!({ "n": { "min": 40 } })).unwrap();
+        let b_excl =
+            engine.mapper().read_filter(serde_json::json!({ "tag": { "not": "common" } })).unwrap();
+        let b_all = engine.mapper().read_filter(serde_json::json!({ "n": { "min": 0 } })).unwrap();
+
+        // Warm segment filter cache with all CachedFilter variants.
+        assert!(matches!(resolve_filter_cached(seg, &b_empty, &ticks), Some(CachedFilter::Empty)));
+        assert!(matches!(
+            resolve_filter_cached(seg, &b_range, &ticks),
+            Some(CachedFilter::Range(_, _))
+        ));
+        assert!(matches!(
+            resolve_filter_cached(seg, &b_bitmap, &ticks),
+            Some(CachedFilter::Bitmap(_))
+        ));
+        assert!(matches!(
+            resolve_filter_cached(seg, &b_excl, &ticks),
+            Some(CachedFilter::Exclude(_))
+        ));
+        assert!(matches!(
+            resolve_filter_cached(seg, &b_all, &ticks),
+            Some(CachedFilter::Range(0, 999))
+        ));
+
+        // Unscoped OR using cached Empty + Range + Bitmap + Exclude must match `matches_doc` with 0 scans.
+        let mut or_cached = FilterSpec::default();
+        or_cached.push_any_group(vec![b_empty.clone(), b_range.clone(), b_bitmap.clone(), b_excl]);
+        own::segment::reset_looks();
+        let bm = materialize_bitmap(seg, build_filter_bitmap(seg, &or_cached, &ticks), None);
+        assert_eq!(bitmap_ext_ids(seg, &bm), expected_ids(&docs, &or_cached));
+        assert_eq!(own::segment::looks(), 0, "cached branches should not rescan own columns");
+
+        // Unscoped OR with full-segment cached Range short-circuits immediately.
+        let mut or_full = FilterSpec::default();
+        or_full.push_any_group(vec![b_all, b_bitmap]);
+        BRANCH_EVALS.set(0);
+        own::segment::reset_looks();
+        let res = build_filter_bitmap(seg, &or_full, &ticks);
+        assert!(res.is_none(), "full-segment cached Range should resolve as match-all");
+        assert_eq!(BRANCH_EVALS.get(), 1);
+        assert_eq!(own::segment::looks(), 0);
+
+        drop((snap, engine));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scoped_or_respects_expired_deadline() {
+        let dir = std::env::temp_dir().join(format!("talon_or_deadline_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let schema: crate::IndexSchema = serde_json::from_value(serde_json::json!({
+            "fields": { "id": "id", "shop": "customer", "title": "title", "n": "number" }
+        }))
+        .unwrap();
+        let engine = crate::TalonEngine::create_empty(&dir, schema).unwrap();
+        let raw_docs: Vec<serde_json::Value> = (0..100u64)
+            .map(|i| serde_json::json!({ "id": i + 1, "shop": 1, "title": "handbook", "n": i }))
+            .collect();
+        let docs = engine.mapper().docs_from_value(raw_docs.into()).unwrap();
+        engine.upsert(docs).unwrap();
+        engine.compact(1).unwrap();
+
+        let deadline = crate::Deadline::after(1);
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let body: crate::SearchBody = serde_json::from_value(serde_json::json!({
+            "q": "handbook",
+            "filter": {
+                "shop": 1,
+                "any": [{ "n": { "min": 10 } }, { "n": { "max": 5 } }]
+            }
+        }))
+        .unwrap();
+        let mut req = body.into_search_request(engine.mapper()).unwrap();
+        req.deadline = Some(deadline);
+        let err = engine.search(&req).unwrap_err();
+        assert!(crate::is_search_timeout(&err), "expected timeout, got: {err}");
+
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
