@@ -82,9 +82,6 @@ fn invalid_data(msg: impl Into<String>) -> io::Error {
 /// index rather than a standalone public index.
 #[cfg(not(target_family = "wasm"))]
 pub fn is_private_companion_dir(dir: &Path) -> bool {
-    if dir.as_os_str().is_empty() {
-        return false;
-    }
     if dir.join(crate::PRIVATE_SYNC_FILE).exists() || dir.join("primary.sync.tmp").exists() {
         return true;
     }
@@ -93,7 +90,11 @@ pub fn is_private_companion_dir(dir: &Path) -> bool {
     {
         return true;
     }
-    let abs = std::path::absolute(dir).ok();
+    let abs = if dir.as_os_str().is_empty() {
+        std::env::current_dir().ok()
+    } else {
+        std::path::absolute(dir).ok()
+    };
     let check = abs.as_deref().unwrap_or(dir);
     if check.file_name().and_then(|n| n.to_str()) == Some("private") {
         if let Some(parent) = check.parent() {
@@ -110,6 +111,17 @@ pub fn is_private_companion_dir(dir: &Path) -> bool {
 #[cfg(target_family = "wasm")]
 pub fn is_private_companion_dir(_dir: &Path) -> bool {
     false
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn require_non_empty_source_dir(dir: &Path) -> io::Result<()> {
+    if dir.as_os_str().is_empty() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "source index directory path must not be empty",
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -141,6 +153,7 @@ fn reject_private(
 
 #[cfg(not(target_family = "wasm"))]
 fn reject_private_dir(index_dir: &Path) -> io::Result<()> {
+    require_non_empty_source_dir(index_dir)?;
     if is_private_companion_dir(index_dir) {
         return Err(io::Error::new(
             ErrorKind::InvalidInput,
@@ -383,7 +396,8 @@ fn write_new_bundle_file(
     let parent_canon = fs::canonicalize(dest_parent)?;
     let final_dest = parent_canon.join(file_name);
 
-    if let Some(src) = source_dir.filter(|s| !s.as_os_str().is_empty()) {
+    if let Some(src) = source_dir {
+        require_non_empty_source_dir(src)?;
         let source_canon = fs::canonicalize(src)?;
         let inside_source = parent_canon.starts_with(&source_canon)
             || (fs::symlink_metadata(&final_dest).is_ok_and(|m| m.file_type().is_symlink())
@@ -464,7 +478,8 @@ impl EngineCore {
     /// Does not mutate the index; works on both read-write and read-only handles.
     #[cfg(not(target_family = "wasm"))]
     pub fn write_bundle(&self, out: &mut impl Write) -> io::Result<BundleStats> {
-        reject_private(&self.schema, Some(&self.root_dir), self.private_companion)?;
+        let source_dir = (!self.root_dir.as_os_str().is_empty()).then_some(self.root_dir.as_path());
+        reject_private(&self.schema, source_dir, self.private_companion)?;
         crate::checked::whole(|| {
             self.maybe_refresh_reader()?;
             let snap = self.snap.load();
@@ -499,8 +514,8 @@ impl EngineCore {
     /// exclusively so an existing file is never overwritten or truncated.
     #[cfg(not(target_family = "wasm"))]
     pub fn write_bundle_file(&self, path: &Path) -> io::Result<BundleStats> {
-        reject_private(&self.schema, Some(&self.root_dir), self.private_companion)?;
         let source_dir = (!self.root_dir.as_os_str().is_empty()).then_some(self.root_dir.as_path());
+        reject_private(&self.schema, source_dir, self.private_companion)?;
         write_new_bundle_file(path, source_dir, |writer| self.write_bundle(writer))
     }
 }

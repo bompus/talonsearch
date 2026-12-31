@@ -150,6 +150,48 @@ mod wasm {
         }
     }
 
+    pub(crate) fn frame_content_size(mut packed: &[u8]) -> Option<u64> {
+        let desc = *packed.get(4)?;
+        let has_size = (desc >> 6) != 0 || (desc & 0x20) != 0;
+        if !has_size {
+            return None;
+        }
+        DECODER.with(|cell| {
+            let mut dec = cell.borrow_mut();
+            dec.reset(&mut packed).ok()?;
+            Some(dec.content_size())
+        })
+    }
+
+    pub(crate) fn read_part_prefix(mut packed: &[u8], max_bytes: usize) -> io::Result<Vec<u8>> {
+        DECODER.with(|cell| {
+            let mut dec = cell.borrow_mut();
+            dec.reset(&mut packed)
+                .map_err(|e| io::Error::new(ErrorKind::InvalidData, e.to_string()))?;
+            let mut out = Vec::with_capacity(max_bytes);
+            let mut buf = [0u8; 64];
+            while out.len() < max_bytes {
+                if dec.can_collect() == 0 {
+                    if dec.is_finished() {
+                        break;
+                    }
+                    let need = (max_bytes - out.len()).max(1);
+                    dec.decode_blocks(&mut packed, BlockDecodingStrategy::UptoBytes(need))
+                        .map_err(|e| io::Error::new(ErrorKind::InvalidData, e.to_string()))?;
+                }
+                let take = (max_bytes - out.len()).min(buf.len());
+                let n = dec
+                    .read(&mut buf[..take])
+                    .map_err(|e| io::Error::new(ErrorKind::InvalidData, e.to_string()))?;
+                if n == 0 {
+                    break;
+                }
+                out.extend_from_slice(&buf[..n]);
+            }
+            Ok(out)
+        })
+    }
+
     pub(crate) fn unpack_part_bounded(packed: &[u8], limit: usize) -> io::Result<Vec<u8>> {
         let mut out = Vec::new();
         DECODER.with(|cell| {
@@ -160,7 +202,10 @@ mod wasm {
     }
 }
 #[cfg(target_family = "wasm")]
-pub(crate) use wasm::{unpack, unpack_part_bounded, Buffer, PackDict, Packer, UnpackDict};
+pub(crate) use wasm::{
+    frame_content_size, read_part_prefix, unpack, unpack_part_bounded, Buffer, PackDict, Packer,
+    UnpackDict,
+};
 
 /// A `Buffer` with more room is freed after its use, so that no thread keeps the room of a rare large block.
 pub(crate) const KEPT_ROOM: usize = 4 << 20;

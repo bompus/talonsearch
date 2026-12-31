@@ -1115,3 +1115,15 @@ fn has_numeric_id_above_does_not_wrap_on_tombstoned_consecutive_segment() {
         assert!(eng.has_numeric_id_above(limit).unwrap(), "limit {limit} should be true");
     }
 }
+
+#[test]
+fn empty_source_path_is_rejected_by_directory_bundle_exports() {
+    let dir = TempDir::of("bundle", "empty_source_path", true);
+    let err = write_bundle_from_dir(std::path::Path::new(""), &mut Vec::new()).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err}");
+    let out = dir.0.join("never.tsb");
+    let err = talonsearch_core::bundle::write_bundle_file_from_dir(std::path::Path::new(""), &out)
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err}");
+    assert!(!out.exists());
+}
