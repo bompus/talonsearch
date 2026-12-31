@@ -215,7 +215,7 @@ The server's memory is lower here than in the 12-engine run: 16.5 MiB against 17
 
 ## Self-contained repository benchmark
 
-Run on your own machine in a few seconds (`bench/results/latest.json`, **0.20 s** build, **34.42 MiB** disk on the same 200,000-doc Protocol v2 corpus):
+Run on your own machine in a few seconds (`bench/results/latest.json`, **0.19 s** build, **34.42 MiB** disk on the same 200,000-doc Protocol v2 corpus):
 
 ```sh
 cargo build --release -p talonsearch-ffi -p talonsearchd
