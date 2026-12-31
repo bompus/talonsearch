@@ -793,7 +793,7 @@ pub fn check_persisted_alias_name(data_dir: &Path, name: &str) -> std::io::Resul
 
 /// Fails with `AlreadyExists` when `root_dir`'s directory name collides with a persisted alias
 /// or case-variant alias target in `<parent>/aliases.json`.
-fn refuse_alias_collision(root_dir: &Path) -> std::io::Result<()> {
+pub fn refuse_alias_collision(root_dir: &Path) -> std::io::Result<()> {
     let abs = std::path::absolute(root_dir)?;
     let Some(name) = abs.file_name().and_then(|s| s.to_str()) else {
         return Ok(());
