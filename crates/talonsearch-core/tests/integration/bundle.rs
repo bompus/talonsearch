@@ -666,15 +666,16 @@ fn multi_segment_damaged_docids_returns_damaged_error_without_unwinding() {
     let dir = TempDir::of("bundle", "damaged_multi_seg", false);
     let eng = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
     // Two separate segments with non-consecutive IDs (> 16 KiB docids.bin each so piece 0 passes
-    // open() and piece 1 is hit lazily during `write_bundle`'s `collect_live_docs`).
-    let batch1: Vec<DocInput> = (1..=5000)
+    // open() and piece 1 is hit lazily during `write_bundle`'s `collect_live_docs`). The packed
+    // offsets take 24 bits at this span, so 10,000 docs per segment keep the file past 16 KiB.
+    let batch1: Vec<DocInput> = (1..=10_000)
         .map(|i| DocInput {
             id: i * 1000,
             title: format!("First batch {i}"),
             ..DocInput::default()
         })
         .collect();
-    let batch2: Vec<DocInput> = (5001..=10_000)
+    let batch2: Vec<DocInput> = (10_001..=20_000)
         .map(|i| DocInput {
             id: i * 1000,
             title: format!("Second batch {i}"),

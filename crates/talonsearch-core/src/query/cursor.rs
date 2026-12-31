@@ -4,9 +4,8 @@ use crate::clock::{Ticks, LONG};
 use crate::codec::{
     bm25f_score_from_qtf, decode_block_docs, decode_block_tfs, extract_doc_positions, extract_long,
     idf, prepare_checked_positions, skip_entries_count, skip_table_bytes, BlockHeader,
-    DecodedPosBlock, BLOCK_LEN, POS_LEN_MASK, POS_TAG_BODY_SINGLE, POS_TAG_MIXED_SINGLE,
-    SKIP_ENTRY_BYTES, SKIP_STRIDE, STRIDE_HAS_TITLE, STRIDE_MAX_QTF_MASK, TF_SAT_LUT, TYPED,
-    TYPED_LIFT,
+    DecodedPosBlock, BLOCK_LEN, POS_TAG_SHIFT, SKIP_ENTRY_BYTES, SKIP_STRIDE, STRIDE_HAS_TITLE,
+    STRIDE_MAX_QTF_MASK, TF_SAT_LUT, TYPED, TYPED_LIFT,
 };
 use crate::dict::TermMeta;
 use crate::forms::{Numbers, Typed};
@@ -457,8 +456,8 @@ impl<'a> PostingCursor<'a> {
         if self.pulsed {
             return 1;
         }
-        let tag = self.hdr.pos_byte_len & !POS_LEN_MASK;
-        if tag == POS_TAG_BODY_SINGLE || tag == POS_TAG_MIXED_SINGLE {
+        // The all-single bit of the 3-bit position tag.
+        if (self.hdr.pos_byte_len >> POS_TAG_SHIFT) & 2 != 0 {
             return 1;
         }
         if self.cached_pos_block != self.block_idx {

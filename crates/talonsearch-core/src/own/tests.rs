@@ -2391,7 +2391,9 @@ fn the_first_number_decides_where_documents_lie() {
         engine.compact(1).unwrap();
         std::fs::metadata(file_of(&dir.at(word), "docids.bin")).unwrap().len()
     };
-    assert_eq!((ids("keep"), ids("number")), (32, 32 + 8 * 100));
+    // "number" reorders by price: ids 1..=100 span 99 (7 bits), so each packed stream
+    // (offsets and permutation) takes 96 bytes after the 32-byte header.
+    assert_eq!((ids("keep"), ids("number")), (32, 32 + 96 + 96));
 }
 
 #[test]

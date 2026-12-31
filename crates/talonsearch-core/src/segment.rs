@@ -289,6 +289,77 @@ const DOCID_FILE_HDR: usize = 32;
 const DOCID_MODE_CONSECUTIVE: u8 = 0;
 const DOCID_MODE_U32_OFFSET: u8 = 1;
 const DOCID_MODE_RAW_U64: u8 = 2;
+/// Offsets from `min_ext_id` bitpacked at the span's width, and (when not monotonic) the
+/// permutation bitpacked at `count - 1`'s width. Chosen only when smaller than mode 1.
+const DOCID_MODE_PACKED: u8 = 3;
+
+/// Bits needed for values `0..=span` (0 when `span == 0`).
+fn docid_bits(span: u64) -> u32 {
+    64 - span.leading_zeros()
+}
+
+/// Bytes of a packed stream: the bit stream rounded up to whole `u64` words, plus one
+/// word, so an 8-byte window starting at any value's first byte stays inside the file.
+fn packed_ids_len(count: usize, width: u32) -> usize {
+    (count * width as usize).div_ceil(64) * 8 + 8
+}
+
+/// Writes `values` as a little-endian bit stream of `width`-bit fields.
+fn write_packed<W: io::Write>(
+    w: &mut W,
+    values: impl Iterator<Item = u64>,
+    width: u32,
+) -> io::Result<()> {
+    debug_assert!((1..64).contains(&width));
+    let mask = (1u64 << width) - 1;
+    let mut acc: u64 = 0;
+    let mut nbits: u32 = 0;
+    let mut written = 0usize;
+    for v in values {
+        acc |= (v & mask) << nbits;
+        nbits += width;
+        while nbits >= 8 {
+            w.write_all(&[(acc & 0xff) as u8])?;
+            written += 1;
+            acc >>= 8;
+            nbits -= 8;
+        }
+    }
+    if nbits > 0 {
+        w.write_all(&[acc as u8])?;
+        written += 1;
+    }
+    while !written.is_multiple_of(8) {
+        w.write_all(&[0])?;
+        written += 1;
+    }
+    w.write_all(&[0; 8])?;
+    Ok(())
+}
+
+/// Reads the `idx`-th `width`-bit little-endian packed value at `base`. Zero padding past
+/// the end of `raw` keeps a damaged file from reading out of bounds. Callers who need
+/// checksum verification read through `Checked::slice` first (see `packed_docid`).
+#[inline]
+fn read_packed(raw: &[u8], base: usize, width: u32, idx: usize) -> u64 {
+    read_packed_bits(raw, base * 8 + idx * width as usize, width)
+}
+
+/// Reads one `width`-bit little-endian packed value starting at bit `bit` of `raw`.
+#[inline]
+fn read_packed_bits(raw: &[u8], bit: usize, width: u32) -> u64 {
+    debug_assert!((1..64).contains(&width) || width == 0);
+    if width == 0 {
+        return 0;
+    }
+    let byte = bit >> 3;
+    let mut buf = [0u8; 8];
+    if byte < raw.len() {
+        let avail = (raw.len() - byte).min(8);
+        buf[..avail].copy_from_slice(&raw[byte..byte + avail]);
+    }
+    (u64::from_le_bytes(buf) >> (bit & 7)) & ((1u64 << width) - 1)
+}
 const DOCSTORE_IDX_V2_MAGIC: u32 = 0x5444_5832; // "TDX2"
 const DOCSTORE_IDX_V2_U64_MAGIC: u32 = 0x5444_5833; // "TDX3"
 const FILTER_CACHE_CAP: usize = 256;
@@ -1042,8 +1113,14 @@ impl DocIdWriter {
             if doc_count == 0 { (0, 0) } else { (self.min_ext_id, self.max_ext_id) };
         let mode = if doc_count == 0 || self.consecutive {
             DOCID_MODE_CONSECUTIVE
-        } else if u32::try_from(max_id - min_id).is_ok() {
-            DOCID_MODE_U32_OFFSET
+        } else if let Ok(span) = u32::try_from(max_id - min_id) {
+            // Packed offsets beat one `u32` per doc exactly when the span needs
+            // fewer than 32 bits; the raw `u64` mode remains for spans past `u32`.
+            if docid_bits(u64::from(span)) < 32 {
+                DOCID_MODE_PACKED
+            } else {
+                DOCID_MODE_U32_OFFSET
+            }
         } else {
             DOCID_MODE_RAW_U64
         };
@@ -1061,6 +1138,10 @@ impl DocIdWriter {
                     w.write_all(&((id - min_id) as u32).to_le_bytes())?;
                 }
             }
+            DOCID_MODE_PACKED => {
+                let width = docid_bits(max_id - min_id);
+                write_packed(&mut w, self.ids.iter().map(|&id| id - min_id), width)?;
+            }
             _ => {
                 for &id in &self.ids {
                     w.write_all(&id.to_le_bytes())?;
@@ -1070,8 +1151,13 @@ impl DocIdWriter {
         if !self.monotonic {
             let mut perm: Vec<u32> = (0..doc_count).collect();
             perm.par_sort_unstable_by_key(|&internal| self.ids[internal as usize]);
-            for internal in perm {
-                w.write_all(&internal.to_le_bytes())?;
+            if mode == DOCID_MODE_PACKED {
+                let width = docid_bits(u64::from(doc_count - 1));
+                write_packed(&mut w, perm.iter().map(|&internal| u64::from(internal)), width)?;
+            } else {
+                for internal in perm {
+                    w.write_all(&internal.to_le_bytes())?;
+                }
             }
         }
         w.flush()
@@ -3633,7 +3719,7 @@ fn canonicalize_filter_key(filter: &FilterSpec) -> Cow<'_, FilterSpec> {
     Cow::Owned(c)
 }
 
-/// Immutable memory-mapped TalonSearch segment (Segment Format v2.2).
+/// Immutable memory-mapped TalonSearch segment (Segment Format v2.3).
 pub struct MmapSegment {
     stored: StoredSegment,
     pub(crate) postings: Checked,
@@ -3667,6 +3753,10 @@ pub struct StoredSegment {
     docstore: Checked,
     docids: Checked,
     docids_mode: u8,
+    /// Packed offset width when `docids_mode` is `DOCID_MODE_PACKED`, else 0.
+    docids_bits: u32,
+    /// Packed permutation width when `docids_mode` is `DOCID_MODE_PACKED`, else 0.
+    docids_perm_bits: u32,
     docids_monotonic: bool,
     /// Where the documents are listed in the order of their IDs, when that is another order.
     docids_perm_offset: usize,
@@ -4456,13 +4546,30 @@ impl StoredSegment {
         if docids_count > 0 && min_ext_id > max_ext_id {
             return Err(docids.why("bad docids.bin min/max id range").into());
         }
+        let docids_bits = if docids_mode == DOCID_MODE_PACKED && docids_count > 0 {
+            docid_bits(max_ext_id - min_ext_id)
+        } else {
+            0
+        };
+        let docids_perm_bits = if docids_mode == DOCID_MODE_PACKED && docids_count > 1 {
+            docid_bits((docids_count - 1) as u64)
+        } else {
+            0
+        };
         let needed_docids_len = match docids_mode {
             DOCID_MODE_CONSECUTIVE => DOCID_FILE_HDR,
             DOCID_MODE_U32_OFFSET => DOCID_FILE_HDR + docids_count * 4,
             DOCID_MODE_RAW_U64 => DOCID_FILE_HDR + docids_count * 8,
+            DOCID_MODE_PACKED => DOCID_FILE_HDR + packed_ids_len(docids_count, docids_bits),
             _ => return Err(docids.why("bad docids.bin mode").into()),
         };
-        let order_len = if docids_monotonic { 0 } else { docids_count * 4 };
+        let order_len = if docids_monotonic {
+            0
+        } else if docids_mode == DOCID_MODE_PACKED {
+            packed_ids_len(docids_count, docids_perm_bits)
+        } else {
+            docids_count * 4
+        };
         if docids_mmap.len() < needed_docids_len + order_len
             || docids_count != meta.doc_count as usize
         {
@@ -4492,6 +4599,8 @@ impl StoredSegment {
             docstore,
             docids,
             docids_mode,
+            docids_bits,
+            docids_perm_bits,
             docids_monotonic,
             docids_perm_offset: needed_docids_len,
             docids_perm_checked: AtomicBool::new(docids_monotonic),
@@ -4532,12 +4641,31 @@ impl StoredSegment {
         if self.docids_monotonic || self.docids_perm_checked.load(Ordering::Acquire) {
             return Ok(());
         }
-        let order_len = (self.meta.doc_count as usize) * 4;
+        let order_len = if self.docids_mode == DOCID_MODE_PACKED {
+            packed_ids_len(self.meta.doc_count as usize, self.docids_perm_bits)
+        } else {
+            (self.meta.doc_count as usize) * 4
+        };
         let perm = self.docids.try_slice(self.docids_perm_offset, order_len)?;
-        for &chunk in perm.as_chunks::<4>().0 {
-            let doc = u32::from_le_bytes(chunk);
-            if doc >= self.meta.doc_count {
-                return Err(self.docids.why("docids.bin permutation entry out of range").into());
+        if self.docids_mode == DOCID_MODE_PACKED {
+            for rank in 0..self.meta.doc_count as usize {
+                let doc = read_packed(perm, 0, self.docids_perm_bits, rank);
+                if doc >= u64::from(self.meta.doc_count) {
+                    return Err(self
+                        .docids
+                        .why("docids.bin permutation entry out of range")
+                        .into());
+                }
+            }
+        } else {
+            for &chunk in perm.as_chunks::<4>().0 {
+                let doc = u32::from_le_bytes(chunk);
+                if doc >= self.meta.doc_count {
+                    return Err(self
+                        .docids
+                        .why("docids.bin permutation entry out of range")
+                        .into());
+                }
             }
         }
         self.docids_perm_checked.store(true, Ordering::Release);
@@ -4555,11 +4683,29 @@ impl StoredSegment {
         self.docids_monotonic
     }
 
+    /// The `idx`-th packed docid value at `base`, checksum-verified like `external_id`'s
+    /// other modes: a damaged byte in the touched range ends the request as damaged.
+    #[inline]
+    fn packed_docid(&self, base: usize, width: u32, idx: usize) -> u64 {
+        if width == 0 {
+            return 0;
+        }
+        // The 8-byte window at the value's first byte holds all its bits (width <= 32
+        // and the stream is padded for this; see `packed_ids_len`).
+        let bit = base * 8 + idx * width as usize;
+        let word = u64::from_le_bytes(self.docids.number(bit >> 3));
+        (word >> (bit & 7)) & ((1u64 << width) - 1)
+    }
+
     /// The document with the `rank`-th smallest ID. Only for a segment that is not `docids_monotonic`.
     #[inline]
     pub fn doc_at_id_rank(&self, rank: usize) -> u32 {
-        let p = self.docids_perm_offset + rank * 4;
-        let doc = u32::from_le_bytes(self.docids.number(p));
+        let doc = if self.docids_mode == DOCID_MODE_PACKED {
+            self.packed_docid(self.docids_perm_offset, self.docids_perm_bits, rank) as u32
+        } else {
+            let p = self.docids_perm_offset + rank * 4;
+            u32::from_le_bytes(self.docids.number(p))
+        };
         if doc >= self.meta.doc_count {
             self.docids.why("docids.bin permutation entry out of range").stop();
         }
@@ -4580,6 +4726,11 @@ impl StoredSegment {
                 let p = DOCID_FILE_HDR + (internal_doc as usize) * 4;
                 let rel = u32::from_le_bytes(self.docids.number(p));
                 self.min_ext_id + u64::from(rel)
+            }
+            DOCID_MODE_PACKED => {
+                let rel =
+                    self.packed_docid(DOCID_FILE_HDR, self.docids_bits, internal_doc as usize);
+                self.min_ext_id + rel
             }
             _ => {
                 let p = DOCID_FILE_HDR + (internal_doc as usize) * 8;
@@ -5017,6 +5168,43 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::{Arc, Barrier};
+
+    #[test]
+    fn packed_docids_roundtrip_offsets_and_permutation() {
+        use super::{
+            docid_bits, packed_ids_len, read_packed, DocIdWriter, DOCID_FILE_HDR, DOCID_MODE_PACKED,
+        };
+        // Shuffled ids spanning about 100_000 (17 bits), so the writer must pack.
+        let ids: Vec<u64> = (0..1000u64).map(|i| 5000 + (i * 101) % 100_001).collect();
+        let min_id = *ids.iter().min().unwrap();
+        let max_id = *ids.iter().max().unwrap();
+        let mut writer = DocIdWriter::new();
+        writer.push_slice(&ids);
+        let dir = std::env::temp_dir().join(format!("talon-docids-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("docids.bin");
+        writer.write_to_file(&path).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(bytes[8], DOCID_MODE_PACKED, "mode byte");
+        let width = docid_bits(max_id - min_id);
+        assert!((1..32).contains(&width), "span width {width} must pack");
+        for (internal, &id) in ids.iter().enumerate() {
+            let rel = read_packed(&bytes, DOCID_FILE_HDR, width, internal);
+            assert_eq!(min_id + rel, id, "offset at {internal}");
+        }
+        // The permutation follows the packed offsets; rank order must sort the ids.
+        let perm_base = DOCID_FILE_HDR + packed_ids_len(ids.len(), width);
+        let perm_width = docid_bits((ids.len() - 1) as u64);
+        let mut ranked: Vec<u64> = (0..ids.len())
+            .map(|rank| ids[read_packed(&bytes, perm_base, perm_width, rank) as usize])
+            .collect();
+        let mut sorted = ids.clone();
+        sorted.sort_unstable();
+        assert_eq!(ranked, sorted);
+        ranked.dedup();
+        assert_eq!(ranked.len(), sorted.len());
+    }
 
     #[test]
     fn a_word_count_belongs_to_its_term_and_deletion_snapshot() {

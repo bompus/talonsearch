@@ -40,8 +40,10 @@ pub const fn skip_table_bytes(block_count: u32) -> usize {
     }
 }
 
-/// Top 2 bits of `BlockHeader::pos_byte_len` tag the Segment v2.1 position block encoding.
-pub const POS_TAG_SHIFT: u32 = 30;
+/// Top 3 bits of `BlockHeader::pos_byte_len` tag the Segment v2.3 position block encoding:
+/// bit 2 (value 4) marks a cont-free block (no entry sets a cont bit, so positions store
+/// without the two cont bits), bit 1 a single-position block, bit 0 a mixed-field block.
+pub const POS_TAG_SHIFT: u32 = 29;
 pub const POS_LEN_MASK: u32 = (1u32 << POS_TAG_SHIFT) - 1;
 /// Body-only PFOR-BP128 positions with `multi_pos` bitmap (unshifted, `field == 2` implied).
 pub const POS_TAG_BODY_PFOR: u32 = 0 << POS_TAG_SHIFT;
@@ -51,6 +53,14 @@ pub const POS_TAG_MIXED_PFOR: u32 = 1 << POS_TAG_SHIFT;
 pub const POS_TAG_BODY_SINGLE: u32 = 2 << POS_TAG_SHIFT;
 /// Mixed-field PFOR-BP128 positions where every doc in the block has `plen == 1` (no bitmap).
 pub const POS_TAG_MIXED_SINGLE: u32 = 3 << POS_TAG_SHIFT;
+/// Cont-free body-only PFOR positions (plain logical positions, `field == 2` implied).
+pub const POS_TAG_BODY_CF_PFOR: u32 = 4 << POS_TAG_SHIFT;
+/// Cont-free mixed-field PFOR positions (`(logical_pos << 2) | field_id`).
+pub const POS_TAG_MIXED_CF_PFOR: u32 = 5 << POS_TAG_SHIFT;
+/// Cont-free body-only single positions (plain logical positions).
+pub const POS_TAG_BODY_CF_SINGLE: u32 = 6 << POS_TAG_SHIFT;
+/// Cont-free mixed-field single positions (`(logical_pos << 2) | field_id`).
+pub const POS_TAG_MIXED_CF_SINGLE: u32 = 7 << POS_TAG_SHIFT;
 
 pub const BM25_K1: f32 = 1.2;
 pub const B_TITLE: f32 = 0.50;
@@ -473,9 +483,9 @@ impl BlockHeader {
         let doc_delta = if is_first { self.first_doc } else { self.first_doc - prev_last_doc - 1 };
         write_varint(doc_delta, out);
         write_varint(self.last_doc - self.first_doc, out);
-        let tag2 = self.pos_byte_len >> POS_TAG_SHIFT;
+        let tag3 = self.pos_byte_len >> POS_TAG_SHIFT;
         let plen = self.pos_byte_len & POS_LEN_MASK;
-        write_varint((plen << 2) | tag2, out);
+        write_varint((plen << 3) | tag3, out);
         out.push(self.doc_bits);
         out.push(self.tf_meta);
         out.push(self.max_qtf_raw);
@@ -498,7 +508,7 @@ impl BlockHeader {
         let span = read_varint(buf, &mut c);
         let last_doc = first_doc + span;
         let pos_tagged = read_varint(buf, &mut c);
-        let pos_byte_len = ((pos_tagged & 3) << POS_TAG_SHIFT) | (pos_tagged >> 2);
+        let pos_byte_len = ((pos_tagged & 7) << POS_TAG_SHIFT) | (pos_tagged >> 3);
         let doc_bits = buf[c];
         let tf_meta = buf[c + 1];
         let max_qtf_raw = buf[c + 2];
@@ -786,13 +796,53 @@ fn encode_pfor_stream(bp: BitPacker4x, deltas: &[u32], out: &mut Vec<u8>) {
     }
 }
 
+/// Fills `deltas_scratch` with the stored form of every entry, plus the multiplicity
+/// side data. Generic over the stored form so each caller's transform is branch-free.
+fn fill_pos_deltas(
+    pos_ranges: &[(u32, u32)],
+    pos_arena: &[u32],
+    deltas_scratch: &mut Vec<u32>,
+    bitmap: &mut [u8; BLOCK_LEN / 8],
+    multi_slots: &mut [u8; BLOCK_LEN],
+    multi_lens: &mut Vec<u32>,
+    stored: impl Fn(u32) -> u32,
+) -> (usize, bool) {
+    let mut multi_cnt = 0usize;
+    let mut all_doubles = true;
+    for (i, &(pstart, plen)) in pos_ranges.iter().enumerate() {
+        let slice = &pos_arena[pstart as usize..(pstart + plen) as usize];
+        let mut prev = stored(slice[0]);
+        deltas_scratch.push(prev);
+        if plen > 1 {
+            bitmap[i >> 3] |= 1u8 << (i & 7);
+            multi_slots[multi_cnt] = i as u8;
+            multi_cnt += 1;
+            if plen > 2 {
+                all_doubles = false;
+            }
+            multi_lens.push(plen - 2);
+            for &ep in &slice[1..] {
+                let v = stored(ep);
+                deltas_scratch.push(v - prev - 1);
+                prev = v;
+            }
+        }
+    }
+    (multi_cnt, all_doubles)
+}
+
 /// Encodes one posting block's positions using a unified PFOR-BP128 stream:
 /// - `all_single` tags omit multiplicity metadata completely (0 header bytes)
 /// - multi-pos blocks use adaptive multiplicity (sparse/bitmap × all-doubles/general) followed
 ///   by a single unified PFOR-BP128 stream with zero heap allocation per block.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one argument per block state the encoding chooses between; its two callers pass the block as-is"
+)]
 pub fn encode_pfor_pos_block(
     bp: BitPacker4x,
     has_title_code: bool,
+    any_cont: bool,
     pos_ranges: &[(u32, u32)],
     pos_arena: &[u32],
     deltas_scratch: &mut Vec<u32>,
@@ -804,31 +854,49 @@ pub fn encode_pfor_pos_block(
     let bm_bytes = cnt.div_ceil(8);
     let mut bitmap = [0u8; BLOCK_LEN / 8];
     let mut multi_slots = [0u8; BLOCK_LEN];
-    let mut multi_cnt = 0usize;
-    let mut all_doubles = true;
     multi_lens.clear();
     deltas_scratch.clear();
-    let shift = if has_title_code { 0u32 } else { 2u32 };
-
-    for (i, &(pstart, plen)) in pos_ranges.iter().enumerate() {
-        let slice = &pos_arena[pstart as usize..(pstart + plen) as usize];
-        let mut prev = slice[0] >> shift;
-        deltas_scratch.push(prev);
-        if plen > 1 {
-            bitmap[i >> 3] |= 1u8 << (i & 7);
-            multi_slots[multi_cnt] = i as u8;
-            multi_cnt += 1;
-            if plen > 2 {
-                all_doubles = false;
-            }
-            multi_lens.push(plen - 2);
-            for &ep in &slice[1..] {
-                let v = ep >> shift;
-                deltas_scratch.push(v - prev - 1);
-                prev = v;
-            }
-        }
-    }
+    // A block with no cont bit in any entry stores positions without the two cont
+    // bits (plain logical positions for body-only, `(pos << 2) | field` for mixed);
+    // a block with any cont entry stores exactly as before this format.
+    let (multi_cnt, all_doubles) = match (has_title_code, any_cont) {
+        (true, true) => fill_pos_deltas(
+            pos_ranges,
+            pos_arena,
+            deltas_scratch,
+            &mut bitmap,
+            &mut multi_slots,
+            multi_lens,
+            |ep| ep,
+        ),
+        (true, false) => fill_pos_deltas(
+            pos_ranges,
+            pos_arena,
+            deltas_scratch,
+            &mut bitmap,
+            &mut multi_slots,
+            multi_lens,
+            |ep| ((ep >> 4) << 2) | (ep & 3),
+        ),
+        (false, true) => fill_pos_deltas(
+            pos_ranges,
+            pos_arena,
+            deltas_scratch,
+            &mut bitmap,
+            &mut multi_slots,
+            multi_lens,
+            |ep| ep >> 2,
+        ),
+        (false, false) => fill_pos_deltas(
+            pos_ranges,
+            pos_arena,
+            deltas_scratch,
+            &mut bitmap,
+            &mut multi_slots,
+            multi_lens,
+            |ep| ep >> 4,
+        ),
+    };
 
     let all_single = multi_cnt == 0;
     if !all_single {
@@ -864,11 +932,15 @@ pub fn encode_pfor_pos_block(
     encode_pfor_stream(bp, deltas_scratch, positions_out);
 
     let written = (positions_out.len() - start_len) as u32;
-    let tag = match (has_title_code, all_single) {
-        (false, false) => POS_TAG_BODY_PFOR,
-        (true, false) => POS_TAG_MIXED_PFOR,
-        (false, true) => POS_TAG_BODY_SINGLE,
-        (true, true) => POS_TAG_MIXED_SINGLE,
+    let tag = match (has_title_code, all_single, any_cont) {
+        (false, false, true) => POS_TAG_BODY_PFOR,
+        (true, false, true) => POS_TAG_MIXED_PFOR,
+        (false, true, true) => POS_TAG_BODY_SINGLE,
+        (true, true, true) => POS_TAG_MIXED_SINGLE,
+        (false, false, false) => POS_TAG_BODY_CF_PFOR,
+        (true, false, false) => POS_TAG_MIXED_CF_PFOR,
+        (false, true, false) => POS_TAG_BODY_CF_SINGLE,
+        (true, true, false) => POS_TAG_MIXED_CF_SINGLE,
     };
     written | tag
 }
@@ -884,6 +956,8 @@ pub struct ListEncoder {
     packed_tfs: Vec<u32>,
     pos_ranges: Vec<(u32, u32)>,
     pos_arena: Vec<u32>,
+    /// OR of the cont bits of the current block's entries, accumulated in `push`.
+    block_cont: u32,
     /// Of the current list: its documents, its blocks, where it starts, and its best score.
     df: u32,
     block_count: u32,
@@ -902,6 +976,7 @@ impl Default for ListEncoder {
             packed_tfs: Vec::with_capacity(BLOCK_LEN),
             pos_ranges: Vec::with_capacity(BLOCK_LEN),
             pos_arena: Vec::with_capacity(4 * BLOCK_LEN),
+            block_cont: 0,
             df: 0,
             block_count: 0,
             starts: (0, 0),
@@ -919,7 +994,10 @@ impl ListEncoder {
             self.write_block();
         }
         let start = self.pos_arena.len() as u32;
-        self.pos_arena.extend(positions);
+        for ep in positions {
+            self.block_cont |= (ep >> 2) & 3;
+            self.pos_arena.push(ep);
+        }
         self.pos_ranges.push((start, self.pos_arena.len() as u32 - start));
         self.doc_ids.push(doc_id);
         self.packed_tfs.push(packed_tf);
@@ -969,6 +1047,7 @@ impl ListEncoder {
         self.packed_tfs.clear();
         self.pos_ranges.clear();
         self.pos_arena.clear();
+        self.block_cont = 0;
     }
 
     fn write_block(&mut self) {
@@ -1017,12 +1096,14 @@ impl ListEncoder {
         let pos_byte_len = encode_pfor_pos_block(
             bp,
             has_non_body,
+            self.block_cont != 0,
             &self.pos_ranges,
             &self.pos_arena,
             &mut scratch.deltas_scratch,
             &mut scratch.multi_lens,
             positions_out,
         );
+        self.block_cont = 0;
 
         let flags = (u8::from(has_title_code) * TF_FLAG_HAS_TITLE_CODE)
             | (u8::from(has_title) * TF_FLAG_HAS_TITLE);
@@ -1066,9 +1147,9 @@ impl ListEncoder {
             let doc_delta = if is_first { first_doc } else { first_doc - prev_last_doc - 1 };
             write_varint(doc_delta, postings_out);
             write_varint(last_doc - first_doc, postings_out);
-            let tag2 = pos_byte_len >> POS_TAG_SHIFT;
+            let tag3 = pos_byte_len >> POS_TAG_SHIFT;
             let plen = pos_byte_len & POS_LEN_MASK;
-            write_varint((plen << 2) | tag2, postings_out);
+            write_varint((plen << 3) | tag3, postings_out);
             let fixed_pos = postings_out.len();
             let max_qtf_byte = q6_u8 | (u8::from(has_heading) * MAX_QTF_FLAG_HAS_HEADING);
             postings_out.extend_from_slice(&[0, 0, max_qtf_byte]);
@@ -1304,6 +1385,8 @@ pub fn decode_block_tfs(
 pub struct DecodedPosBlock {
     pub body_only: bool,
     pub all_single: bool,
+    /// Positions store without cont bits (see `POS_TAG_*_CF_*`); reconstruction differs.
+    pub cont_free: bool,
     pub doc_count: usize,
     /// A bit for each document with more than one place, and how many of them come before each half.
     several: [u64; 2],
@@ -1323,6 +1406,7 @@ impl Default for DecodedPosBlock {
         Self {
             body_only: true,
             all_single: false,
+            cont_free: false,
             doc_count: 0,
             several: [0; 2],
             before: [0; 2],
@@ -1380,8 +1464,10 @@ pub fn prepare_block_positions(
     let start = pos_offset as usize;
     let end = start + blen;
     let slice = &positions_mmap[start..end];
-    cache.body_only = tag == POS_TAG_BODY_PFOR || tag == POS_TAG_BODY_SINGLE;
-    cache.all_single = tag == POS_TAG_BODY_SINGLE || tag == POS_TAG_MIXED_SINGLE;
+    let tag3 = tag >> POS_TAG_SHIFT;
+    cache.body_only = tag3 & 1 == 0;
+    cache.all_single = tag3 & 2 != 0;
+    cache.cont_free = tag3 & 4 != 0;
     cache.deltas.clear();
     cache.block_end = end;
 
@@ -1536,10 +1622,24 @@ pub fn extract_doc_positions(
     out.reserve(e - s);
     let mut prev = cache.deltas[s];
     if cache.body_only {
-        out.push((prev << 2) | 2);
+        if cache.cont_free {
+            out.push((prev << 4) | 2);
+            for &d in &cache.deltas[s + 1..e] {
+                prev += d + 1;
+                out.push((prev << 4) | 2);
+            }
+        } else {
+            out.push((prev << 2) | 2);
+            for &d in &cache.deltas[s + 1..e] {
+                prev += d + 1;
+                out.push((prev << 2) | 2);
+            }
+        }
+    } else if cache.cont_free {
+        out.push(((prev & !3) << 2) | (prev & 3));
         for &d in &cache.deltas[s + 1..e] {
             prev += d + 1;
-            out.push((prev << 2) | 2);
+            out.push(((prev & !3) << 2) | (prev & 3));
         }
     } else {
         out.push(prev);
@@ -1689,6 +1789,72 @@ mod tests {
         assert_eq!(doc_idx, total_docs);
         assert_eq!(off, postings.len());
         assert_eq!(pos_off as usize, positions.len());
+    }
+
+    #[test]
+    fn cont_free_and_cont_blocks_roundtrip_with_their_tags() {
+        // Entries are the full form `(pos << 4) | cont | field`; body field is 2.
+        let bp = BitPacker4x::new();
+        let body = |pos: u32| (pos << 4) | 2;
+        let mixed = |pos: u32, field: u32| (pos << 4) | field;
+        let with_cont = |pos: u32, field: u32| (pos << 4) | 0b1100 | field;
+        let cases: &[(bool, bool, u32, Vec<Vec<u32>>)] = &[
+            // (has_title_code, any_cont, expected tag, per-doc entries)
+            (false, false, POS_TAG_BODY_CF_PFOR, vec![vec![body(3), body(900)], vec![body(40)]]),
+            (
+                false,
+                true,
+                POS_TAG_BODY_PFOR,
+                vec![vec![with_cont(3, 2), body(900)], vec![body(40)]],
+            ),
+            (
+                true,
+                false,
+                POS_TAG_MIXED_CF_PFOR,
+                vec![vec![mixed(3, 0), mixed(900, 2)], vec![mixed(40, 1)]],
+            ),
+            (
+                true,
+                true,
+                POS_TAG_MIXED_PFOR,
+                vec![vec![with_cont(3, 0), mixed(900, 2)], vec![mixed(40, 1)]],
+            ),
+            (false, false, POS_TAG_BODY_CF_SINGLE, vec![vec![body(3)], vec![body(40)]]),
+            (true, false, POS_TAG_MIXED_CF_SINGLE, vec![vec![mixed(3, 0)], vec![mixed(40, 1)]]),
+            (true, true, POS_TAG_MIXED_SINGLE, vec![vec![with_cont(3, 0)], vec![mixed(40, 1)]]),
+        ];
+        for (has_title_code, _any_cont, expected_tag, docs) in cases {
+            let mut pos_ranges = Vec::new();
+            let mut pos_arena = Vec::new();
+            for entries in docs {
+                let start = pos_arena.len() as u32;
+                pos_arena.extend_from_slice(entries);
+                pos_ranges.push((start, entries.len() as u32));
+            }
+            let mut deltas = Vec::new();
+            let mut multi_lens = Vec::new();
+            let mut out: Vec<u8> = Vec::new();
+            let tagged = encode_pfor_pos_block(
+                bp,
+                *has_title_code,
+                expected_tag & (4 << POS_TAG_SHIFT) == 0,
+                &pos_ranges,
+                &pos_arena,
+                &mut deltas,
+                &mut multi_lens,
+                &mut out,
+            );
+            assert_eq!(tagged & !POS_LEN_MASK, *expected_tag);
+            assert_eq!((tagged & POS_LEN_MASK) as usize, out.len());
+            let mut cache = DecodedPosBlock::default();
+            prepare_block_positions(&out, 0, tagged, docs.len(), &mut cache);
+            assert_eq!(cache.cont_free, expected_tag & (4 << POS_TAG_SHIFT) != 0);
+            let mut got = Vec::new();
+            for (slot, expected) in docs.iter().enumerate() {
+                extract_doc_positions(bp, &out, &mut cache, slot, &mut got);
+                assert_eq!(got.as_slice(), expected.as_slice());
+            }
+        }
     }
 
     #[test]
