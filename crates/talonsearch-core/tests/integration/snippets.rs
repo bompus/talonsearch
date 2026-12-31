@@ -6222,3 +6222,226 @@ fn cjk_did_you_mean_replaces_misspelled_latin_inside_mixed_script_compound() {
         }
     });
 }
+
+#[test]
+fn cjk_structured_mixed_prefix_enforces_order_adjacency_and_field_colocation() {
+    use talonsearch_core::DefaultOperator;
+
+    let docs = [
+        doc(1, "東京tower", "", "notes"),
+        doc(2, "tower guide to 東京", "", "notes"),
+        doc(3, "東京", "", "tower"),
+        doc(4, "東京 tower", "", "notes"),
+        doc(5, "東京 / tower", "", "notes"),
+    ];
+    in_memory_and_saved("cjk_structured_mixed_prefix_positional", &docs, |engine| {
+        for prefer_exact in [false, true] {
+            for suggest_spelling in [false, true] {
+                let req = SearchRequest {
+                    query: QueryKind::Prefix {
+                        prefix: "東京tow".into(),
+                        field_mask: FieldMask::All,
+                        highlight: true,
+                        prefer_exact,
+                    },
+                    suggest_spelling,
+                    limit: 10,
+                    ..SearchRequest::default()
+                };
+                let resp = engine.search(&req).unwrap();
+                let ids: Vec<u64> = resp.hits.iter().map(|h| h.id).collect();
+                assert_eq!(
+                    ids,
+                    [1],
+                    "structured prefix 東京tow prefer_exact={prefer_exact} suggest={suggest_spelling}"
+                );
+                assert_eq!(
+                    resp.hits[0].highlighted_title.as_deref(),
+                    Some("<mark>東京tower</mark>"),
+                    "highlight prefer_exact={prefer_exact}"
+                );
+
+                let mut from_ids = Vec::new();
+                let mut reader = engine.search_ids(&req, None).unwrap();
+                while reader.left() > 0 {
+                    reader.read_numbers(&mut from_ids);
+                }
+                assert_eq!(
+                    from_ids,
+                    [1],
+                    "ids 東京tow prefer_exact={prefer_exact} suggest={suggest_spelling}"
+                );
+            }
+        }
+
+        // Text search-as-you-type under default AND also enforces positional adjacency.
+        let plt_and = ParsedSearchRequest {
+            query: "東京tow".into(),
+            default_operator: DefaultOperator::And,
+            prefix_last_term: true,
+            limit: 10,
+            ..ParsedSearchRequest::default()
+        }
+        .into_search_request(engine.mapper())
+        .unwrap();
+        let ids: Vec<u64> =
+            engine.search(&plt_and).unwrap().hits.into_iter().map(|h| h.id).collect();
+        assert_eq!(ids, [1], "text 東京tow AND prefix_last_term");
+    });
+
+    // Under English stemming, `prefer_exact: true` on `東京running` matches exact/stemmed
+    // `東京run` and prefix `東京runningman` while still rejecting reversed/separated/cross-field.
+    let dir = temp_dir("cjk_structured_mixed_prefix_stemmed");
+    let schema = IndexSchema { language: StemmerMode::English, ..IndexSchema::default() };
+    let engine = TalonEngine::create_empty(&dir.0, schema).unwrap();
+    engine
+        .upsert_batch_live(vec![
+            doc(1, "東京run", "", "notes"),
+            doc(2, "東京runningman", "", "notes"),
+            doc(3, "run 東京", "", "notes"),
+            doc(4, "東京", "", "running"),
+        ])
+        .unwrap();
+    for flush in [false, true] {
+        if flush {
+            engine.flush_l0(1).unwrap();
+        }
+        let req = SearchRequest {
+            query: QueryKind::Prefix {
+                prefix: "東京running".into(),
+                field_mask: FieldMask::All,
+                highlight: false,
+                prefer_exact: true,
+            },
+            limit: 10,
+            ..SearchRequest::default()
+        };
+        let ids: Vec<u64> = engine.search(&req).unwrap().hits.into_iter().map(|h| h.id).collect();
+        assert_eq!(ids, [1, 2], "stemmed 東京running prefer_exact flush={flush}");
+    }
+}
+
+#[test]
+fn cjk_compound_prefer_exact_ranks_exact_above_rare_prefix_completion() {
+    use talonsearch_core::{DefaultOperator, SeveralIndexes};
+
+    // 1. CJK-ending compound: 20 exact `Rust東` + 1 rare `Rust東京`, identical body.
+    let mut rust_docs: Vec<DocInput> =
+        (1..=20u64).map(|id| doc(id, "Rust東", "", "same body")).collect();
+    rust_docs.push(doc(21, "Rust東京", "", "same body"));
+
+    in_memory_and_saved("cjk_prefer_exact_rust_cjk", &rust_docs, |engine| {
+        for op in [DefaultOperator::And, DefaultOperator::Or] {
+            let top1_req = ParsedSearchRequest {
+                query: "Rust東".into(),
+                default_operator: op,
+                prefix_last_term: true,
+                limit: 1,
+                ..ParsedSearchRequest::default()
+            }
+            .into_search_request(engine.mapper())
+            .unwrap();
+            let top1 = engine.search(&top1_req).unwrap().hits;
+            assert_eq!(top1.len(), 1);
+            assert!(
+                top1[0].id <= 20,
+                "text Rust東 ({op:?}) limit=1 must return exact Rust東, got id={}",
+                top1[0].id
+            );
+
+            let all_req = SearchRequest { limit: 25, ..top1_req };
+            let all_hits = engine.search(&all_req).unwrap().hits;
+            assert_eq!(all_hits.len(), 21);
+            assert_eq!(
+                all_hits.last().map(|h| h.id),
+                Some(21),
+                "rare prefix-only Rust東京 must rank behind all 20 exact Rust東 ({op:?})"
+            );
+        }
+
+        let struct_req = SearchRequest {
+            query: QueryKind::Prefix {
+                prefix: "Rust東".into(),
+                field_mask: FieldMask::All,
+                highlight: true,
+                prefer_exact: true,
+            },
+            limit: 25,
+            ..SearchRequest::default()
+        };
+        let struct_hits = engine.search(&struct_req).unwrap().hits;
+        assert_eq!(struct_hits.len(), 21);
+        assert!(struct_hits[0].id <= 20, "structured Rust東 top hit must be exact");
+        assert_eq!(struct_hits[0].highlighted_title.as_deref(), Some("<mark>Rust東</mark>"));
+        assert_eq!(struct_hits.last().map(|h| h.id), Some(21));
+    });
+
+    // 2. Non-CJK-ending compound: 20 exact `東京tow` + 1 rare `東京tower`, identical body.
+    let mut tow_docs: Vec<DocInput> =
+        (1..=20u64).map(|id| doc(id, "東京tow", "", "same body")).collect();
+    tow_docs.push(doc(21, "東京tower", "", "same body"));
+
+    in_memory_and_saved("cjk_prefer_exact_tokyo_tow", &tow_docs, |engine| {
+        for op in [DefaultOperator::And, DefaultOperator::Or] {
+            let req = ParsedSearchRequest {
+                query: "東京tow".into(),
+                default_operator: op,
+                prefix_last_term: true,
+                limit: 25,
+                ..ParsedSearchRequest::default()
+            }
+            .into_search_request(engine.mapper())
+            .unwrap();
+            let hits = engine.search(&req).unwrap().hits;
+            assert_eq!(hits.len(), 21);
+            assert!(hits[0].id <= 20, "text 東京tow ({op:?}) top hit must be exact");
+            assert_eq!(hits.last().map(|h| h.id), Some(21));
+        }
+
+        let struct_req = SearchRequest {
+            query: QueryKind::Prefix {
+                prefix: "東京tow".into(),
+                field_mask: FieldMask::All,
+                highlight: false,
+                prefer_exact: true,
+            },
+            limit: 25,
+            ..SearchRequest::default()
+        };
+        let hits = engine.search(&struct_req).unwrap().hits;
+        assert_eq!(hits.len(), 21);
+        assert!(hits[0].id <= 20, "structured 東京tow top hit must be exact");
+        assert_eq!(hits.last().map(|h| h.id), Some(21));
+    });
+
+    // 3. Multi-index (`SeveralIndexes`): 20 exact `Rust東` in index A, 1 rare `Rust東京` in index B.
+    let dir_a = temp_dir("cjk_prefer_exact_multi_a");
+    let dir_b = temp_dir("cjk_prefer_exact_multi_b");
+    let a = TalonEngine::create_empty(&dir_a.0, IndexSchema::default()).unwrap();
+    let b = TalonEngine::create_empty(&dir_b.0, IndexSchema::default()).unwrap();
+    a.upsert_batch_live((1..=20u64).map(|id| doc(id, "Rust東", "", "same body")).collect())
+        .unwrap();
+    b.upsert_batch_live(vec![doc(21, "Rust東京", "", "same body")]).unwrap();
+
+    for flush in [false, true] {
+        if flush {
+            a.flush_l0(1).unwrap();
+            b.flush_l0(1).unwrap();
+        }
+        let multi = SeveralIndexes::new(vec![("a", &a), ("b", &b)]).unwrap();
+        let req = SearchRequest {
+            query: QueryKind::Prefix {
+                prefix: "Rust東".into(),
+                field_mask: FieldMask::All,
+                highlight: false,
+                prefer_exact: true,
+            },
+            limit: 25,
+            ..SearchRequest::default()
+        };
+        let hits = multi.search(&req).unwrap().hits;
+        assert_eq!(hits.len(), 21, "multi flush={flush}");
+        assert!(hits[0].id <= 20, "multi top hit must be exact Rust東 flush={flush}");
+        assert_eq!(hits.last().map(|h| h.id), Some(21), "multi rare Rust東京 last flush={flush}");
+    }
+}
