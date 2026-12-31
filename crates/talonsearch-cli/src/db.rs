@@ -326,29 +326,47 @@ impl Database {
             (None, Some(t)) => {
                 let (schema, table) = self.table_parts(t)?;
                 let from = format!("{}.{}", self.quote(&schema), self.quote(&table));
-                // One row reveals the columns, so large ones nobody asked for are never read.
-                let mut have: Vec<Column> = Vec::new();
-                self.query(&format!("SELECT * FROM {from} LIMIT 1"), |cols, _| {
-                    have = cols.to_vec();
-                    Ok(())
-                })?;
+                // On MySQL/MariaDB with `source.where`, read column metadata from
+                // `INFORMATION_SCHEMA.COLUMNS` so `INVISIBLE` predicate columns (which `SELECT *`
+                // omits) are discovered identically on empty and populated tables.
+                let mut have: Vec<Column> =
+                    if matches!(self, Self::Mysql(_)) && src.where_.is_some() {
+                        self.table_columns(&schema, &table)?
+                    } else {
+                        Vec::new()
+                    };
                 if have.is_empty() {
-                    // An empty table returns zero rows from `SELECT * ... LIMIT 1`, so read
-                    // catalog column metadata to still validate mapped fields, ID type, and
-                    // `source.where` column names and JSON restrictions.
-                    let catalog_cols = self.table_columns(&schema, &table)?;
-                    if !catalog_cols.is_empty() {
-                        validate_empty_table_columns(&reader, &label, &catalog_cols, ignore_case)?;
+                    // One row reveals the columns, so large ones nobody asked for are never read.
+                    self.query(&format!("SELECT * FROM {from} LIMIT 1"), |cols, _| {
+                        have = cols.to_vec();
+                        Ok(())
+                    })?;
+                    if have.is_empty() {
+                        // An empty table returns zero rows from `SELECT * ... LIMIT 1`, so read
+                        // catalog column metadata to still validate mapped fields, ID type, and
+                        // `source.where` column names and JSON restrictions.
+                        let catalog_cols = self.table_columns(&schema, &table)?;
+                        if !catalog_cols.is_empty() {
+                            validate_empty_table_columns(
+                                &reader,
+                                &label,
+                                &catalog_cols,
+                                ignore_case,
+                            )?;
+                        }
+                        return Ok(());
                     }
-                    return Ok(());
                 }
-                let cols: Vec<String> = reader
-                    .select_list(&label, &have, ignore_case)?
-                    .iter()
-                    .map(|c| self.quote(&c.name))
-                    .collect();
                 let sql_limit = limit.filter(|_| !needs_post_filter);
-                build_table_select_sql(&cols, &from, src.where_.as_ref(), self.dialect(), sql_limit)
+                build_select_sql_for_columns(
+                    &reader,
+                    &label,
+                    &have,
+                    &from,
+                    src.where_.as_ref(),
+                    self.dialect(),
+                    sql_limit,
+                )?
             }
             (None, None) => return Err(fail("source needs `table` or `query`")),
         };
@@ -631,6 +649,28 @@ fn validate_empty_table_columns(
     reader.layout(label, have, ignore_case).map(|_| ())
 }
 
+fn build_select_sql_for_columns(
+    reader: &RowReader,
+    label: &str,
+    have: &[Column],
+    from: &str,
+    predicate: Option<&RowPredicate>,
+    dialect: Dialect,
+    limit: Option<usize>,
+) -> io::Result<String> {
+    let ignore_case = matches!(dialect, Dialect::MySql);
+    // Validate full layout (including ID column type and JSON restrictions) even if the subsequent
+    // SELECT returns zero rows (for example, an empty MySQL table resolved via INFORMATION_SCHEMA).
+    reader.layout(label, have, ignore_case)?;
+    let quote = |name: &str| match dialect {
+        Dialect::Postgres => format!("\"{}\"", name.replace('"', "\"\"")),
+        Dialect::MySql => format!("`{}`", name.replace('`', "``")),
+    };
+    let cols: Vec<String> =
+        reader.select_list(label, have, ignore_case)?.iter().map(|c| quote(&c.name)).collect();
+    Ok(build_table_select_sql(&cols, from, predicate, dialect, limit))
+}
+
 fn build_table_select_sql(
     quoted_cols: &[String],
     from: &str,
@@ -807,19 +847,25 @@ fn position(group: &str, l: &LiveIndex) -> String {
     format!("{} {:016x}", l.rows_id, xxh64(way.as_bytes()))
 }
 
-/// Hashes PostgreSQL `pg_attribute` identities `(attname, attnum, atttypid, atttypmod)` for a
-/// table's `source.where` columns so dropping/re-adding a predicate column or rewriting its type
-/// or typmod (such as `numeric(6,2)` -> `numeric(6,1)`) under the same table OID is detected on
-/// both live catalog polls and follower restarts.
-pub(crate) fn pg_where_col_sig(cols: &[(String, i16, u32, i32)]) -> String {
+/// Hashes PostgreSQL `pg_attribute` + `pg_enum` identities
+/// `(attname, attnum, atttypid, atttypmod, enum_labels)` for a table's `source.where` columns so
+/// dropping/re-adding a predicate column, rewriting its type or typmod (such as `numeric(6,2)` ->
+/// `numeric(6,1)`), or renaming an enum value (`ALTER TYPE ... RENAME VALUE`) under the same table
+/// OID is detected on both live catalog polls and follower restarts.
+pub(crate) fn pg_where_col_sig(cols: &[(String, i16, u32, i32, String)]) -> String {
     let mut sorted = cols.to_vec();
-    sorted
-        .sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)).then(a.3.cmp(&b.3)));
+    sorted.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then(a.1.cmp(&b.1))
+            .then(a.2.cmp(&b.2))
+            .then(a.3.cmp(&b.3))
+            .then(a.4.cmp(&b.4))
+    });
     let mut buf = String::new();
-    for (name, attnum, atttypid, atttypmod) in &sorted {
+    for (name, attnum, atttypid, atttypmod, enum_labels) in &sorted {
         let _ = std::fmt::Write::write_fmt(
             &mut buf,
-            format_args!("{name}:{attnum}:{atttypid}:{atttypmod}\n"),
+            format_args!("{name}:{attnum}:{atttypid}:{atttypmod}:{enum_labels}\n"),
         );
     }
     format!("{:016x}", xxh64(buf.as_bytes()))
@@ -829,7 +875,7 @@ pub(crate) fn pg_where_col_sig(cols: &[(String, i16, u32, i32)]) -> String {
 pub(crate) fn pg_where_col_sig_checked(
     table_label: &str,
     requested: &[String],
-    found: &[(String, i16, u32, i32)],
+    found: &[(String, i16, u32, i32, String)],
 ) -> io::Result<String> {
     for col in requested {
         if !found.iter().any(|(name, ..)| name == col) {
@@ -890,29 +936,40 @@ fn has_saved_oid(data_dir: &Path, group: &str, l: &LiveIndex, oid: Option<u32>) 
     })
 }
 
-/// `true` when `l` has a saved fill marker for the same table OID whose `where` column signature
-/// no longer matches `where_sig` (for example, a `where` column was dropped/re-added or had its
-/// type or typmod altered while the follower was stopped). Resuming the old checkpoint could
-/// replay pre-DDL WAL rows under the previous column definition, so the group must restart from a
-/// fresh replication boundary.
-fn has_stale_where_sig(
+/// `true` when a PostgreSQL filtered index (`source.where` present) needs a fill (whether because
+/// `where` was newly added or changed and `forget_old_positions` removed its prior marker, or
+/// because its saved `where` column signature no longer matches `where_sig`). Resuming an older
+/// group checkpoint into a newly filled filtered index could replay pre-DDL WAL rows under the
+/// previous column definition, so the group must establish a fresh replication boundary.
+fn needs_fresh_where_boundary(
     data_dir: &Path,
     group: &str,
     l: &LiveIndex,
     oid: Option<u32>,
     where_sig: Option<&str>,
 ) -> bool {
-    let (Some(oid), Some(current_sig)) = (oid, where_sig) else {
-        return false;
-    };
-    fs::read(fill_file(data_dir, &l.name)).is_ok_and(|p| {
-        p.starts_with(position(group, l).as_bytes())
-            && matches!(
-                saved_pg_meta(&p),
-                Some((saved_oid, saved_sig))
-                    if saved_oid == oid && saved_sig != Some(current_sig)
-            )
-    })
+    l.source.where_.is_some() && needs_fill(data_dir, group, l, oid, where_sig)
+}
+
+/// Evaluates a live PostgreSQL catalog signature read during `set_look`: an observed signature
+/// mismatch or missing column (`InvalidInput`) triggers `START_OVER`, while transient operational
+/// errors (connection reset, timeout, etc.) propagate untouched so the healthy group checkpoint is
+/// preserved across reconnects.
+fn check_pg_where_sig_result(
+    label: &str,
+    expected_sig: &str,
+    result: io::Result<String>,
+) -> io::Result<()> {
+    match result {
+        Ok(sig) if sig == expected_sig => Ok(()),
+        Ok(_) => {
+            Err(fail(format!("{START_OVER} {label}: a `where` column was altered or replaced")))
+        }
+        Err(e) if e.kind() == io::ErrorKind::InvalidInput => Err(fail(format!(
+            "{START_OVER} {label}: a `where` column was altered or replaced ({e})"
+        ))),
+        Err(e) => Err(e),
+    }
 }
 
 /// Whether an index is up to the saved position of its group, by its file.
@@ -1218,7 +1275,10 @@ fn follow(
             .map_err(|e| io::Error::new(e.kind(), format!("index `{}`: {e}", l.name)))?;
     }
     for l in &mapped {
-        let problems = db.unsupported_mysql_where_columns(&l.source)?;
+        let mut problems = db.unsupported_mysql_where_columns(&l.source)?;
+        if let Some(problem) = db.non_unique_where_id(&l.source, l.engine()?.mapper().id_name())? {
+            problems.push(problem);
+        }
         if !problems.is_empty() {
             return Err(fail(format!("index `{}`: {}", l.name, problems.join("; "))));
         }
@@ -1350,10 +1410,10 @@ fn follow(
             if saved.is_some()
                 && lost.is_none()
                 && live.iter().zip(&where_sigs).any(|(l, sig)| {
-                    has_stale_where_sig(data_dir, group, l, oid_of(l), sig.as_deref())
+                    needs_fresh_where_boundary(data_dir, group, l, oid_of(l), sig.as_deref())
                 })
             {
-                lost = Some("a `where` column was altered or replaced");
+                lost = Some("a filtered table must be filled from a fresh replication boundary");
             }
             let resume = saved.is_some() && lost.is_none();
             if let (Some(why), Some(_)) = (lost, saved) {
@@ -1448,14 +1508,11 @@ fn follow(
                             "{START_OVER} {label}: a `where` column was altered or replaced"
                         )));
                     };
-                    match now.pg_where_signature(label, oid, cols) {
-                        Ok(sig) if sig == *expected_sig => {}
-                        _ => {
-                            return Err(fail(format!(
-                                "{START_OVER} {label}: a `where` column was altered or replaced"
-                            )));
-                        }
-                    }
+                    check_pg_where_sig_result(
+                        label,
+                        expected_sig,
+                        now.pg_where_signature(label, oid, cols),
+                    )?;
                 }
                 Ok(())
             }));
@@ -1863,7 +1920,7 @@ mod tests {
                 Dialect::Postgres,
                 None,
             ),
-            "SELECT \"id\", \"title\", \"published\", \"status\" FROM \"public\".\"products\" WHERE \"published\" IS NOT NULL AND \"status\" IS NOT NULL"
+            "SELECT \"id\", \"title\", \"published\", \"status\" FROM \"public\".\"products\" WHERE \"published\" IS DISTINCT FROM NULL AND \"status\" IS DISTINCT FROM NULL"
         );
         let my_cols = vec!["`id`".into(), "`title`".into()];
         let exists_only =
@@ -2012,36 +2069,65 @@ mod tests {
         let sig_before = pg_where_col_sig_checked(
             "table items",
             &req,
-            &[("published".into(), 3, 16, -1), ("price".into(), 4, 1700, typmod_6_2)],
+            &[
+                ("published".into(), 3, 16, -1, String::new()),
+                ("price".into(), 4, 1700, typmod_6_2, String::new()),
+            ],
         )
         .unwrap();
         let sig_after_drop_add = pg_where_col_sig_checked(
             "table items",
             &req,
-            &[("published".into(), 5, 16, -1), ("price".into(), 4, 1700, typmod_6_2)],
+            &[
+                ("published".into(), 5, 16, -1, String::new()),
+                ("price".into(), 4, 1700, typmod_6_2, String::new()),
+            ],
         )
         .unwrap();
         let sig_after_type_change = pg_where_col_sig_checked(
             "table items",
             &req,
-            &[("published".into(), 3, 25, -1), ("price".into(), 4, 1700, typmod_6_2)],
+            &[
+                ("published".into(), 3, 25, -1, String::new()),
+                ("price".into(), 4, 1700, typmod_6_2, String::new()),
+            ],
         )
         .unwrap();
         let sig_after_typmod_change = pg_where_col_sig_checked(
             "table items",
             &req,
-            &[("published".into(), 3, 16, -1), ("price".into(), 4, 1700, typmod_6_1)],
+            &[
+                ("published".into(), 3, 16, -1, String::new()),
+                ("price".into(), 4, 1700, typmod_6_1, String::new()),
+            ],
+        )
+        .unwrap();
+        let enum_req = vec!["status".to_owned()];
+        let sig_enum_before = pg_where_col_sig_checked(
+            "table items",
+            &enum_req,
+            &[("status".into(), 5, 20_001, -1, "100=active,101=pending".into())],
+        )
+        .unwrap();
+        let sig_enum_renamed = pg_where_col_sig_checked(
+            "table items",
+            &enum_req,
+            &[("status".into(), 5, 20_001, -1, "100=live,101=pending".into())],
         )
         .unwrap();
         assert_ne!(sig_before, sig_after_drop_add);
         assert_ne!(sig_before, sig_after_type_change);
         assert_ne!(sig_before, sig_after_typmod_change);
+        assert_ne!(sig_enum_before, sig_enum_renamed);
 
         // Missing requested column fails `pg_where_col_sig_checked` rather than hashing a subset.
-        let missing_err =
-            pg_where_col_sig_checked("table items", &req, &[("published".into(), 3, 16, -1)])
-                .unwrap_err()
-                .to_string();
+        let missing_err = pg_where_col_sig_checked(
+            "table items",
+            &req,
+            &[("published".into(), 3, 16, -1, String::new())],
+        )
+        .unwrap_err()
+        .to_string();
         assert!(missing_err.contains("has no `where` column `price`"), "{missing_err}");
 
         // Save pre-stop fill marker and checkpoint, then simulate stop -> insert excluded row 99
@@ -2055,33 +2141,29 @@ mod tests {
 
         // Unchanged signature resumes cleanly without invalidating the replication slot.
         assert!(!needs_fill(&dir, group, &live, Some(table_oid), Some(&sig_before)));
-        assert!(!has_stale_where_sig(&dir, group, &live, Some(table_oid), Some(&sig_before)));
+        assert!(!needs_fresh_where_boundary(
+            &dir,
+            group,
+            &live,
+            Some(table_oid),
+            Some(&sig_before)
+        ));
         assert!(has_saved_oid(&dir, group, &live, Some(table_oid)));
 
-        // New `attnum`, new `atttypid`, or new `atttypmod` all mark the saved signature stale so
-        // `follow()` drops `resume`, creates a fresh slot boundary (draining pre-DDL WAL so row 99
-        // inserted before DROP+ADD is never replayed), and refills cleanly.
+        // New `attnum`, new `atttypid`, or new `atttypmod` all require a fresh replication
+        // boundary so `follow()` drops `resume`, creates a fresh slot (draining pre-DDL WAL so
+        // row 99 inserted before DROP+ADD is never replayed), and refills cleanly.
         for changed in [&sig_after_drop_add, &sig_after_type_change, &sig_after_typmod_change] {
             assert!(needs_fill(&dir, group, &live, Some(table_oid), Some(changed)));
-            assert!(has_stale_where_sig(&dir, group, &live, Some(table_oid), Some(changed)));
+            assert!(needs_fresh_where_boundary(&dir, group, &live, Some(table_oid), Some(changed)));
             assert!(has_saved_oid(&dir, group, &live, Some(table_oid)));
         }
 
-        // Verify the restart path clears the old checkpoint, refills without row 99 (now excluded),
-        // records the fresh post-DDL slot LSN (0/3000), and leaves row 99 absent.
-        assert!(has_stale_where_sig(
-            &dir,
-            group,
-            &live,
-            Some(table_oid),
-            Some(&sig_after_drop_add)
-        ));
-        fs::remove_file(&ckpt).unwrap();
-        live.engine().unwrap().delete_live(99).unwrap();
-        save_position(&dir, group, &live, Some(table_oid), Some(&sig_after_drop_add)).unwrap();
-        write_atomic_file(&ckpt, b"0/3000").unwrap();
-        assert!(live.engine().unwrap().get_doc(99).unwrap().is_none());
-        assert!(!has_stale_where_sig(
+        // Adding or changing `source.where` after `forget_old_positions` removes the old fill
+        // marker ALSO requires a fresh replication boundary instead of replaying an older group
+        // checkpoint into the newly filtered index.
+        fs::remove_file(fill_file(&dir, "items")).unwrap();
+        assert!(needs_fresh_where_boundary(
             &dir,
             group,
             &live,
@@ -2089,7 +2171,81 @@ mod tests {
             Some(&sig_after_drop_add)
         ));
 
+        // Verify the restart path clears the old checkpoint, refills without row 99 (now excluded),
+        // records the fresh post-DDL slot LSN (0/3000), and leaves row 99 absent.
+        fs::remove_file(&ckpt).unwrap();
+        live.engine().unwrap().delete_live(99).unwrap();
+        live.engine().unwrap().mark_complete(&live.rows_id).unwrap();
+        save_position(&dir, group, &live, Some(table_oid), Some(&sig_after_drop_add)).unwrap();
+        write_atomic_file(&ckpt, b"0/3000").unwrap();
+        assert!(live.engine().unwrap().get_doc(99).unwrap().is_none());
+        assert!(!needs_fresh_where_boundary(
+            &dir,
+            group,
+            &live,
+            Some(table_oid),
+            Some(&sig_after_drop_add)
+        ));
+
+        // Transient catalog read errors must NOT trigger `START_OVER` (preserving the healthy
+        // checkpoint), whereas a signature mismatch or dropped column (`InvalidInput`) DOES.
+        check_pg_where_sig_result("table items", &sig_before, Ok(sig_before.clone())).unwrap();
+        let mismatch_err =
+            check_pg_where_sig_result("table items", &sig_before, Ok(sig_after_drop_add))
+                .unwrap_err()
+                .to_string();
+        assert!(mismatch_err.contains(START_OVER), "{mismatch_err}");
+        let dropped_err = check_pg_where_sig_result(
+            "table items",
+            &sig_before,
+            Err(fail("table items has no `where` column `published`")),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(dropped_err.contains(START_OVER), "{dropped_err}");
+        let transient_err = check_pg_where_sig_result(
+            "table items",
+            &sig_before,
+            Err(io::Error::new(io::ErrorKind::ConnectionReset, "connection reset")),
+        )
+        .unwrap_err();
+        assert_eq!(transient_err.kind(), io::ErrorKind::ConnectionReset);
+        assert!(!transient_err.to_string().contains(START_OVER), "{transient_err}");
+
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mysql_invisible_predicate_column_builds_explicit_select_whether_empty_or_populated() {
+        use talonsearch_cdc_common::ColumnKind;
+        use talonsearch_core::IndexSchema;
+
+        let schema: IndexSchema =
+            serde_json::from_value(json!({"fields": {"title": "title"}})).unwrap();
+        let mapper = Arc::new(DocMapper::new(&schema));
+        // `published` is an INVISIBLE column present in INFORMATION_SCHEMA.COLUMNS even though
+        // `SELECT *` omits it.
+        let pred = RowPredicate::from_json(&json!({"published": true})).unwrap();
+        let reader = RowReader::for_index_with_where(&mapper, None, Some(pred.clone()));
+        let info_schema_cols = [
+            Column { name: "id".into(), kind: ColumnKind::Number },
+            Column { name: "title".into(), kind: ColumnKind::Text },
+            Column { name: "published".into(), kind: ColumnKind::Bool },
+        ];
+        let sql = build_select_sql_for_columns(
+            &reader,
+            "table items",
+            &info_schema_cols,
+            "`app`.`items`",
+            Some(&pred),
+            Dialect::MySql,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            sql,
+            "SELECT `id`, `title`, `published` FROM `app`.`items` WHERE `published` IS NOT NULL"
+        );
     }
 
     #[test]

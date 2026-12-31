@@ -571,6 +571,11 @@ impl MysqlCdcProcessor {
                         self.extract_engine_and_id(table_id, before)?.map(|(_, id)| id)
                     };
                     if after_excluded {
+                        if before_excluded {
+                            // Excluded -> excluded: this row was not indexed, so do not emit a
+                            // delete (which could also delete a matching doc sharing the ID).
+                            continue;
+                        }
                         let new_id = self
                             .extract_engine_and_id(table_id, after)
                             .ok()
@@ -1540,6 +1545,19 @@ mod tests {
         assert_eq!(engine.get_doc(1).unwrap().unwrap().title, "Published Item");
         assert_eq!(proc.stats.deletes, 1);
         assert_eq!(proc.stats.updates, 1);
+
+        // An excluded -> excluded update sharing id=1 must NOT delete the already-indexed doc 1.
+        proc.apply_raw_event(&update_rows_frame(
+            50,
+            &[(
+                encode_row(1, "Draft Variant", "active", 7, 0),
+                encode_row(1, "Draft Variant v2", "active", 7, 0),
+            )],
+            560,
+        ))
+        .unwrap();
+        assert_eq!(engine.get_doc(1).unwrap().unwrap().title, "Published Item");
+        assert_eq!(proc.stats.deletes, 1);
 
         drop((proc, engine));
         let _ = fs::remove_dir_all(&dir);

@@ -23,6 +23,19 @@ fn in_order(tables: &[FollowedTable]) -> Vec<(String, String)> {
     tables.iter().map(|t| (t.schema.clone(), t.table.clone())).collect()
 }
 
+pub(crate) fn where_id_uniqueness_problem(
+    label: &str,
+    id_col: &str,
+    has_single_col_unique: bool,
+) -> Option<String> {
+    if has_single_col_unique {
+        return None;
+    }
+    Some(format!(
+        "{label}: `where` requires a single-column PRIMARY KEY or UNIQUE index on `{id_col}` so excluded rows cannot share a document ID with matching rows (composite keys are not unique per document ID)"
+    ))
+}
+
 /// See `Database::publishes`.
 #[derive(Debug, Default)]
 pub(crate) struct Publishes {
@@ -488,9 +501,10 @@ impl Database {
         Ok(missing)
     }
 
-    /// Queries `(attname, attnum, atttypid, atttypmod)` from `pg_attribute` for the `where`
-    /// columns of `table_oid`, verifying every requested column exists, and returns their
-    /// deterministic 16-hex signature.
+    /// Queries `(attname, attnum, atttypid, atttypmod, enum_labels)` from `pg_attribute` (and
+    /// `pg_enum` for enum / domain-over-enum / enum-array columns) for the `where` columns of
+    /// `table_oid`, verifying every requested column exists, and returns their deterministic
+    /// 16-hex signature.
     pub(crate) fn pg_where_signature(
         &self,
         table_label: &str,
@@ -499,9 +513,12 @@ impl Database {
     ) -> io::Result<String> {
         let list: Vec<String> = where_cols.iter().map(|c| db::quote_literal(c)).collect();
         let sql = format!(
-            "SELECT attname, attnum::text, atttypid::text, atttypmod::text FROM pg_attribute \
-             WHERE attrelid = {table_oid} AND attnum > 0 AND NOT attisdropped \
-             AND attname IN ({}) ORDER BY attname",
+            "SELECT a.attname, a.attnum::text, a.atttypid::text, a.atttypmod::text, \
+             COALESCE((SELECT string_agg(e.oid::text || '=' || e.enumlabel, ',' ORDER BY e.enumsortorder) \
+                       FROM pg_enum e WHERE e.enumtypid IN (a.atttypid, t.typbasetype, t.typelem)), '') \
+             FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid \
+             WHERE a.attrelid = {table_oid} AND a.attnum > 0 AND NOT a.attisdropped \
+             AND a.attname IN ({}) ORDER BY a.attname",
             list.join(", ")
         );
         let mut cols = Vec::with_capacity(where_cols.len());
@@ -514,9 +531,57 @@ impl Database {
             ) else {
                 continue;
             };
-            cols.push((name.to_owned(), attnum, typid, typmod));
+            let enum_labels = row.get(4).and_then(|v| v.as_deref()).unwrap_or_default().to_owned();
+            cols.push((name.to_owned(), attnum, typid, typmod, enum_labels));
         }
         db::pg_where_col_sig_checked(table_label, where_cols, &cols)
+    }
+
+    /// Checks that a table with `source.where` has a single-column `PRIMARY KEY` or `UNIQUE`
+    /// index on the document ID column so excluded rows can never share a document ID with
+    /// matching rows (for example, on a composite key `(id, locale)`).
+    pub(crate) fn non_unique_where_id(
+        &self,
+        src: &Source,
+        id_col: &str,
+    ) -> io::Result<Option<String>> {
+        if src.where_.is_none() {
+            return Ok(None);
+        }
+        let Some(table_name) = &src.table else {
+            return Ok(None);
+        };
+        let (schema, table) = self.table_parts(table_name)?;
+        let label = format!("{schema}.{table}");
+        let sql = match self {
+            Self::Pg(_) => format!(
+                "SELECT 1 FROM pg_class c \
+                 JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 JOIN pg_index i ON i.indrelid = c.oid \
+                 JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = i.indkey[0] AND NOT a.attisdropped \
+                 WHERE n.nspname = {} AND c.relname = {} \
+                   AND i.indisunique AND i.indisvalid AND i.indisready \
+                   AND i.indpred IS NULL AND i.indnkeyatts = 1 \
+                   AND a.attname = {} LIMIT 1",
+                db::quote_literal(&schema),
+                db::quote_literal(&table),
+                db::quote_literal(id_col),
+            ),
+            Self::Mysql(_) => format!(
+                "SELECT INDEX_NAME FROM INFORMATION_SCHEMA.STATISTICS \
+                 WHERE TABLE_SCHEMA = {} AND TABLE_NAME = {} AND NON_UNIQUE = 0 \
+                 GROUP BY INDEX_NAME \
+                 HAVING COUNT(*) = 1 \
+                   AND MAX(LOWER(COLUMN_NAME)) = LOWER({}) \
+                   AND MAX(CASE WHEN SUB_PART IS NULL THEN 0 ELSE 1 END) = 0 \
+                 LIMIT 1",
+                db::quote_literal(&schema),
+                db::quote_literal(&table),
+                db::quote_literal(id_col),
+            ),
+        };
+        let has_unique = !self.rows(&sql)?.is_empty();
+        Ok(where_id_uniqueness_problem(&label, id_col, has_unique))
     }
 
     /// Reads column names and kinds for a table or view from catalog metadata, so empty tables
@@ -631,6 +696,7 @@ impl Database {
         problems.extend(published.problems.iter().cloned());
         problems.extend(self.wrong_slot(src)?);
         problems.extend(self.unsupported_mysql_where_columns(src)?);
+        problems.extend(self.non_unique_where_id(src, mapper.id_name())?);
         let tables: Vec<FollowedTable> = self
             .needs(src)?
             .into_iter()
@@ -1224,5 +1290,13 @@ mod tests {
         assert!(virt_msg.contains("virtual generated column"), "{virt_msg}");
 
         assert!(run_check(&[]).0.is_ok());
+
+        // Single-column uniqueness validation for `source.where` rejects composite keys.
+        assert!(where_id_uniqueness_problem("public.items", "id", true).is_none());
+        let uniq_err = where_id_uniqueness_problem("public.items", "id", false).unwrap();
+        assert!(
+            uniq_err.contains("single-column PRIMARY KEY or UNIQUE index on `id`"),
+            "{uniq_err}"
+        );
     }
 }
