@@ -198,7 +198,14 @@ describe("docs/openapi.yaml", () => {
     expect(searchBase.properties).toHaveProperty("default_operator");
     expect(searchBase.properties).toHaveProperty("prefix_last_term");
     expect(searchBase.properties).toHaveProperty("include_private");
+    expect(searchBase.properties).toHaveProperty("group_by");
     expect(searchBase.properties["highlight_escape_html"]?.default).toBe(false);
+
+    const searchHit = resolvePointer(spec, "#/components/schemas/SearchHit") as {
+      properties: Record<string, unknown>;
+    };
+    expect(searchHit.properties).toHaveProperty("group_hits");
+    expect(searchHit.properties).toHaveProperty("group_total");
 
     // Heading searchable field tier across FieldMask, TermExplain, and SegmentMeta.
     const fieldMask = resolvePointer(spec, "#/components/schemas/FieldMask") as {
