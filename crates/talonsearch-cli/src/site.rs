@@ -2356,27 +2356,117 @@ const fn is_ascii_char_ws(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\n' | b'\x0b' | b'\x0c' | b'\r')
 }
 
+const fn build_ascii_ws_table() -> [bool; 256] {
+    let mut t = [false; 256];
+    t[b' ' as usize] = true;
+    t[b'\t' as usize] = true;
+    t[b'\n' as usize] = true;
+    t[b'\x0b' as usize] = true;
+    t[b'\x0c' as usize] = true;
+    t[b'\r' as usize] = true;
+    t
+}
+
+static ASCII_WS_TABLE: [bool; 256] = build_ascii_ws_table();
+
+/// SWAR has-zero byte mask: bit `0x80` of each zero byte in `x` (plus possible borrow false
+/// positives in the following byte). Never misses a true zero byte.
+#[inline]
+const fn swar_has_zero_mask(x: u64) -> u64 {
+    x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080
+}
+
+/// SWAR byte-mask of bytes equal to `0x20` in `w` (bit `0x80` of each matching byte). Never
+/// misses a true space; a borrow false positive only ever falls back to the scalar loop.
+#[inline]
+const fn swar_eq_space_mask(w: u64) -> u64 {
+    swar_has_zero_mask(w ^ 0x2020_2020_2020_2020)
+}
+
+/// `true` when `bytes` is already collapsed: printable ASCII (`0x21..=0x7F`) joined by single
+/// spaces, with no leading or trailing space. SWAR over 8-byte words rejects non-ASCII (high
+/// bit), controls (`(b & 0xE0) == 0`), and double spaces; the tail is checked scalar.
+fn chunk_is_clean(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return true;
+    }
+    if bytes[0] == b' ' || bytes[bytes.len() - 1] == b' ' {
+        return false;
+    }
+    let (words, tail) = bytes.as_chunks::<8>();
+    let mut prev_space = false;
+    for c in words {
+        let w = u64::from_le_bytes(*c);
+        if w & 0x8080_8080_8080_8080 != 0 {
+            return false;
+        }
+        let x = w & 0xE0E0_E0E0_E0E0_E0E0;
+        if x.wrapping_sub(0x0101_0101_0101_0101) & !x & 0x8080_8080_8080_8080 != 0 {
+            return false;
+        }
+        let spaces = swar_eq_space_mask(w);
+        if spaces & (spaces << 8) != 0 || (prev_space && c[0] == b' ') {
+            return false;
+        }
+        prev_space = c[7] == b' ';
+    }
+    for &b in tail {
+        if b == b' ' {
+            if prev_space {
+                return false;
+            }
+            prev_space = true;
+        } else if (0x21..=0x7F).contains(&b) {
+            prev_space = false;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+/// Fast path for [`append_collapsed_ws`]: when `s` is already collapsed, append it with one
+/// `push_str` instead of the per-byte scalar loop. Returns `false` without writing anything
+/// when `s` needs collapsing.
+fn append_collapsed_ws_clean(out: &mut String, pending_ws: &mut bool, s: &str) -> bool {
+    if s.is_empty() {
+        return true;
+    }
+    if !chunk_is_clean(s.as_bytes()) {
+        return false;
+    }
+    if *pending_ws {
+        out.push(' ');
+        *pending_ws = false;
+    }
+    out.push_str(s);
+    true
+}
+
 /// Appends `s` into `out`, collapsing all Unicode whitespace runs (`char::is_whitespace`) into a
 /// single ASCII space and omitting leading/trailing whitespace across chunks via `pending_ws`.
 fn append_collapsed_ws(out: &mut String, pending_ws: &mut bool, s: &str) {
+    if append_collapsed_ws_clean(out, pending_ws, s) {
+        return;
+    }
     let bytes = s.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
         if b < 0x80 {
-            if is_ascii_char_ws(b) {
+            if ASCII_WS_TABLE[usize::from(b)] {
                 if !out.is_empty() {
                     *pending_ws = true;
                 }
                 i += 1;
-                while i < bytes.len() && is_ascii_char_ws(bytes[i]) {
+                while i < bytes.len() && ASCII_WS_TABLE[usize::from(bytes[i])] {
                     i += 1;
                 }
                 continue;
             }
             let run_start = i;
             i += 1;
-            while i < bytes.len() && bytes[i] < 0x80 && !is_ascii_char_ws(bytes[i]) {
+            while i < bytes.len() && bytes[i] < 0x80 && !ASCII_WS_TABLE[usize::from(bytes[i])] {
                 i += 1;
             }
             if *pending_ws {
@@ -3700,7 +3790,21 @@ impl<'a> LineCursor<'a> {
     }
 
     fn is_blank(&self) -> bool {
-        self.line[self.byte_idx..].trim().is_empty()
+        // ASCII fast path (first byte decides most lines); a non-ASCII byte falls back to the
+        // Unicode `trim` semantics for tails that start with ASCII whitespace.
+        let bytes = self.line.as_bytes();
+        let mut i = self.byte_idx;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b >= 0x80 {
+                return self.line[self.byte_idx..].trim().is_empty();
+            }
+            if !ASCII_WS_TABLE[usize::from(b)] {
+                return false;
+            }
+            i += 1;
+        }
+        true
     }
 
     fn leading_cols(&self) -> usize {
@@ -4441,7 +4545,22 @@ fn flush_raw_leaf<'a>(
 /// definitions across the whole document before inline HTML filtering, and emits a flat
 /// `Vec<MdBlock>` used for both title discovery and streaming section emission.
 fn parse_markdown_blocks(body_md: &str) -> ParsedMarkdown<'_> {
-    let lines: Vec<&str> = body_md.lines().map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
+    let lines: Vec<&str> = {
+        let bytes = body_md.as_bytes();
+        let mut v: Vec<&str> = Vec::with_capacity(bytes.len() / 64 + 1);
+        let mut start = 0usize;
+        while let Some(off) = memchr::memchr(b'\n', &bytes[start..]) {
+            let end = start + off;
+            let line = &body_md[start..end];
+            v.push(line.strip_suffix('\r').unwrap_or(line));
+            start = end + 1;
+        }
+        if start < bytes.len() {
+            let line = &body_md[start..];
+            v.push(line.strip_suffix('\r').unwrap_or(line));
+        }
+        v
+    };
     let mut link_defs: FxHashSet<String> = FxHashSet::default();
     let mut raw_blocks: Vec<RawMdBlock<'_>> = Vec::new();
     let mut containers: Vec<MdContainer> = Vec::new();
@@ -5412,31 +5531,6 @@ const TRIG_BRACKET: u8 = 1 << 2;
 const TRIG_DELIM: u8 = 1 << 3;
 const TRIG_AMP: u8 = 1 << 4;
 
-const fn build_inline_trigger_flags() -> [u8; 256] {
-    let mut t = [0u8; 256];
-    t[b'\\' as usize] = TRIG_BACKSLASH;
-    t[b'`' as usize] = TRIG_BACKTICK;
-    t[b'[' as usize] = TRIG_BRACKET;
-    t[b'*' as usize] = TRIG_DELIM;
-    t[b'_' as usize] = TRIG_DELIM;
-    t[b'~' as usize] = TRIG_DELIM;
-    t[b'&' as usize] = TRIG_AMP;
-    t
-}
-
-static INLINE_TRIGGER_FLAGS: [u8; 256] = build_inline_trigger_flags();
-
-const fn build_pass1_special() -> [bool; 256] {
-    let mut t = [false; 256];
-    t[b'\\' as usize] = true;
-    t[b'`' as usize] = true;
-    t[b'[' as usize] = true;
-    t[b']' as usize] = true;
-    t
-}
-
-static PASS1_SPECIAL: [bool; 256] = build_pass1_special();
-
 const fn build_pass2_special() -> [bool; 256] {
     let mut t = [false; 256];
     t[b'\\' as usize] = true;
@@ -5559,6 +5653,29 @@ fn match_delim_stack(
     rem
 }
 
+/// Trigger presence bits for `bytes` via `memchr` probes (each stops at its first hit), instead
+/// of a scalar per-byte table scan.
+#[inline]
+fn inline_trigger_flags(bytes: &[u8]) -> u8 {
+    let mut flags = 0u8;
+    if memchr::memchr(b'\\', bytes).is_some() {
+        flags |= TRIG_BACKSLASH;
+    }
+    if memchr::memchr(b'`', bytes).is_some() {
+        flags |= TRIG_BACKTICK;
+    }
+    if memchr::memchr(b'[', bytes).is_some() {
+        flags |= TRIG_BRACKET;
+    }
+    if memchr::memchr3(b'*', b'_', b'~', bytes).is_some() {
+        flags |= TRIG_DELIM;
+    }
+    if memchr::memchr(b'&', bytes).is_some() {
+        flags |= TRIG_AMP;
+    }
+    flags
+}
+
 #[cfg(test)]
 fn strip_inline_markdown(input: &str) -> String {
     strip_inline_markdown_with_refs(input, &FxHashSet::default()).into_owned()
@@ -5569,10 +5686,7 @@ fn strip_inline_markdown_with_refs<'a>(
     input: &'a str,
     link_defs: &FxHashSet<String>,
 ) -> Cow<'a, str> {
-    let mut flags = 0u8;
-    for &b in input.as_bytes() {
-        flags |= INLINE_TRIGGER_FLAGS[usize::from(b)];
-    }
+    let flags = inline_trigger_flags(input.as_bytes());
     if flags == 0 {
         return Cow::Borrowed(input);
     }
@@ -5595,10 +5709,7 @@ fn strip_inline_markdown_into<F: FnMut(&str)>(
     mut emit: F,
 ) {
     let bytes = input.as_bytes();
-    let mut flags = 0u8;
-    for &b in bytes {
-        flags |= INLINE_TRIGGER_FLAGS[usize::from(b)];
-    }
+    let flags = inline_trigger_flags(bytes);
     if flags == 0 {
         emit(input);
         return;
@@ -5687,9 +5798,13 @@ fn strip_inline_markdown_into<F: FnMut(&str)>(
                         i = memchr::memchr2(b'\\', b'`', &bytes[i..])
                             .map_or(bytes.len(), |off| i + off);
                     } else {
-                        while i < bytes.len() && !PASS1_SPECIAL[usize::from(bytes[i])] {
-                            i += 1;
-                        }
+                        let first_off = memchr::memchr2(b'\\', b'`', &bytes[i..]);
+                        let second_off = memchr::memchr2(b'[', b']', &bytes[i..]);
+                        i += match (first_off, second_off) {
+                            (Some(left_off), Some(right_off)) => left_off.min(right_off),
+                            (Some(only_off), None) | (None, Some(only_off)) => only_off,
+                            (None, None) => bytes.len() - i,
+                        };
                     }
                 }
             }
@@ -5870,6 +5985,16 @@ fn strip_inline_markdown_into<F: FnMut(&str)>(
                     if simple_delim_scan {
                         i = memchr::memchr3(b'*', b'_', b'~', &bytes[i..])
                             .map_or(bytes.len(), |off| i + off);
+                    } else if !has_code_spans && !has_link_tails {
+                        // Only backslash escapes and delimiters need arm processing here; the
+                        // code-span/link arms are inactive without their maps.
+                        let delim_off = memchr::memchr3(b'*', b'_', b'~', &bytes[i..]);
+                        let backslash_off = memchr::memchr(b'\\', &bytes[i..]);
+                        i += match (delim_off, backslash_off) {
+                            (Some(left_off), Some(right_off)) => left_off.min(right_off),
+                            (Some(only_off), None) | (None, Some(only_off)) => only_off,
+                            (None, None) => bytes.len() - i,
+                        };
                     } else {
                         while i < bytes.len() && !PASS2_SPECIAL[usize::from(bytes[i])] {
                             i += 1;
@@ -5925,8 +6050,21 @@ fn strip_inline_markdown_into<F: FnMut(&str)>(
         let b = bytes[i];
         if !PASS2_SPECIAL[usize::from(b)] {
             i += 1;
-            while i < bytes.len() && !PASS2_SPECIAL[usize::from(bytes[i])] {
-                i += 1;
+            if has_code_spans || has_link_tails {
+                while i < bytes.len() && !PASS2_SPECIAL[usize::from(bytes[i])] {
+                    i += 1;
+                }
+            } else if any_stripped {
+                // Only backslash escapes and stripped delimiters need processing here.
+                let delim_off = memchr::memchr3(b'*', b'_', b'~', &bytes[i..]);
+                let backslash_off = memchr::memchr(b'\\', &bytes[i..]);
+                i += match (delim_off, backslash_off) {
+                    (Some(left_off), Some(right_off)) => left_off.min(right_off),
+                    (Some(only_off), None) | (None, Some(only_off)) => only_off,
+                    (None, None) => bytes.len() - i,
+                };
+            } else {
+                i = memchr::memchr(b'\\', &bytes[i..]).map_or(bytes.len(), |off| i + off);
             }
             continue;
         }
@@ -6014,6 +6152,24 @@ fn strip_inline_markdown_into<F: FnMut(&str)>(
 /// Writes a GitHub-compatible heading anchor slug into `slug` (reusing its allocation).
 fn github_slug_into(heading: &str, slug: &mut String) {
     slug.clear();
+    if heading.is_ascii() {
+        // `trim_ascii` keeps `\x0b`, which Unicode `trim` (and the slug loop below) treats as
+        // whitespace; trim the full ASCII whitespace set so edge VT cannot become a `-`.
+        let trimmed =
+            heading.trim_matches(|c| matches!(c, ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r'));
+        for &b in trimmed.as_bytes() {
+            match b {
+                b'A'..=b'Z' => slug.push(char::from(b.to_ascii_lowercase())),
+                b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' => slug.push(char::from(b)),
+                _ if is_ascii_char_ws(b) => slug.push('-'),
+                _ => {}
+            }
+        }
+        if slug.is_empty() {
+            slug.push_str("section");
+        }
+        return;
+    }
     for ch in heading.trim().chars() {
         if ch.is_alphanumeric() {
             for lower in ch.to_lowercase() {
@@ -6477,34 +6633,65 @@ fn push_json_str(out: &mut Vec<u8>, text: &str) {
     let mut start = 0usize;
     let mut i = 0usize;
     while i < bytes.len() {
-        let b = bytes[i];
-        if b < 0x20 || b == b'"' || b == b'\\' {
-            if start < i {
-                out.extend_from_slice(&bytes[start..i]);
-            }
-            match b {
-                b'"' => out.extend_from_slice(b"\\\""),
-                b'\\' => out.extend_from_slice(b"\\\\"),
-                b'\n' => out.extend_from_slice(b"\\n"),
-                b'\r' => out.extend_from_slice(b"\\r"),
-                b'\t' => out.extend_from_slice(b"\\t"),
-                0x08 => out.extend_from_slice(b"\\b"),
-                0x0c => out.extend_from_slice(b"\\f"),
-                _ => {
-                    const HEX: &[u8; 16] = b"0123456789abcdef";
-                    out.extend_from_slice(&[
-                        b'\\',
-                        b'u',
-                        b'0',
-                        b'0',
-                        HEX[usize::from(b >> 4)],
-                        HEX[usize::from(b & 0x0f)],
-                    ]);
+        // SWAR-scan for the next byte needing escape (`< 0x20`, `"`, or `\`), jumping 8 bytes
+        // at a time; candidates are verified scalar because SWAR zero masks can overshoot by
+        // one byte after a true hit.
+        let mut pos = i;
+        let found = loop {
+            let rem = &bytes[pos..];
+            if rem.len() < 8 {
+                let mut j = pos;
+                while j < bytes.len() && !(bytes[j] < 0x20 || bytes[j] == b'"' || bytes[j] == b'\\')
+                {
+                    j += 1;
                 }
+                break j;
             }
-            start = i + 1;
+            let w = u64::from_le_bytes(rem[..8].try_into().unwrap());
+            let x = w & 0xE0E0_E0E0_E0E0_E0E0;
+            let m = swar_has_zero_mask(x)
+                | swar_has_zero_mask(w ^ 0x2222_2222_2222_2222)
+                | swar_has_zero_mask(w ^ 0x5C5C_5C5C_5C5C_5C5C);
+            if m == 0 {
+                pos += 8;
+                continue;
+            }
+            let idx = pos + (m.trailing_zeros() as usize / 8);
+            if bytes[idx] < 0x20 || bytes[idx] == b'"' || bytes[idx] == b'\\' {
+                break idx;
+            }
+            pos = idx + 1;
+        };
+        i = found;
+        if i >= bytes.len() {
+            break;
         }
-        i += 1;
+        let b = bytes[i];
+        if start < i {
+            out.extend_from_slice(&bytes[start..i]);
+        }
+        match b {
+            b'"' => out.extend_from_slice(b"\\\""),
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            b'\n' => out.extend_from_slice(b"\\n"),
+            b'\r' => out.extend_from_slice(b"\\r"),
+            b'\t' => out.extend_from_slice(b"\\t"),
+            0x08 => out.extend_from_slice(b"\\b"),
+            0x0c => out.extend_from_slice(b"\\f"),
+            _ => {
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                out.extend_from_slice(&[
+                    b'\\',
+                    b'u',
+                    b'0',
+                    b'0',
+                    HEX[usize::from(b >> 4)],
+                    HEX[usize::from(b & 0x0f)],
+                ]);
+            }
+        }
+        start = i + 1;
+        i = start;
     }
     if start < bytes.len() {
         out.extend_from_slice(&bytes[start..]);
@@ -7249,6 +7436,14 @@ echo "real_code_output"
         assert_eq!(github_slug("What's New?"), "whats-new");
         assert_eq!(github_slug("C++ & Rust"), "c--rust");
         assert_eq!(github_slug("Café 2.0"), "café-20");
+        // Vertical tabs at the edges trim like other whitespace; interior VT becomes `-`.
+        assert_eq!(github_slug("\x0bHello\x0bWorld\x0b"), "hello-world");
+        // An empty collapse chunk is a no-op and must not consume a pending separator.
+        let mut out = String::from("a");
+        let mut pending_ws = true;
+        append_collapsed_ws(&mut out, &mut pending_ws, "");
+        assert_eq!(out, "a");
+        assert!(pending_ws);
 
         let md = "# Top\n\n## Setup & Install\nOne\n\n## Setup & Install\nTwo\n\n## Setup & Install\nThree\n";
         let docs = extract_markdown(md, "/p", "p", true);
