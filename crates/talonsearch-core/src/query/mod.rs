@@ -794,13 +794,16 @@ pub(super) fn demote_dead_prefer_exact_prefixes(
         }
     }
     fn collapse_pair(list: &mut Vec<QueryKind>, expect_all: bool) {
+        let fits = |terms: &[String], req_all: bool| {
+            req_all == expect_all || (terms.len() == 1 && !is_cjk_compound(&terms[0]))
+        };
         if list.len() == 2 {
             let can_merge = matches!(
                 (&list[0], &list[1]),
                 (
                     QueryKind::Terms { terms: t0, require_all: r0, field_mask: f0, .. },
-                    QueryKind::Terms { terms: t1, field_mask: f1, .. }
-                ) if (*r0 == expect_all || t0.len() == 1) && f0 == f1 && t1.len() == 1
+                    QueryKind::Terms { terms: t1, require_all: r1, field_mask: f1, .. }
+                ) if f0 == f1 && t1.len() == 1 && fits(t0, *r0) && fits(t1, *r1)
             );
             if can_merge {
                 if let Some(QueryKind::Terms { mut terms, .. }) = list.pop() {
