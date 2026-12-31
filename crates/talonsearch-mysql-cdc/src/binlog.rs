@@ -285,6 +285,8 @@ pub struct BinlogDecoder {
     pub table_maps: FxHashMap<u64, TableMapInfo>,
     /// Optional set of tracked `schema.table` keys; unmapped tables skip row decoding completely.
     pub tracked_tables: Option<FxHashSet<String>>,
+    /// `true` when MySQL/MariaDB reports `@@global.lower_case_table_names != 0`.
+    pub case_insensitive_tables: bool,
     /// Optional external unsigned flags per `schema.table` (populated from `INFORMATION_SCHEMA`).
     pub table_unsigned: FxHashMap<String, Vec<bool>>,
     /// Optional external ENUM value labels per `schema.table` (populated from `INFORMATION_SCHEMA`).
@@ -411,17 +413,23 @@ impl BinlogDecoder {
                 let key = format!("{}.{}", tm.schema, tm.table);
                 // Always evict any previous mapping for this reused table_id.
                 self.table_maps.remove(&tm.table_id);
-                let is_tracked =
-                    self.tracked_tables.as_ref().is_none_or(|tracked| tracked.contains(&key));
-                if is_tracked {
+                let tracked_key = match &self.tracked_tables {
+                    None => Some(key.clone()),
+                    Some(tracked) if tracked.contains(&key) => Some(key.clone()),
+                    Some(tracked) if self.case_insensitive_tables => {
+                        tracked.iter().find(|t| t.eq_ignore_ascii_case(&key)).cloned()
+                    }
+                    Some(_) => None,
+                };
+                if let Some(lookup_key) = tracked_key {
                     // What the event says is right for its rows. The columns read from the server may
                     // have moved since.
-                    if let Some(ext_u) = self.table_unsigned.get(&key) {
+                    if let Some(ext_u) = self.table_unsigned.get(&lookup_key) {
                         if !tm.has_signedness && ext_u.len() == tm.column_types.len() {
                             tm.unsigned_flags.clone_from(ext_u);
                         }
                     }
-                    if let Some(known) = self.table_labels.get(&key) {
+                    if let Some(known) = self.table_labels.get(&lookup_key) {
                         if tm.labels.iter().all(Option::is_none)
                             && known.len() == tm.column_types.len()
                         {

@@ -1489,11 +1489,13 @@ fn follow(
     let mysql_server_known =
         matches!(db, Database::Mysql(_)) && data_dir.join(format!(".mysql-{key}.server")).exists();
     for l in &mapped {
-        let id_col = l.engine()?.mapper().id_name();
-        let mut problems = db.unsupported_mysql_where_columns(&l.source, id_col)?;
+        let mapper = l.engine()?.mapper();
+        let mut problems = db.unsupported_mysql_where_columns(&l.source, mapper)?;
         let allow_absent_mysql =
             mysql_server_known && was_previously_synced_filtered(data_dir, group, l);
-        if let Some(problem) = db.non_unique_where_id(&l.source, id_col, allow_absent_mysql)? {
+        if let Some(problem) =
+            db.non_unique_where_id(&l.source, mapper.id_name(), allow_absent_mysql)?
+        {
             problems.push(problem);
         }
         if !problems.is_empty() {

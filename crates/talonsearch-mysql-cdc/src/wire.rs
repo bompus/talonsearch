@@ -531,11 +531,12 @@ impl MysqlConn {
         Ok((cols.into_iter().map(|c| c.name).collect(), rows))
     }
 
-    fn verify_binlog_settings(&mut self) -> io::Result<()> {
-        let (_, rows) =
-            self.query_text("SELECT @@global.binlog_format, @@global.binlog_row_image")?;
+    fn verify_binlog_settings(&mut self) -> io::Result<bool> {
+        let (_, rows) = self.query_text(
+            "SELECT @@global.binlog_format, @@global.binlog_row_image, @@global.lower_case_table_names",
+        )?;
         let Some(row) = rows.first() else {
-            return Ok(());
+            return Ok(false);
         };
         let fmt = row.first().and_then(|o| o.as_deref()).unwrap_or("");
         let img = row.get(1).and_then(|o| o.as_deref()).unwrap_or("");
@@ -555,7 +556,12 @@ impl MysqlConn {
                 ),
             ));
         }
-        Ok(())
+        let case_insensitive = row
+            .get(2)
+            .and_then(|o| o.as_deref())
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .is_some_and(|v| v != 0);
+        Ok(case_insensitive)
     }
 
     fn register_slave(&mut self, server_id: u32) -> io::Result<()> {
@@ -1034,21 +1040,32 @@ fn introspect_table_columns(
                     if let Some(reader) = id {
                         reader.check_id(&label, mysql_kind_by_name(raw_type))?;
                     }
-                    if let Some(pred) = reader.as_ref().and_then(|r| r.row_predicate()) {
-                        if is_virtual && pred.columns().any(|c| c.eq_ignore_ascii_case(&cname)) {
-                            return Err(unsupported_where_virtual_generated_error(&label, &cname));
-                        }
-                        if pred.value_columns().any(|c| c.eq_ignore_ascii_case(&cname)) {
-                            if let Some(reason) = unsupported_where_column_type(raw_type) {
-                                return Err(unsupported_where_column_type_error(
-                                    &label, &cname, raw_type, reason,
-                                ));
-                            }
-                            if let Some(charset) = r.get(2).and_then(|o| o.as_deref()) {
-                                if !is_supported_where_charset(charset) {
-                                    return Err(unsupported_where_charset_error(
-                                        &label, &cname, charset,
+                    if let Some(reader) = reader.as_ref() {
+                        if let Some(pred) = reader.row_predicate() {
+                            if is_virtual {
+                                if pred.columns().any(|c| c.eq_ignore_ascii_case(&cname)) {
+                                    return Err(unsupported_where_virtual_generated_error(
+                                        &label, &cname, true,
                                     ));
+                                }
+                                if reader.mapped_columns().any(|c| c.eq_ignore_ascii_case(&cname)) {
+                                    return Err(unsupported_where_virtual_generated_error(
+                                        &label, &cname, false,
+                                    ));
+                                }
+                            }
+                            if pred.value_columns().any(|c| c.eq_ignore_ascii_case(&cname)) {
+                                if let Some(reason) = unsupported_where_column_type(raw_type) {
+                                    return Err(unsupported_where_column_type_error(
+                                        &label, &cname, raw_type, reason,
+                                    ));
+                                }
+                                if let Some(charset) = r.get(2).and_then(|o| o.as_deref()) {
+                                    if !is_supported_where_charset(charset) {
+                                        return Err(unsupported_where_charset_error(
+                                            &label, &cname, charset,
+                                        ));
+                                    }
                                 }
                             }
                         }
@@ -1110,7 +1127,8 @@ fn run_replication_session(
 ) -> io::Result<()> {
     processor.begin_session();
     let mut conn = connect_expected(cfg)?;
-    conn.verify_binlog_settings()?;
+    let case_insensitive_tables = conn.verify_binlog_settings()?;
+    processor.set_case_insensitive_tables(case_insensitive_tables);
     introspect_table_columns(&mut conn, processor)?;
 
     let at = processor.checkpoint();

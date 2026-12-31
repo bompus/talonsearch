@@ -53,6 +53,57 @@ pub(crate) fn pg_where_id_uniqueness_sql(schema: &str, table: &str, id_col: &str
     )
 }
 
+pub(crate) fn mysql_where_column_problems_from_rows(
+    label: &str,
+    pred: &talonsearch_cdc_common::RowPredicate,
+    mapped_cols: &[String],
+    rows: &[db::Row],
+) -> Vec<String> {
+    let all_cols: Vec<&str> = pred.columns().collect();
+    let value_cols: Vec<&str> = pred.value_columns().collect();
+    let mut problems = Vec::new();
+    for row in rows {
+        let Some(col) = row.first().and_then(|v| v.as_deref()) else { continue };
+        let is_where_col = all_cols.iter().any(|c| c.eq_ignore_ascii_case(col));
+        let is_mapped_col = mapped_cols.iter().any(|c| c.eq_ignore_ascii_case(col));
+        if !is_where_col && !is_mapped_col {
+            continue;
+        }
+        if let Some(extra) = row.get(3).and_then(|v| v.as_deref()) {
+            if talonsearch_mysql_cdc::is_virtual_generated_extra(extra) {
+                problems.push(
+                    talonsearch_mysql_cdc::unsupported_where_virtual_generated_error(
+                        label,
+                        col,
+                        is_where_col,
+                    )
+                    .to_string(),
+                );
+                continue;
+            }
+        }
+        if !value_cols.iter().any(|c| c.eq_ignore_ascii_case(col)) {
+            continue;
+        }
+        if let Some(col_type) = row.get(1).and_then(|v| v.as_deref()) {
+            if let Some(reason) = talonsearch_mysql_cdc::unsupported_where_column_type(col_type) {
+                problems.push(format!(
+                    "{label}: `where.{col}` has unsupported MySQL {reason} `{col_type}`; `where` value predicates on live MySQL tables cannot use BINARY/VARBINARY/BLOB, ZEROFILL, FLOAT/DOUBLE/REAL, or YEAR columns (use `exists` only, or set `every` to poll instead)"
+                ));
+                continue;
+            }
+        }
+        if let Some(cs) = row.get(2).and_then(|v| v.as_deref()) {
+            if !talonsearch_mysql_cdc::is_supported_where_charset(cs) {
+                problems.push(format!(
+                    "{label}: `where.{col}` uses MySQL character set `{cs}`; `where` value predicates on live MySQL tables require UTF-8 or ASCII columns (utf8mb4, utf8mb3, utf8, or ascii), or set `every` to poll instead"
+                ));
+            }
+        }
+    }
+    problems
+}
+
 pub(crate) fn mysql_where_fk_problems_from_rows(
     label: &str,
     id_col: &str,
@@ -786,63 +837,37 @@ impl Database {
         }
     }
 
-    /// On MySQL/MariaDB, live `source.where` predicates cannot target `VIRTUAL GENERATED` columns
-    /// (including `exists`), and value predicates require UTF-8 or ASCII character sets (`utf8mb4`,
-    /// `utf8mb3`, `utf8`, or `ascii`) and cannot target `BINARY`/`VARBINARY`/`BLOB`, `ZEROFILL`,
-    /// `FLOAT`/`DOUBLE`/`REAL`, or `YEAR` columns whose SQL text formatting can differ from binlog
-    /// decoding.
+    /// On MySQL/MariaDB, live `source.where` tables cannot use `VIRTUAL GENERATED` columns as
+    /// predicate or mapped document columns (including `exists`), value predicates require UTF-8
+    /// or ASCII character sets (`utf8mb4`, `utf8mb3`, `utf8`, or `ascii`) and cannot target
+    /// `BINARY`/`VARBINARY`/`BLOB`, `ZEROFILL`, `FLOAT`/`DOUBLE`/`REAL`, or `YEAR` columns whose
+    /// SQL text formatting can differ from binlog decoding, and affected servers reject foreign
+    /// keys that mutate rows without binlog row events.
     pub(crate) fn unsupported_mysql_where_columns(
         &self,
         src: &Source,
-        id_col: &str,
+        mapper: &DocMapper,
     ) -> io::Result<Vec<String>> {
         let Self::Mysql(_) = self else { return Ok(Vec::new()) };
         let (Some(table_name), Some(pred)) = (&src.table, &src.where_) else {
             return Ok(Vec::new());
         };
         let all_cols: Vec<&str> = pred.columns().collect();
-        let value_cols: Vec<&str> = pred.value_columns().collect();
+        let mut mapped_cols: Vec<String> =
+            mapper.source_columns().into_iter().map(|(name, _)| name).collect();
+        if let Some(sd) = &src.soft_delete {
+            mapped_cols.push(sd.clone());
+        }
         let (schema, table) = self.table_parts(table_name)?;
+        let label = format!("{schema}.{table}");
         let sql = format!(
             "SELECT COLUMN_NAME, COLUMN_TYPE, CHARACTER_SET_NAME, EXTRA FROM INFORMATION_SCHEMA.COLUMNS \
              WHERE TABLE_SCHEMA = {} AND TABLE_NAME = {}",
             db::quote_literal(&schema),
             db::quote_literal(&table)
         );
-        let mut problems = Vec::new();
-        for row in self.rows(&sql)? {
-            let Some(col) = row.first().and_then(|v| v.as_deref()) else { continue };
-            if !all_cols.iter().any(|c| c.eq_ignore_ascii_case(col)) {
-                continue;
-            }
-            if let Some(extra) = row.get(3).and_then(|v| v.as_deref()) {
-                if talonsearch_mysql_cdc::is_virtual_generated_extra(extra) {
-                    problems.push(format!(
-                        "{schema}.{table}: `where.{col}` targets a MySQL VIRTUAL GENERATED column, whose values may be omitted from binlog row images; materialize it as STORED GENERATED or set `every` to poll instead"
-                    ));
-                    continue;
-                }
-            }
-            if !value_cols.iter().any(|c| c.eq_ignore_ascii_case(col)) {
-                continue;
-            }
-            if let Some(col_type) = row.get(1).and_then(|v| v.as_deref()) {
-                if let Some(reason) = talonsearch_mysql_cdc::unsupported_where_column_type(col_type)
-                {
-                    problems.push(format!(
-                        "{schema}.{table}: `where.{col}` has unsupported MySQL {reason} `{col_type}`; `where` value predicates on live MySQL tables cannot use BINARY/VARBINARY/BLOB, ZEROFILL, FLOAT/DOUBLE/REAL, or YEAR columns (use `exists` only, or set `every` to poll instead)"
-                    ));
-                    continue;
-                }
-            }
-            if let Some(cs) = row.get(2).and_then(|v| v.as_deref()) {
-                if !talonsearch_mysql_cdc::is_supported_where_charset(cs) {
-                    problems.push(format!(
-                        "{schema}.{table}: `where.{col}` uses MySQL character set `{cs}`; `where` value predicates on live MySQL tables require UTF-8 or ASCII columns (utf8mb4, utf8mb3, utf8, or ascii), or set `every` to poll instead"
-                    ));
-                }
-            }
-        }
+        let mut problems =
+            mysql_where_column_problems_from_rows(&label, pred, &mapped_cols, &self.rows(&sql)?);
         let fk_sql = format!(
             "SELECT kcu.COLUMN_NAME, rc.CONSTRAINT_NAME, rc.DELETE_RULE, rc.UPDATE_RULE \
              FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE kcu \
@@ -866,10 +891,9 @@ impl Database {
                 .flatten()
                 .next()
                 .unwrap_or_default();
-            let label = format!("{schema}.{table}");
             problems.extend(mysql_where_fk_problems_from_rows(
                 &label,
-                id_col,
+                mapper.id_name(),
                 &all_cols,
                 &server_version,
                 &fk_rows,
@@ -890,7 +914,7 @@ impl Database {
         let mut problems = self.missing_server_settings(false)?;
         problems.extend(published.problems.iter().cloned());
         problems.extend(self.wrong_slot(src)?);
-        problems.extend(self.unsupported_mysql_where_columns(src, mapper.id_name())?);
+        problems.extend(self.unsupported_mysql_where_columns(src, mapper)?);
         problems.extend(self.non_unique_where_id(src, mapper.id_name(), false)?);
         let tables: Vec<FollowedTable> = self
             .needs(src)?
@@ -1508,6 +1532,48 @@ mod tests {
             !pg_uniq_sql.contains("c.relkind = 'p'"),
             "declaratively partitioned tables must stay accepted: {pg_uniq_sql}"
         );
+
+        // Live MySQL/MariaDB `VIRTUAL GENERATED` preflight rejects BOTH predicate columns AND
+        // mapped document columns (like `title`), while allowing `STORED GENERATED` columns and
+        // unmapped virtual columns (polled `every` sources do not run this live check).
+        let pred =
+            talonsearch_cdc_common::RowPredicate::from_json(&json!({"published": true})).unwrap();
+        let vgen_problems = mysql_where_column_problems_from_rows(
+            "app.items",
+            &pred,
+            &["id".into(), "title".into(), "body".into()],
+            &[
+                vec![
+                    Some("title".into()),
+                    Some("varchar(255)".into()),
+                    Some("utf8mb4".into()),
+                    Some("VIRTUAL GENERATED".into()),
+                ],
+                vec![
+                    Some("body".into()),
+                    Some("text".into()),
+                    Some("utf8mb4".into()),
+                    Some("STORED GENERATED".into()),
+                ],
+                vec![
+                    Some("unused_vgen".into()),
+                    Some("varchar(64)".into()),
+                    Some("utf8mb4".into()),
+                    Some("VIRTUAL GENERATED".into()),
+                ],
+                vec![
+                    Some("published".into()),
+                    Some("tinyint(1)".into()),
+                    None,
+                    Some(String::new()),
+                ],
+            ],
+        );
+        assert_eq!(vgen_problems.len(), 1, "{vgen_problems:?}");
+        assert!(vgen_problems[0].contains("mapped column `title`"), "{}", vgen_problems[0]);
+        assert!(vgen_problems[0].contains("VIRTUAL GENERATED"), "{}", vgen_problems[0]);
+        assert!(vgen_problems[0].contains("STORED GENERATED"), "{}", vgen_problems[0]);
+        assert!(vgen_problems[0].contains("every"), "{}", vgen_problems[0]);
 
         // Live MySQL/MariaDB FK action validation rejects on MariaDB and MySQL < 9.6:
         // - ON DELETE CASCADE on ANY column of the filtered table (even a non-predicate column

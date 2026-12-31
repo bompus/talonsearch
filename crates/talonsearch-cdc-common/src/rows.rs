@@ -724,6 +724,12 @@ impl RowReader {
         self.mapper.id_name()
     }
 
+    /// All column names this reader may read for a document (ID, explicit fields, optional
+    /// default fields, and `soft_delete` when configured).
+    pub fn mapped_columns(&self) -> impl Iterator<Item = &str> + '_ {
+        self.wanted.iter().map(|(name, _, _)| name.as_str()).chain(self.soft_delete_col.as_deref())
+    }
+
     /// Configured `source.where` predicate, if any.
     pub const fn row_predicate(&self) -> Option<&RowPredicate> {
         self.row_predicate.as_ref()

@@ -242,11 +242,17 @@ where
     problems
 }
 
-pub(crate) fn unsupported_where_virtual_generated_error(label: &str, col: &str) -> io::Error {
+pub fn unsupported_where_virtual_generated_error(
+    label: &str,
+    col: &str,
+    is_where_col: bool,
+) -> io::Error {
+    let target =
+        if is_where_col { format!("`where.{col}`") } else { format!("mapped column `{col}`") };
     io::Error::new(
         io::ErrorKind::InvalidInput,
         format!(
-            "{label}: `where.{col}` targets a MySQL VIRTUAL GENERATED column, whose values may be omitted from binlog row images; materialize it as STORED GENERATED or set `every` to poll instead"
+            "{label}: {target} is a MySQL VIRTUAL GENERATED column, whose values may be omitted from binlog row images even with binlog_row_image=FULL; materialize it as STORED GENERATED or set `every` to poll instead"
         ),
     )
 }
@@ -379,6 +385,9 @@ pub struct MysqlCdcProcessor {
     /// (full startup ownership and predicate revalidation) if recreated or seen again, even after
     /// `set_table_metadata` loads column metadata.
     needs_revalidation: FxHashSet<String>,
+    /// `true` when MySQL/MariaDB reports `@@global.lower_case_table_names != 0`, so DDL and
+    /// `TABLE_MAP` lookups match `schema.table` ASCII-case-insensitively.
+    case_insensitive_tables: bool,
     resolved: FxHashMap<u64, ResolvedTable>,
     /// The columns of a table that queries follow.
     /// Each column with its character set.
@@ -431,6 +440,7 @@ impl MysqlCdcProcessor {
             prepared: FxHashSet::default(),
             gone: FxHashSet::default(),
             needs_revalidation: FxHashSet::default(),
+            case_insensitive_tables: false,
             resolved: FxHashMap::default(),
             followed: FxHashMap::default(),
             after_reading: None,
@@ -890,6 +900,32 @@ impl MysqlCdcProcessor {
         self.virtual_cols.remove(key);
     }
 
+    /// Configures whether MySQL/MariaDB table and schema names match ASCII-case-insensitively
+    /// (`true` when `@@global.lower_case_table_names != 0`, `false` on `0`).
+    pub fn set_case_insensitive_tables(&mut self, insensitive: bool) {
+        self.case_insensitive_tables = insensitive;
+        self.decoder.case_insensitive_tables = insensitive;
+    }
+
+    /// Resolves a DDL or binlog `schema.table` name to the canonical key registered in
+    /// `self.targets`, matching ASCII-case-insensitively only when `self.case_insensitive_tables`
+    /// is enabled.
+    fn canonical_target_key(&self, key: &str) -> Option<String> {
+        if self.targets.is_followed(key) {
+            return Some(key.to_owned());
+        }
+        if !self.case_insensitive_tables {
+            return None;
+        }
+        for m in self.targets.mappings() {
+            let candidate = format!("{}.{}", m.schema, m.table);
+            if candidate.eq_ignore_ascii_case(key) {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
     /// Marks a table as absent/moved away before streaming begins (for example, after an offline
     /// `RENAME TABLE` cleared a filtered index) so a subsequent startup introspection or
     /// `TABLE_MAP` for a recreated table triggers `READ_AGAIN` and full ownership revalidation,
@@ -915,17 +951,22 @@ impl MysqlCdcProcessor {
         altered: Option<ddl::Name>,
         next_position: u32,
     ) -> io::Result<()> {
-        let is_followed = |key: &String| self.targets.is_followed(key);
         // Before anything is emptied, so that searches keep the old rows until the new ones are read.
-        if let Some(key) = ddl.replaced.iter().map(|n| n.key(schema)).find(is_followed) {
+        if let Some(key) =
+            ddl.replaced.iter().find_map(|n| self.canonical_target_key(&n.key(schema)))
+        {
             self.evict_table_metadata(&key);
             self.gone.insert(key.clone());
+            self.needs_revalidation.insert(key.clone());
             return Err(read_again(&format!("{key} was replaced")));
         }
         let mut gone: Vec<String> =
-            ddl.gone.iter().map(|n| n.key(schema)).filter(is_followed).collect();
+            ddl.gone.iter().filter_map(|n| self.canonical_target_key(&n.key(schema))).collect();
         if let Some(db) = &ddl.dropped_database {
-            let of_db = self.targets.mappings().iter().filter(|m| m.schema == *db);
+            let of_db = self.targets.mappings().iter().filter(|m| {
+                m.schema == *db
+                    || (self.case_insensitive_tables && m.schema.eq_ignore_ascii_case(db))
+            });
             gone.extend(of_db.map(|m| format!("{}.{}", m.schema, m.table)));
         }
         let mut cleared = false;
@@ -933,38 +974,47 @@ impl MysqlCdcProcessor {
             if self.targets.note_all_of(key) {
                 self.evict_table_metadata(key);
                 self.gone.insert(key.clone());
+                self.needs_revalidation.insert(key.clone());
                 return Err(read_again(&format!("{key} was dropped, and a query needs it")));
             }
             let Some((_, engine_idx)) = self.targets.table(key) else { continue };
             self.targets.clear(engine_idx)?;
             self.evict_table_metadata(key);
             self.gone.insert(key.clone());
+            self.needs_revalidation.insert(key.clone());
             cleared = true;
         }
         if cleared {
             self.publish_ddl_clear(next_position)?;
         }
-        // Any remaining ALTER TABLE on a table with a `source.where` predicate (value or
-        // `exists`-only) that was not already moved away via `ddl.gone` must re-introspect
-        // INFORMATION_SCHEMA and re-read so column drops/adds/defaults, types, collations, and
-        // charsets are revalidated before applying subsequent rows.
-        if let Some(key) = altered.map(|n| n.key(schema)).filter(|key| {
-            !gone.iter().any(|g| g == key)
-                && self
-                    .targets
-                    .table(key)
-                    .is_some_and(|(reader, _)| reader.row_predicate().is_some())
-        }) {
+        // Any remaining ALTER TABLE / DROP INDEX / CREATE [OR REPLACE] INDEX on a table with a
+        // `source.where` predicate (value or `exists`-only) that was not already moved away via
+        // `ddl.gone` must re-introspect INFORMATION_SCHEMA and re-read so ownership, column
+        // drops/adds/defaults, types, collations, and charsets are revalidated before applying
+        // subsequent rows.
+        if let Some(key) =
+            altered.and_then(|n| self.canonical_target_key(&n.key(schema))).filter(|key| {
+                !gone.iter().any(|g| g == key)
+                    && self
+                        .targets
+                        .table(key)
+                        .is_some_and(|(reader, _)| reader.row_predicate().is_some())
+            })
+        {
             self.evict_table_metadata(&key);
             self.gone.insert(key.clone());
+            self.needs_revalidation.insert(key.clone());
             return Err(read_again(&format!("{key} was altered")));
         }
         Ok(())
     }
 
     fn apply_truncate(&mut self, key: &str, next_position: u32) -> io::Result<()> {
-        self.targets.note_all_of(key);
-        let Some((_, engine_idx)) = self.targets.table(key) else {
+        let Some(key) = self.canonical_target_key(key) else {
+            return Ok(());
+        };
+        self.targets.note_all_of(&key);
+        let Some((_, engine_idx)) = self.targets.table(&key) else {
             return Ok(());
         };
         self.targets.clear(engine_idx)?;
@@ -1032,10 +1082,10 @@ impl MysqlCdcProcessor {
         // Always drop any stale resolution for a reused table_id before checking mappings.
         self.resolved.remove(&tm.table_id);
         self.followed.remove(&tm.table_id);
-        let key = format!("{}.{}", tm.schema, tm.table);
-        if !self.targets.is_followed(&key) {
+        let raw_key = format!("{}.{}", tm.schema, tm.table);
+        let Some(key) = self.canonical_target_key(&raw_key) else {
             return Ok(());
-        }
+        };
         // A dropped/recreated or altered filtered table must re-introspect and revalidate
         // ownership via `READ_AGAIN` even when `set_table_metadata` loaded recreated columns or
         // the binlog carries `binlog_row_metadata=FULL` column names.
@@ -1095,7 +1145,12 @@ impl MysqlCdcProcessor {
             if let Some(vcols) = self.virtual_cols.get(&key) {
                 for col in pred.columns() {
                     if vcols.contains(&col.to_ascii_lowercase()) {
-                        return Err(unsupported_where_virtual_generated_error(&key, col));
+                        return Err(unsupported_where_virtual_generated_error(&key, col, true));
+                    }
+                }
+                for col in reader.mapped_columns() {
+                    if vcols.contains(&col.to_ascii_lowercase()) {
+                        return Err(unsupported_where_virtual_generated_error(&key, col, false));
                     }
                 }
             }
@@ -2777,5 +2832,102 @@ mod tests {
 
         drop((proc, engine));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn virtual_generated_mapped_column_rejected_on_filtered_table() {
+        let dir =
+            std::env::temp_dir().join(format!("talon_mysql_vgen_mapped_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let schema: IndexSchema =
+            serde_json::from_str(r#"{"fields": {"title": "title"}}"#).unwrap();
+        let engine = Arc::new(TalonEngine::create_empty(&dir, schema).unwrap());
+        let map = TableMapping {
+            schema: "app".into(),
+            table: "items".into(),
+            soft_delete_col: None,
+            row_predicate: Some(
+                RowPredicate::from_json(&serde_json::json!({"published": true})).unwrap(),
+            ),
+        };
+        let mut proc =
+            MysqlCdcProcessor::new_multi(vec![(map, Arc::clone(&engine))], None).unwrap();
+        proc.apply_raw_event(&rotate_frame("mysql-bin.000001", 4, 0)).unwrap();
+        proc.apply_raw_event(&fde_crc32_frame()).unwrap();
+        proc.set_virtual_columns("app.items", vec!["title".into()]);
+        let cols = ["id", "title", "status", "tenant_id", "published"];
+        let err =
+            proc.apply_raw_event(&table_map_frame(95, "app", "items", &cols, 200)).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        let msg = err.to_string();
+        assert!(msg.contains("mapped column `title`"), "{msg}");
+        assert!(msg.contains("VIRTUAL GENERATED"), "{msg}");
+        assert!(msg.contains("STORED GENERATED"), "{msg}");
+        assert!(msg.contains("every"), "{msg}");
+
+        drop((proc, engine));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn case_insensitive_table_ddl_forces_revalidation_when_enabled() {
+        for (i, ddl_sql) in [
+            "ALTER TABLE ITEMS DROP INDEX unique_doc_id",
+            "ALTER TABLE APP.ITEMS DROP INDEX unique_doc_id",
+            "DROP INDEX unique_doc_id ON `APP`.`ITEMS`",
+            "CREATE OR REPLACE INDEX unique_doc_id ON `ITEMS` (id)",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dir =
+                std::env::temp_dir().join(format!("talon_mysql_lctn_{}_{i}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            let schema: IndexSchema =
+                serde_json::from_str(r#"{"fields": {"title": "title"}}"#).unwrap();
+            let make_proc = |sub: &str, insensitive: bool| {
+                let eng =
+                    Arc::new(TalonEngine::create_empty(&dir.join(sub), schema.clone()).unwrap());
+                let map = TableMapping {
+                    schema: "app".into(),
+                    table: "items".into(),
+                    soft_delete_col: None,
+                    row_predicate: Some(
+                        RowPredicate::from_json(&serde_json::json!({"published": true})).unwrap(),
+                    ),
+                };
+                let mut proc =
+                    MysqlCdcProcessor::new_multi(vec![(map, Arc::clone(&eng))], None).unwrap();
+                proc.set_case_insensitive_tables(insensitive);
+                proc.apply_raw_event(&rotate_frame("mysql-bin.000001", 4, 0)).unwrap();
+                proc.apply_raw_event(&fde_crc32_frame()).unwrap();
+                let cols = ["id", "title", "status", "tenant_id", "published"];
+                proc.apply_raw_event(&table_map_frame(96, "app", "items", &cols, 200)).unwrap();
+                proc.apply_raw_event(&write_rows_frame(
+                    96,
+                    &[encode_row(1, "Keep Me", "active", 7, 1)],
+                    300,
+                ))
+                .unwrap();
+                (proc, eng)
+            };
+
+            // When `lower_case_table_names == 0` (`case_insensitive_tables == false`),
+            // `ITEMS` / `APP.ITEMS` is a distinct table name and leaves `app.items` untouched.
+            let (mut exact_proc, exact_eng) = make_proc("exact", false);
+            exact_proc.apply_raw_event(&query_frame("app", ddl_sql, 360)).unwrap();
+            assert_eq!(exact_eng.get_doc(1).unwrap().unwrap().title, "Keep Me", "{ddl_sql}");
+            assert!(!exact_proc.needs_revalidation("app.items"), "{ddl_sql}");
+
+            // When `lower_case_table_names != 0` (`case_insensitive_tables == true`),
+            // `ITEMS` / `APP.ITEMS` matches `app.items` and triggers `READ_AGAIN`.
+            let (mut ci_proc, ci_eng) = make_proc("ci", true);
+            let err = ci_proc.apply_raw_event(&query_frame("app", ddl_sql, 360)).unwrap_err();
+            assert!(err.to_string().contains(READ_AGAIN), "{ddl_sql}: {err}");
+            assert!(ci_proc.needs_revalidation("app.items"), "{ddl_sql}");
+
+            drop((exact_proc, exact_eng, ci_proc, ci_eng));
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 }
