@@ -4,6 +4,9 @@
     "v0.1.0": {
       "memory:merge of all": 8,
       "instructions:one rare word": 2,
+      "instructions:two words": 2,
+      "instructions:either of two words": 2,
+      "instructions:with highlights": 2,
       "instructions:part of a word": 2,
       "instructions:newest first": 6,
       "instructions:status": 2,

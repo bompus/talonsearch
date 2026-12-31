@@ -3,28 +3,28 @@
   "docs": 200000,
   "rawMB": 121.28,
   "threads": 12,
-  "buildSec": 0.194,
-  "diskMB": 34.42,
+  "buildSec": 0.195,
+  "diskMB": 34.44,
   "nativeQueries": {
-    "keyword_common_ms": 0.001,
+    "keyword_common_ms": 0.0011,
     "stemming_ms": 0.0018,
-    "boolean_or_ms": 0.0112,
-    "phrase_ms": 0.0152,
-    "infix_admin_ms": 0.0032,
+    "boolean_or_ms": 0.011,
+    "phrase_ms": 0.0151,
+    "infix_admin_ms": 0.0033,
     "rare_term_ms": 0.0008,
     "filtered_acl_ms": 0.0032,
-    "filtered_acl_slowest_ms": 0.0044,
-    "fuzzy_typo_ms": 0.0024,
-    "snippet_ms": 0.0383,
-    "group_by_ms": 3.5483,
-    "disjunctive_any_ms": 0.0526,
-    "disjunctive_all_ms": 0.0035,
-    "id_filter_ms": 0.1297,
-    "scored_ids_ms": 3.0012
+    "filtered_acl_slowest_ms": 0.0043,
+    "fuzzy_typo_ms": 0.0023,
+    "snippet_ms": 0.0364,
+    "group_by_ms": 3.6432,
+    "disjunctive_any_ms": 0.0517,
+    "disjunctive_all_ms": 0.0036,
+    "id_filter_ms": 0.1323,
+    "scored_ids_ms": 3.0596
   },
   "withoutCustomer": {
     "buildSec": 0.19,
-    "diskMB": 34.25,
+    "diskMB": 34.27,
     "status": {
       "mean_ms": 0.0035,
       "slowest_ms": 0.0051
@@ -34,20 +34,20 @@
       "slowest_ms": 0.005
     },
     "year": {
-      "mean_ms": 0.0075,
-      "slowest_ms": 0.0079
+      "mean_ms": 0.0076,
+      "slowest_ms": 0.008
     }
   },
   "cjk": {
     "docs": 20000,
-    "buildSec": 0.02,
+    "buildSec": 0.018,
     "diskMB": 0.64,
-    "bigram_ms": 0.0011,
-    "inside_ms": 0.1328
+    "bigram_ms": 0.0012,
+    "inside_ms": 0.1336
   },
   "transportP50Ms": {
-    "native_embedded_ms": 0.001,
+    "native_embedded_ms": 0.0011,
     "hybrid_live_reader_ms": 0.0009,
-    "http_unix_ms": 0.0094
+    "http_unix_ms": 0.0096
   }
 }
