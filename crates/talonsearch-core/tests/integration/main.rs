@@ -10,6 +10,7 @@ mod bundle;
 mod damaged;
 mod export;
 mod fold_tables;
+mod group_by;
 mod guide;
 mod heading;
 mod hostile_folder;

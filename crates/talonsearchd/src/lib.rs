@@ -63,7 +63,7 @@ const MAX_MSEARCH_BATCH: usize = 128;
 const MAX_GET_DOCS: usize = 1000;
 /// For the texts of an answer, which is in memory as a whole. One document alone can have more.
 const MAX_ANSWER_BYTES: usize = 16 * 1024 * 1024;
-const GET_OPTIONS: &str = "q, limit, offset, need_exact_total, facets, sort, weights, enable_proximity_boost, highlight, highlight_pre, highlight_post, highlight_escape_html, snippet_chars, include_docs, explain, profile, allow_typos, typed_words_first, suggest_spelling, strict_syntax, default_operator, prefix_last_term, include_private, search_timeout_ms";
+const GET_OPTIONS: &str = "q, limit, offset, need_exact_total, facets, sort, group_by, group_limit, weights, enable_proximity_boost, highlight, highlight_pre, highlight_post, highlight_escape_html, snippet_chars, include_docs, explain, profile, allow_typos, typed_words_first, suggest_spelling, strict_syntax, default_operator, prefix_last_term, include_private, search_timeout_ms";
 const COMPLETE_OPTIONS: &str = "q, limit, include_private, search_timeout_ms";
 
 fn has_option(options: &str, name: &str) -> bool {
@@ -971,7 +971,7 @@ impl IndexRegistry {
                 // A single hit may use the whole allowance. Facets can add a separate charge.
                 let deadline = if req.need_facets
                     || !req.facets.is_empty()
-                    || (req.limit > 1
+                    || ((req.limit > 1 || req.group_by.as_ref().is_some_and(|g| g.limit > 1))
                         && (req.include_docs
                             || req.explain
                             || req.query.highlights()
@@ -2494,6 +2494,7 @@ pub(crate) fn read_query_string<T: serde::de::DeserializeOwned>(
     options: &str,
 ) -> Result<T, String> {
     let (mut asked, mut filter) = (Map::new(), Map::new());
+    let (mut group_by_field, mut group_limit) = (None::<String>, None::<u64>);
     for pair in qs.split('&').filter(|s| !s.is_empty()) {
         let (key, val) = pair.split_once('=').unwrap_or((pair, ""));
         let (key, val) = (percent_decode(key)?, percent_decode(val)?);
@@ -2518,6 +2519,19 @@ pub(crate) fn read_query_string<T: serde::de::DeserializeOwned>(
             continue;
         }
         let read = match &*key {
+            "group_by" => {
+                group_by_field = Some(val);
+                continue;
+            }
+            "group_limit" => {
+                let wrong = |_| {
+                    format!(
+                        "invalid `group_limit` query parameter {val:?}: expected a whole number"
+                    )
+                };
+                group_limit = Some(val.parse::<u64>().map_err(wrong)?);
+                continue;
+            }
             "q" | "highlight_pre" | "highlight_post" | "default_operator" => val.into(),
             "facets" | "sort" => names_in(&val),
             "weights" => weights_in(&val)?,
@@ -2533,6 +2547,15 @@ pub(crate) fn read_query_string<T: serde::de::DeserializeOwned>(
             _ => parse_bool_param(&key, &val)?.into(),
         };
         asked.insert(key, read);
+    }
+    if let Some(field) = group_by_field {
+        let value = match group_limit {
+            Some(limit) => serde_json::json!({ "field": field, "limit": limit }),
+            None => Value::String(field),
+        };
+        asked.insert("group_by".to_owned(), value);
+    } else if group_limit.is_some() {
+        return Err("`group_limit` requires `group_by`".to_owned());
     }
     if !asked.contains_key("q") {
         return Err(
@@ -9139,6 +9162,155 @@ mod tests {
             http_call(&reg, "GET", "/aliases", "", b""),
             ("200".into(), serde_json::json!({"aliases": {"live": "products"}}))
         );
+
+        drop(reg);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn http_group_by_across_get_post_msearch_and_several_indexes() {
+        let dir = std::env::temp_dir().join(format!("talon_http_group_by_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let slow = SlowLog::new(Some(Duration::ZERO), false);
+        let reg = IndexRegistry::open(dir.clone(), false, false, Vec::new(), None, slow).unwrap();
+        let schema: IndexSchema = serde_json::from_value(serde_json::json!({
+            "fields": {
+                "title": "title",
+                "body": "text",
+                "page_url": "filter",
+                "priority": "number"
+            }
+        }))
+        .unwrap();
+        for (idx, docs) in [
+            (
+                "a",
+                serde_json::json!([
+                    { "id": 1, "title": "Install Guide", "body": "install steps", "page_url": "/install", "priority": 10 },
+                    { "id": 2, "title": "Install Docker", "body": "install", "page_url": "/install", "priority": 8 },
+                    { "id": 3, "title": "FAQ", "body": "install faq", "page_url": "/faq", "priority": 5 }
+                ]),
+            ),
+            (
+                "b",
+                serde_json::json!([
+                    { "id": 4, "title": "Install CLI", "body": "install cli", "page_url": "/install", "priority": 12 }
+                ]),
+            ),
+        ] {
+            let eng = reg.create_or_build(idx, schema.clone(), None, 1).unwrap();
+            let raw = serde_json::to_vec(&docs).unwrap();
+            eng.upsert(eng.mapper().parse_docs(&raw).unwrap()).unwrap();
+        }
+        let ask = |method: &str, path: &str, query: &str, body: &str| -> (String, Value) {
+            let (mut out, plain) = (Vec::new(), (false, ids::Accepted::default()));
+            let reply = dispatch_http(
+                method,
+                path,
+                query,
+                body.as_bytes(),
+                plain,
+                &reg,
+                &mut out,
+                &mut None,
+            );
+            (reply.0.to_owned(), serde_json::from_slice(&out).unwrap())
+        };
+
+        // GET with group_by + group_limit
+        let (st, get_res) = ask(
+            "GET",
+            "/indexes/a/search",
+            "q=install&group_by=page_url&group_limit=2&include_docs=true",
+            "",
+        );
+        assert_eq!(st, "200 OK");
+        assert_eq!(get_res["total_hits"], 2);
+        let install = get_res["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|h| h["doc"]["page_url"] == "/install")
+            .unwrap();
+        assert_eq!(install["group_total"], 2);
+        assert_eq!(install["group_hits"].as_array().unwrap().len(), 1);
+
+        // POST /indexes/a/search + msearch + POST /search
+        let (_, post_res) = ask(
+            "POST",
+            "/indexes/a/search",
+            "",
+            r#"{"q":"install","group_by":{"field":"page_url","limit":2},"include_docs":true}"#,
+        );
+        assert_eq!(post_res["total_hits"], 2);
+        assert_eq!(post_res["hits"], get_res["hits"]);
+
+        let (_, msearch_res) =
+            ask("POST", "/indexes/a/msearch", "", r#"[{"q":"install","group_by":"page_url"}]"#);
+        assert_eq!(msearch_res["results"][0]["total_hits"], 2);
+
+        let (_, both_res) = ask(
+            "POST",
+            "/search",
+            "",
+            r#"{"indexes":["a","b"],"q":"install","sort":["-priority"],"group_by":{"field":"page_url","limit":3}}"#,
+        );
+        assert_eq!(both_res["total_hits"], 2);
+        assert_eq!(both_res["hits"][0]["index"], "b");
+        assert_eq!(both_res["hits"][0]["id"], 4);
+        assert_eq!(both_res["hits"][0]["group_total"], 3);
+        assert_eq!(both_res["hits"][0]["group_hits"].as_array().unwrap().len(), 2);
+
+        // Slow log records group_by field name.
+        let (_, logged) = ask("GET", "/slow", "", "");
+        assert_eq!(logged["searches"][0]["group_by"], "page_url");
+
+        // Validation errors over HTTP.
+        for (method, path, qs, body, expected) in [
+            (
+                "GET",
+                "/indexes/a/search",
+                "q=install&group_limit=2",
+                "",
+                "`group_limit` requires `group_by`",
+            ),
+            (
+                "GET",
+                "/indexes/a/search",
+                "q=install&group_by=page_ur",
+                "",
+                "did you mean `page_url`?",
+            ),
+            (
+                "POST",
+                "/indexes/a/search",
+                "",
+                r#"{"q":"install","group_by":{"field":"page_url","limit":0}}"#,
+                "invalid `group_by.limit`: 0",
+            ),
+            (
+                "POST",
+                "/indexes/a/search",
+                "",
+                r#"{"q":"install","group_by":{"field":"page_url","limit":11}}"#,
+                "invalid `group_by.limit`: 11",
+            ),
+            (
+                "POST",
+                "/indexes/a/search",
+                "",
+                r#"{"q":"install","sort":["priority","id"],"after":[10,1],"group_by":"page_url"}"#,
+                "`group_by` cannot be combined with `after`",
+            ),
+        ] {
+            let (status, err) = ask(method, path, qs, body);
+            assert!(status.starts_with("400"), "{status}: {err}");
+            assert_eq!(err["code"], "invalid_query", "{err}");
+            assert!(
+                err["error"].as_str().unwrap_or_default().contains(expected),
+                "expected {expected:?} in {err}"
+            );
+        }
 
         drop(reg);
         let _ = fs::remove_dir_all(&dir);

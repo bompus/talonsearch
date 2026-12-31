@@ -8,6 +8,7 @@ mod cursor;
 mod cut_phrase;
 mod expand;
 mod filter;
+mod group;
 mod ids;
 mod many;
 mod marks;
@@ -52,15 +53,16 @@ use self::sorted::{Only, SortedHit};
 use self::typed::TypedWords;
 use crate::analyzer::{for_each_token_span, lowercase, Analyzer};
 use crate::checked::whole;
-use crate::clock::{Clock, Ticks, LONG};
+use crate::clock::{Clock, Ticks, LONG, MOST_GROUP_CANDIDATES};
 use crate::codec::{
     bm25f_score_from_qtf, from_whole_score, idf, pack_bm25f_tf, typed_gain, whole_score, TYPED,
 };
 use crate::combined::simplified_with;
 use crate::dict::TermMeta;
 use crate::doc::{
-    DocInput, FacetCounts, FieldMask, FieldWeights, FilterSpec, QueryKind, ScoreExplain, SearchHit,
-    SearchRequest, SearchResponse, SimilarWords, SortBy, TermExplain, MAX_SEARCH_LIMIT,
+    DocInput, FacetCounts, FieldMask, FieldWeights, FilterSpec, GroupBy, GroupField, QueryKind,
+    ScoreExplain, SearchHit, SearchRequest, SearchResponse, SimilarWords, SortBy, TermExplain,
+    MAX_SEARCH_LIMIT,
 };
 use crate::keyed::{KeyedMap, KeyedSet, KeyedState};
 use crate::memtable::{bm25f_weighted_score, CanonicalKey, L0Counts, L0Exclude, L0Hit, L0Memtable};
@@ -318,9 +320,11 @@ fn run_segments_scored(
         }
     };
 
+    let max_total = merged_facets.max_candidates;
     #[cfg(not(target_family = "wasm"))]
     if parallel {
         let best = SharedBest::new(fetch_limit);
+        let seen = std::sync::atomic::AtomicU64::new(0);
         let per_seg: Vec<(Vec<InternalHit>, u64, Option<Box<FoundIn>>)> = segments
             .par_iter()
             .zip(tombstones.par_iter())
@@ -332,6 +336,14 @@ fn run_segments_scored(
                 let mut seg_hits = Vec::new();
                 let (seg_total, seg_facets) =
                     clock.thread(|| run_one(seg_idx, seg, ts, start, &mut seg_hits));
+                if max_total != u64::MAX
+                    && seen
+                        .fetch_add(seg_total, std::sync::atomic::Ordering::Relaxed)
+                        .saturating_add(seg_total)
+                        > max_total
+                {
+                    clock.stop_groups(max_total as usize);
+                }
                 if can_share_threshold && fetch_limit > 0 && seg_hits.len() >= fetch_limit {
                     best.raise(seg_hits[fetch_limit - 1].score);
                 }
@@ -360,6 +372,9 @@ fn run_segments_scored(
         let (seg_total, seg_facets) =
             run_one(seg_idx, seg, ts, Cutoff { at_start, live: None, ticks: &ticks }, all_hits);
         *total_hits += seg_total;
+        if *total_hits > max_total {
+            clock.stop_groups(max_total as usize);
+        }
         // After the last segment, nobody asks for it.
         if can_share_threshold && seg_idx + 1 < segments.len() {
             running_thr.push_hits(&all_hits[before..]);
@@ -598,7 +613,22 @@ impl<'a> Part<'a> {
     /// when `after` is from a hit of another kind of search.
     fn check_filter(&self, req: &SearchRequest) -> io::Result<()> {
         let by_year = matches!(req.sort_by, SortBy::YearDesc | SortBy::YearAsc);
-        if req.filter.is_empty() && !req.need_facets && !by_year && req.after.is_empty() {
+        if req.filter.is_empty()
+            && !req.need_facets
+            && !by_year
+            && req.after.is_empty()
+            && req.group_by.is_none()
+        {
+            return Ok(());
+        }
+        let by_customer_group =
+            matches!(req.group_by.as_deref(), Some(GroupBy { field: GroupField::Customer(_), .. }));
+        if req.filter.is_empty()
+            && !req.need_facets
+            && !by_year
+            && req.after.is_empty()
+            && !by_customer_group
+        {
             return Ok(());
         }
         let has_index = matches!(req.after.last(), Some(After::Index(_)));
@@ -610,7 +640,7 @@ impl<'a> Part<'a> {
             }));
         }
         self.segments.iter().try_for_each(|s| {
-            if req.need_facets || by_year {
+            if req.need_facets || by_year || by_customer_group {
                 s.check_roaring()?;
             }
             s.check_filter(&req.filter)
@@ -771,6 +801,9 @@ pub(crate) fn execute_spelled(
 ) -> io::Result<SearchResponse> {
     schema.check_customer_filter(&req.filter)?;
     typed::check(schema, req)?;
+    if let Some(group_by) = req.group_by.as_deref() {
+        group::check_schema(schema, group_by, !req.after.is_empty())?;
+    }
     // No text says what a combined search in JSON does.
     let has_text = req.typed.is_some() || !matches!(req.query, QueryKind::Combined { .. });
     let demoted = (req.allow_typos || req.suggest_spelling)
@@ -891,6 +924,7 @@ fn execute_search_multi_inner(
         && part.name.is_none()
         && !req.include_docs
         && !wants_own
+        && req.group_by.is_none()
         && !keys
         && offset == 0
         && schema.synonyms.is_empty()
@@ -918,6 +952,12 @@ fn execute_search_multi_inner(
         }
     }
 
+    if let Some(group_by) = req.group_by.as_deref() {
+        return execute_grouped_single(
+            part, schema, req, group_by, keys, offset, limit, wants_own, recorder,
+        );
+    }
+
     let (ranked, own) = if wants_own {
         let (ranked, own) = rank_with_own(part, schema, req, offset, limit, recorder.as_ref())?;
         (ranked, Some(own))
@@ -933,6 +973,91 @@ fn execute_search_multi_inner(
         (response.counts, response.next) = own;
     }
     Ok(response)
+}
+
+#[expect(clippy::too_many_arguments, reason = "grouped search path for a single index")]
+#[cold]
+#[inline(never)]
+fn execute_grouped_single(
+    part: Part<'_>,
+    schema: &IndexSchema,
+    req: &SearchRequest,
+    group_by: &GroupBy,
+    keys: bool,
+    offset: usize,
+    limit: usize,
+    wants_own: bool,
+    recorder: Option<Recorder>,
+) -> io::Result<SearchResponse> {
+    let grouped_cap = MOST_GROUP_CANDIDATES + 1;
+    let (ranked, counts, mut collapsed) = if wants_own {
+        let (mut ranked, to_count) = rank_and_match(
+            req,
+            |req| {
+                let page = if req.sort.is_empty() { (0, grouped_cap) } else { (0, 0) };
+                rank(part, schema, req, None, page, None, recorder.as_ref())
+            },
+            |req| rank(part, schema, req, None, (0, 0), None, None),
+            part.clock,
+        );
+        let matched = [*ranked.matched.take().unwrap_or_default()];
+        let counts = count(&[part], to_count.as_ref().map_or(&matched, std::slice::from_ref), req);
+        let collapsed = if req.sort.is_empty() {
+            if ranked.total_hits > MOST_GROUP_CANDIDATES as u64 {
+                part.clock.stop_groups(MOST_GROUP_CANDIDATES);
+            }
+            let ordered = std::mem::take(&mut ranked.hits).into_iter().map(|hit| (0, hit));
+            group::collapse(&[part], ordered, group_by, offset, limit)
+        } else {
+            let scored = sorted::scored(req);
+            let by_relevance =
+                |only: &[Only], count: usize| rank_only(part, schema, &scored, only, count);
+            let mut collapsed = sorted::collapse_in_order(
+                &[part],
+                &matched,
+                req,
+                group_by,
+                offset,
+                limit,
+                &by_relevance,
+            );
+            if req.explain && plan::has_score(&req.query) {
+                let mut refs: Vec<(usize, &mut InternalHit)> = Vec::new();
+                for g in &mut collapsed.hits {
+                    refs.push((g.index, &mut g.lead));
+                    for (ei, ehit) in &mut g.extras {
+                        refs.push((*ei, ehit));
+                    }
+                }
+                sorted::read_scores(&[part], &mut refs, &by_relevance);
+            }
+            collapsed
+        };
+        (ranked, counts, collapsed)
+    } else {
+        let mut ranked = rank(part, schema, req, None, (0, grouped_cap), None, recorder.as_ref());
+        if ranked.total_hits > MOST_GROUP_CANDIDATES as u64 {
+            part.clock.stop_groups(MOST_GROUP_CANDIDATES);
+        }
+        let ordered = std::mem::take(&mut ranked.hits).into_iter().map(|hit| (0, hit));
+        let collapsed = group::collapse(&[part], ordered, group_by, offset, limit);
+        (ranked, None, collapsed)
+    };
+    let (hits, groups) =
+        group::hydrate_grouped(1, std::mem::take(&mut collapsed.hits), |_, here| {
+            read_hits(part, schema, req, keys, here, &ranked.words)
+        })?;
+    let profile = recorder.map(|r| Box::new(r.finish(part.l0.len())));
+    Ok(SearchResponse {
+        hits,
+        total_hits: collapsed.total_groups,
+        facets: ranked.facets,
+        counts,
+        next: None,
+        profile,
+        groups: Some(Box::new(groups)),
+        ..SearchResponse::default()
+    })
 }
 
 /// What a search says of own fields: the counts, and how the next page begins.
@@ -1039,6 +1164,8 @@ struct Gathered<'a> {
     only: Option<&'a Only>,
     built_in: Option<FacetCounts>,
     matched: Option<Box<Matched>>,
+    /// Maximum candidate matches allowed for `group_by` searches (`u64::MAX` when ungrouped).
+    max_candidates: u64,
 }
 
 impl Gathered<'_> {
@@ -1137,6 +1264,7 @@ fn rank(
     let single_clean = segments.len() == 1 && l0_empty && weights.is_none();
     let need_sort_year = matches!(req.sort_by, SortBy::YearDesc | SortBy::YearAsc);
     let custom_sort = req.sort_by != SortBy::Relevance;
+    let need_exact = req.need_exact_total || req.group_by.is_some();
 
     let total_corpus_docs = part.live_docs().max(1);
 
@@ -1258,7 +1386,7 @@ fn rank(
                 && req.filter.is_empty()
                 && !need_facets
                 && !use_general
-                && !req.need_exact_total
+                && !need_exact
                 && part.only.is_none();
             let single_unfiltered_all = flat_stems.len() == 1
                 && *field_mask == FieldMask::All
@@ -1267,11 +1395,13 @@ fn rank(
                 && !need_facets
                 && !custom_sort
                 && !use_general;
-            let can_share_thr =
-                (!req.need_exact_total || single_unfiltered_all) && !need_facets && !custom_sort;
+            let can_share_thr = (!need_exact || single_unfiltered_all)
+                && req.group_by.is_none()
+                && !need_facets
+                && !custom_sort;
             {
                 let has_many_matches = || {
-                    if let Some(matches) = customer_matches.filter(|_| req.need_exact_total) {
+                    if let Some(matches) = customer_matches.filter(|_| need_exact) {
                         return matches >= SPARE_MATCHES;
                     }
                     // At most this many documents of each segment can be found.
@@ -1288,17 +1418,18 @@ fn rank(
                 // paying Rayon wakeup latency.
                 // Not when most matches must be read to leave out deleted or excluded documents.
                 let left_out: u64 = tombstones.iter().map(SegmentTombstones::len).sum();
-                let must_read = req.need_exact_total && left_out * 8 >= total_df && left_out > 0;
-                let prefer_parallel = (!single_unfiltered_all || must_read)
-                    && (segments.len() >= 8
-                        || need_facets
-                        || must_read
-                        || (req.need_exact_total && flat_stems.len() >= 2)
-                        || (*require_all && flat_stems.len() >= 2)
-                        || !req.filter.is_empty()
-                        || use_general)
-                    && has_work_for_threads(segments)
-                    && has_many_matches();
+                let must_read = need_exact && left_out * 8 >= total_df && left_out > 0;
+                let prefer_parallel =
+                    (!single_unfiltered_all || must_read || req.group_by.is_some())
+                        && (segments.len() >= 8
+                            || need_facets
+                            || must_read
+                            || (need_exact && flat_stems.len() >= 2)
+                            || (*require_all && flat_stems.len() >= 2)
+                            || !req.filter.is_empty()
+                            || use_general)
+                        && has_work_for_threads(segments)
+                        && has_many_matches();
                 run_segments_scored(
                     segments,
                     tombstones,
@@ -1492,7 +1623,7 @@ fn rank(
                                     ts,
                                     fetch_limit,
                                     start,
-                                    req.need_exact_total,
+                                    need_exact,
                                     bonus,
                                     facet_bm_out,
                                 )
@@ -1508,7 +1639,7 @@ fn rank(
                                     ts,
                                     fetch_limit,
                                     start,
-                                    req.need_exact_total,
+                                    need_exact,
                                     bonus,
                                     facet_bm_out,
                                 )
@@ -1589,7 +1720,7 @@ fn rank(
             let plan = planner.plan(&req.query, &mut shown);
             let sort_by = effective_sort(req);
             let by_score = sort_by == SortBy::Relevance;
-            let count_all = req.need_exact_total || need_facets || !by_score;
+            let count_all = need_exact || need_facets || !by_score;
             run_segments_scored(
                 segments,
                 tombstones,
@@ -1663,10 +1794,8 @@ fn rank(
             };
 
             if !stems.is_empty() {
-                let can_share_thr = !req.need_exact_total
-                    && !need_facets
-                    && !custom_sort
-                    && req.field_weights.is_none();
+                let can_share_thr =
+                    !need_exact && !need_facets && !custom_sort && req.field_weights.is_none();
                 run_segments_scored(
                     segments,
                     tombstones,
@@ -1699,7 +1828,7 @@ fn rank(
                             ts,
                             fetch_limit,
                             start,
-                            req.need_exact_total,
+                            need_exact,
                             facet_bm_out,
                         )
                     },
@@ -1748,7 +1877,7 @@ fn rank(
                 req.sort_by,
                 fetch_limit,
                 total_corpus_docs,
-                req.need_exact_total,
+                need_exact,
                 need_facets,
                 Pattern::Prefix(&lower),
                 &mut all_hits,
@@ -1777,7 +1906,7 @@ fn rank(
                 req.sort_by,
                 fetch_limit,
                 total_corpus_docs,
-                req.need_exact_total,
+                need_exact,
                 need_facets,
                 Pattern::Parts(std::slice::from_ref(&lower)),
                 &mut all_hits,
@@ -1811,7 +1940,7 @@ fn rank(
                         req.sort_by,
                         fetch_limit,
                         total_corpus_docs,
-                        req.need_exact_total,
+                        need_exact,
                         need_facets,
                         Pattern::InfixTerms { parts: &lowered, analyzer },
                         &mut all_hits,
@@ -1867,7 +1996,7 @@ fn rank(
                 req.sort_by,
                 fetch_limit,
                 total_corpus_docs,
-                req.need_exact_total,
+                need_exact,
                 need_facets,
                 Pattern::Typo { word: &lower, max_dist: *max_dist, analyzer },
                 &mut all_hits,
@@ -1931,6 +2060,10 @@ fn rank(
 
     if let Some(r) = recorder {
         r.matching_end();
+    }
+
+    if total_hits > merged_facets.max_candidates {
+        clock.stop_groups(merged_facets.max_candidates as usize);
     }
 
     if !single_clean || custom_sort {

@@ -6,8 +6,8 @@
 use crate::analyzer::damerau_levenshtein_bounded;
 use crate::answer::write_text;
 use crate::doc::{
-    deserialize_null_default, missing_tenant, DocInput, FieldWeights, FilterSpec, SearchHit,
-    SearchResponse,
+    deserialize_null_default, missing_tenant, DocInput, FieldWeights, FilterSpec, GroupBy,
+    GroupField, HitGroup, SearchHit, SearchResponse, DEFAULT_GROUP_LIMIT, MAX_GROUP_LIMIT,
 };
 use crate::fields::{FieldList, Group, Role};
 use crate::html;
@@ -1260,6 +1260,83 @@ impl DocMapper {
         Ok((sorts, after))
     }
 
+    /// Reads `group_by`: either a field name (`"page_url"`) or an object (`{ "field": "page_url", "limit": 2 }`).
+    #[cold]
+    #[inline(never)]
+    pub fn read_group_by(&self, given: &Value) -> Result<GroupBy, String> {
+        let (field_name, limit) = match given {
+            Value::String(name) => (name.as_str(), DEFAULT_GROUP_LIMIT),
+            Value::Object(obj) => {
+                for key in obj.keys() {
+                    if key != "field" && key != "limit" {
+                        let hint = closest(key, ["field", "limit"].into_iter())
+                            .map_or_else(String::new, |near| format!("; did you mean `{near}`?"));
+                        return Err(format!("unknown field `{key}` in `group_by`{hint}"));
+                    }
+                }
+                let field_val = obj
+                    .get("field")
+                    .ok_or_else(|| "`group_by` object is missing required `field`".to_owned())?;
+                let Value::String(name) = field_val else {
+                    return Err(format!(
+                        "`group_by.field` must be a field name string, not {}",
+                        kind_of(field_val)
+                    ));
+                };
+                let limit = match obj.get("limit") {
+                    None | Some(Value::Null) => DEFAULT_GROUP_LIMIT,
+                    Some(v) => {
+                        let Some(n) = v.as_u64().and_then(|n| usize::try_from(n).ok()) else {
+                            return Err(format!(
+                                "`group_by.limit` must be an integer from 1 to {MAX_GROUP_LIMIT}, got {v}"
+                            ));
+                        };
+                        if n == 0 || n > MAX_GROUP_LIMIT {
+                            return Err(format!(
+                                "invalid `group_by.limit`: {n}; must be from 1 to {MAX_GROUP_LIMIT}"
+                            ));
+                        }
+                        n
+                    }
+                };
+                (name.as_str(), limit)
+            }
+            _ => {
+                return Err(format!(
+                    "`group_by` must be a field name or `{{\"field\": ..., \"limit\": ...}}`, not {}",
+                    kind_of(given)
+                ));
+            }
+        };
+        if field_name.is_empty() {
+            return Err("`group_by` field name must not be empty".to_owned());
+        }
+        let field = if let Some((_, kind)) = self.fields.own.find(field_name) {
+            GroupField::Own(field_name.to_owned(), kind)
+        } else if self.fields.customer() == Some(field_name) {
+            GroupField::Customer(field_name.to_owned())
+        } else {
+            return Err(self.not_groupable(field_name));
+        };
+        Ok(GroupBy { field, limit })
+    }
+
+    fn not_groupable(&self, name: &str) -> String {
+        let own = self.fields.own.iter().map(|(name, _)| name);
+        let names: Vec<&str> = self.fields.customer().into_iter().chain(own).collect();
+        if self.has_field(name) {
+            return format!(
+                "cannot group by `{name}`; add `filter`, `number`, `date` or `customer` to it in `fields`"
+            );
+        }
+        let hint = match closest(name, names.iter().copied()) {
+            Some(near) => format!("; did you mean `{near}`?"),
+            None if names.is_empty() => "; `fields` of the index has none to group by. Add it there as a \"filter\", \"number\", \"date\" or \"customer\"".to_owned(),
+            None => format!("; the fields to group by are {}", names.join(", ")),
+        };
+        format!("unknown `group_by` field `{name}`{hint}")
+    }
+
     /// As every way to search does, for a request without a text.
     #[cfg(test)]
     pub(crate) fn read_search(&self, mut req: Value) -> crate::SearchRequest {
@@ -1936,14 +2013,14 @@ impl Serialize for Mapped<Vec<Option<DocInput>>> {
     }
 }
 
-struct MappedHits<'a>(&'a DocMapper, &'a [SearchHit], bool);
+struct MappedHits<'a>(&'a DocMapper, &'a [SearchHit], Option<&'a [HitGroup]>, bool);
 
 impl Serialize for MappedHits<'_> {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-        struct Hit<'a>(&'a DocMapper, &'a SearchHit, bool);
+        struct Hit<'a>(&'a DocMapper, &'a SearchHit, Option<&'a HitGroup>, bool);
         impl Serialize for Hit<'_> {
             fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-                let Self(mapper, h, include_private) = *self;
+                let Self(mapper, h, group, include_private) = *self;
                 let mut m = s.serialize_map(None)?;
                 if let Some(index) = &h.index {
                     m.serialize_entry("index", index)?;
@@ -1965,12 +2042,22 @@ impl Serialize for MappedHits<'_> {
                 if let Some(ex) = &h.explanation {
                     m.serialize_entry("explanation", ex)?;
                 }
+                if let Some(group) = group {
+                    if !group.group_hits.is_empty() {
+                        m.serialize_entry(
+                            "group_hits",
+                            &MappedHits(mapper, &group.group_hits, None, include_private),
+                        )?;
+                    }
+                    m.serialize_entry("group_total", &group.group_total)?;
+                }
                 m.end()
             }
         }
         let mut seq = s.serialize_seq(Some(self.1.len()))?;
-        for h in self.1 {
-            seq.serialize_element(&Hit(self.0, h, self.2))?;
+        for (i, h) in self.1.iter().enumerate() {
+            let group = self.2.and_then(|groups| groups.get(i));
+            seq.serialize_element(&Hit(self.0, h, group, self.3))?;
         }
         seq.end()
     }
@@ -1981,7 +2068,12 @@ impl Serialize for Mapped<SearchResponse> {
         let mut m = s.serialize_map(None)?;
         m.serialize_entry(
             "hits",
-            &MappedHits(&self.mapper, &self.inner.hits, self.inner.include_private),
+            &MappedHits(
+                &self.mapper,
+                &self.inner.hits,
+                self.inner.groups.as_deref().map(Vec::as_slice),
+                self.inner.include_private,
+            ),
         )?;
         m.serialize_entry("total_hits", &self.inner.total_hits)?;
         if let Some(counts) = &self.inner.counts {

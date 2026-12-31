@@ -17,6 +17,7 @@ export type {
   FieldValue,
   FieldWords,
   Filter,
+  GroupBy,
   IdOf,
   IdsOptions,
   IdsQuery,

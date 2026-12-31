@@ -551,7 +551,7 @@ impl OwnFile {
     }
 
     /// The field with a name and a kind.
-    pub(super) fn column_of(&self, field: (&str, FieldKind)) -> Option<OwnColumn<'_>> {
+    pub(crate) fn column_of(&self, field: (&str, FieldKind)) -> Option<OwnColumn<'_>> {
         self.field(self.place_of(field)?)
     }
 }
@@ -622,7 +622,7 @@ impl<'a> OwnColumn<'a> {
     }
 
     /// The bytes of the text at a place in the sorted list.
-    pub(super) fn text(&self, at: usize) -> &'a [u8] {
+    pub(crate) fn text(&self, at: usize) -> &'a [u8] {
         let ends = self.text_ends.filter(|ends| at < ends.len());
         ends.and_then(|ends| self.texts.get(part_of(ends, at))).unwrap_or_default()
     }
@@ -709,6 +709,15 @@ impl<'a> OwnColumn<'a> {
         }
     }
 
+    /// A block-caching reader for the first (lowest) value of each document.
+    pub(crate) fn first_reader(&self) -> FirstValueReader<'a> {
+        FirstValueReader {
+            column: *self,
+            values: Reader::new(self.values),
+            ends: self.ends.map(Reader::new),
+        }
+    }
+
     /// The first and the last value of a document, if it has one.
     pub(super) fn first_and_last(&self, doc: u32) -> Option<(f64, f64)> {
         let doc = doc as usize;
@@ -725,6 +734,52 @@ impl<'a> OwnColumn<'a> {
 /// The bytes of the field were right, so these are the bytes that were written.
 fn read_set(bytes: &[u8]) -> RoaringBitmap {
     RoaringBitmap::deserialize_from(bytes).unwrap_or_default()
+}
+
+/// Block-caching reader for the first (lowest) value of a document in an [`OwnColumn`].
+pub(crate) struct FirstValueReader<'a> {
+    column: OwnColumn<'a>,
+    values: Reader<'a>,
+    ends: Option<Reader<'a>>,
+}
+
+impl<'a> FirstValueReader<'a> {
+    #[inline]
+    pub(crate) fn first(&mut self, doc: u32) -> Option<f64> {
+        let doc = doc as usize;
+        if let Some(ends) = &mut self.ends {
+            let start = doc.checked_sub(1).map_or(0.0, |before| ends.get(before)) as usize;
+            let end = (ends.get(doc) as usize).min(self.column.values.len());
+            if start >= end {
+                return None;
+            }
+            let first = self.values.get(start);
+            if end - start == 1 {
+                return Some(first);
+            }
+            let Some(ranks) = self.column.ranks() else {
+                return Some(first);
+            };
+            let mut best = first;
+            let mut best_rank = ranks.get(first as usize);
+            for at in start + 1..end {
+                let v = self.values.get(at);
+                let rank = ranks.get(v as usize);
+                if rank.total_cmp(&best_rank).then_with(|| v.total_cmp(&best)).is_lt() {
+                    best = v;
+                    best_rank = rank;
+                }
+            }
+            Some(best)
+        } else {
+            self.column.has_value(doc).then(|| self.values.get(doc))
+        }
+    }
+
+    #[inline]
+    pub(crate) fn text(&self, at: usize) -> &'a [u8] {
+        self.column.text(at)
+    }
 }
 
 /// Reads the values of documents that are mostly close to each other.

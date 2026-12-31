@@ -156,8 +156,11 @@ type SearchOptions struct {
 	// without a value come last. "id" and "relevance" can only be the last one.
 	Sort []string `json:"sort,omitempty"`
 	// After is SearchResponse.Next of a page, for the page after it. Sort must end with "id".
-	After                []json.RawMessage `json:"after,omitempty"`
-	EnableProximityBoost *bool             `json:"enable_proximity_boost,omitempty"`
+	After []json.RawMessage `json:"after,omitempty"`
+	// GroupBy collapses matching hits by a "filter", "number", "date" or "customer" field,
+	// keeping up to Limit (1 to 10, default 1) top-ranked hits per distinct group.
+	GroupBy              *GroupBy `json:"group_by,omitempty"`
+	EnableProximityBoost *bool    `json:"enable_proximity_boost,omitempty"`
 	// Highlight adds Snippet and HighlightedTitle to each hit.
 	Highlight     bool   `json:"highlight,omitempty"`
 	IncludeDocs   bool   `json:"include_docs,omitempty"`
@@ -193,6 +196,13 @@ type SearchOptions struct {
 	// SearchTimeoutMS stops the search with an error after so many milliseconds: 2,000 when it is nil. No limit
 	// when it points to 0. A server has a limit of its own, and a search can ask it for less but not for more.
 	SearchTimeoutMS *uint64 `json:"search_timeout_ms,omitempty"`
+}
+
+// GroupBy collapses matching hits by a "filter", "number", "date" or "customer" field.
+type GroupBy struct {
+	Field string `json:"field"`
+	// Limit is the number of hits kept per group (1 to 10, default 1).
+	Limit int `json:"limit,omitempty"`
 }
 
 // Facet is what to count of one field. With only a Field, its 10 most common values.
@@ -278,9 +288,13 @@ type SearchHit struct {
 	Doc         *Doc
 	RawDoc      json.RawMessage
 	Explanation json.RawMessage
+	// GroupHits holds additional matching hits in the same group when GroupBy.Limit > 1.
+	GroupHits []SearchHit
+	// GroupTotal is the total number of matching documents in this group when GroupBy is set.
+	GroupTotal uint64
 }
 
-type hitFields = struct {
+type hitFields struct {
 	Index       string          `json:"index"`
 	ID          json.RawMessage `json:"id"`
 	Score       float32         `json:"score"`
@@ -288,6 +302,8 @@ type hitFields = struct {
 	Title       string          `json:"highlighted_title"`
 	Doc         json.RawMessage `json:"doc"`
 	Explanation json.RawMessage `json:"explanation"`
+	GroupHits   []hitFields     `json:"group_hits"`
+	GroupTotal  uint64          `json:"group_total"`
 }
 
 // UnmarshalJSON accepts integer and string IDs.
@@ -300,7 +316,7 @@ func (h *SearchHit) UnmarshalJSON(b []byte) error {
 }
 
 func (h *SearchHit) set(w hitFields) error {
-	*h = SearchHit{Index: w.Index, Score: w.Score, Snippet: w.Snippet, HighlightedTitle: w.Title, RawDoc: w.Doc, Explanation: w.Explanation}
+	*h = SearchHit{Index: w.Index, Score: w.Score, Snippet: w.Snippet, HighlightedTitle: w.Title, RawDoc: w.Doc, Explanation: w.Explanation, GroupTotal: w.GroupTotal}
 	if len(w.ID) > 0 && w.ID[0] == '"' {
 		if err := json.Unmarshal(w.ID, &h.Key); err != nil {
 			return err
@@ -314,6 +330,14 @@ func (h *SearchHit) set(w hitFields) error {
 		var d Doc
 		if json.Unmarshal(w.Doc, &d) == nil {
 			h.Doc = &d
+		}
+	}
+	if len(w.GroupHits) > 0 {
+		h.GroupHits = make([]SearchHit, len(w.GroupHits))
+		for i := range w.GroupHits {
+			if err := h.GroupHits[i].set(w.GroupHits[i]); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -365,7 +389,9 @@ func (h SearchHit) MarshalJSON() ([]byte, error) {
 		Title       string          `json:"highlighted_title,omitempty"`
 		Doc         any             `json:"doc,omitempty"`
 		Explanation json.RawMessage `json:"explanation,omitempty"`
-	}{Index: h.Index, ID: h.ID, Score: h.Score, Snippet: h.Snippet, Title: h.HighlightedTitle, Explanation: h.Explanation}
+		GroupHits   []SearchHit     `json:"group_hits,omitempty"`
+		GroupTotal  uint64          `json:"group_total,omitempty"`
+	}{Index: h.Index, ID: h.ID, Score: h.Score, Snippet: h.Snippet, Title: h.HighlightedTitle, Explanation: h.Explanation, GroupHits: h.GroupHits, GroupTotal: h.GroupTotal}
 	if h.Key != "" {
 		w.ID = h.Key
 	}

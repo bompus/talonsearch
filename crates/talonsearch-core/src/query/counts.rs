@@ -8,7 +8,7 @@
 use super::filter::resolve_filter_cached;
 use super::sorted::{unsorted, Only};
 use super::{Gathered, Part, Ranked};
-use crate::clock::{Clock, Ticks};
+use crate::clock::{Clock, Ticks, MOST_GROUP_CANDIDATES};
 use crate::doc::{FacetCounts, FilterSpec, SearchRequest, SortBy};
 use crate::own::tally::{finish, having, Found, Tally};
 use crate::own::{Few, FieldCounts, OwnCount, OwnFilter};
@@ -52,6 +52,7 @@ pub(super) fn searches(req: &SearchRequest) -> (Cow<'_, SearchRequest>, Option<S
         sort_by: SortBy::IdAsc,
         sort: Few::NONE,
         after: Few::NONE,
+        group_by: None,
         limit: 1,
         offset: 0,
         need_exact_total: false,
@@ -263,6 +264,11 @@ impl<'a> Gathered<'a> {
             only,
             built_in: req.need_facets.then(FacetCounts::default),
             matched: (!req.facets.is_empty() || !req.sort.is_empty()).then(Box::default),
+            max_candidates: if req.group_by.is_some() {
+                MOST_GROUP_CANDIDATES as u64
+            } else {
+                u64::MAX
+            },
         }
     }
 

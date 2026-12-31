@@ -23,7 +23,7 @@ use super::{
     SearchedWords,
 };
 use crate::analyzer::{lowercase, Analyzer};
-use crate::clock::{Clock, Ticks};
+use crate::clock::{Clock, Ticks, MOST_GROUP_CANDIDATES};
 use crate::codec::idf;
 use crate::doc::{
     FacetCounts, QueryKind, SearchHit, SearchProfile, SearchRequest, SearchResponse, SortBy,
@@ -419,15 +419,17 @@ struct Head<'a> {
     key: OnceCell<CanonicalKey>,
 }
 
-/// Which hits of which index make the page, the best first. The hits of each index are in order. Equal
-/// ones come in the order of the indexes.
-fn best(
+/// Streams up to `limit` merged hits from `ranked` across indexes in `sort` order, checking
+/// `clock` on every step so broad multi-index merges honor search timeouts.
+fn merge_best(
     parts: &[Part<'_>],
     ranked: &[(Ranked, Option<SearchProfile>)],
     sort: SortBy,
-    offset: usize,
     limit: usize,
-) -> Vec<(usize, InternalHit)> {
+    mut on_hit: impl FnMut(usize, InternalHit),
+) {
+    let Some(clock) = parts.first().map(|p| p.clock) else { return };
+    let ticks = Ticks::new(clock);
     let key = |head: &Head<'_>| {
         *head.key.get_or_init(|| parts[head.index].canonical_key(&head.rest[0]).0)
     };
@@ -448,21 +450,39 @@ fn best(
         .filter(|(_, (r, _))| !r.hits.is_empty())
         .map(|(index, (r, _))| Head { index, rest: &r.hits, key: OnceCell::new() })
         .collect();
-    let mut page = Vec::new();
-    for n in 0..offset.saturating_add(limit) {
+    for _ in 0..limit {
         let Some(at) = (0..heads.len()).min_by(|&a, &b| order(&heads[a], &heads[b])) else {
             break;
         };
+        ticks.tick((heads.len() as u32).max(1));
         let head = &mut heads[at];
-        if n >= offset {
-            page.push((head.index, head.rest[0]));
-        }
+        let hit = (head.index, head.rest[0]);
         head.rest = &head.rest[1..];
         head.key = OnceCell::new();
         if head.rest.is_empty() {
             heads.swap_remove(at);
         }
+        on_hit(hit.0, hit.1);
     }
+}
+
+/// Which hits of which index make the page, the best first. The hits of each index are in order. Equal
+/// ones come in the order of the indexes.
+fn best(
+    parts: &[Part<'_>],
+    ranked: &[(Ranked, Option<SearchProfile>)],
+    sort: SortBy,
+    offset: usize,
+    limit: usize,
+) -> Vec<(usize, InternalHit)> {
+    let mut page = Vec::new();
+    let mut seen = 0usize;
+    merge_best(parts, ranked, sort, offset.saturating_add(limit), |index, hit| {
+        if seen >= offset {
+            page.push((index, hit));
+        }
+        seen += 1;
+    });
     page
 }
 
@@ -502,8 +522,12 @@ pub(super) fn search(
         || req.need_facets
         || !req.facets.is_empty()
         || !req.filter.is_empty()
+        || req.group_by.is_some()
         || matches!(req.query, QueryKind::MatchAll);
-    let fetch_limit = limit.saturating_add(offset);
+    let is_grouped = req.group_by.is_some();
+    let fetch_limit =
+        if is_grouped { MOST_GROUP_CANDIDATES + 1 } else { limit.saturating_add(offset) };
+    let grouped_total = std::sync::atomic::AtomicU64::new(0);
     let found = in_each(parts, parallel, |p| {
         let req_p = p.request_for(req);
         let recorder = req_p.profile.then(Recorder::new);
@@ -516,13 +540,64 @@ pub(super) fn search(
             |req| rank(p, schema, req, Some(&weights), (0, 0), None, None),
             p.clock,
         );
+        if is_grouped
+            && req.sort.is_empty()
+            && grouped_total
+                .fetch_add(ranked.total_hits, std::sync::atomic::Ordering::Relaxed)
+                .saturating_add(ranked.total_hits)
+                > MOST_GROUP_CANDIDATES as u64
+        {
+            p.clock.stop_groups(MOST_GROUP_CANDIDATES);
+        }
         let matched = *ranked.matched.take().unwrap_or_default();
         ((ranked, recorder.map(|r| r.finish(p.l0.len()))), (matched, to_count))
     });
     let (mut ranked, matched): (Vec<_>, Vec<_>) = found.into_iter().unzip();
     let (matched, to_count): (Vec<_>, Vec<_>) = matched.into_iter().unzip();
     let mut sorted = Vec::new();
-    let page = if req.sort.is_empty() {
+    let mut collapsed = None;
+    let page = if let Some(group_by) = req.group_by.as_deref() {
+        let c = if req.sort.is_empty() {
+            let mut collapser = super::group::Collapser::new(parts, group_by, offset, limit);
+            merge_best(parts, &ranked, effective_sort(req), usize::MAX, |index, hit| {
+                collapser.push(index, hit);
+            });
+            collapser.finish()
+        } else {
+            let scored = super::sorted::scored(req);
+            let by_relevance = |only: &[super::sorted::Only], count: usize| {
+                let only = parts.iter().zip(only);
+                let parts: Vec<_> =
+                    only.map(|(&part, only)| Part { only: Some(only), ..part }).collect();
+                let ranked = in_each(&parts, parallel, |part| {
+                    (rank(part, schema, &scored, Some(&weights), (0, count), None, None), None)
+                });
+                best(&parts, &ranked, SortBy::Relevance, 0, count)
+            };
+            let mut c = super::sorted::collapse_in_order(
+                parts,
+                &matched,
+                req,
+                group_by,
+                offset,
+                limit,
+                &by_relevance,
+            );
+            if req.explain && plan::has_score(&req.query) {
+                let mut refs: Vec<(usize, &mut InternalHit)> = Vec::new();
+                for g in &mut c.hits {
+                    refs.push((g.index, &mut g.lead));
+                    for (ei, ehit) in &mut g.extras {
+                        refs.push((*ei, ehit));
+                    }
+                }
+                super::sorted::read_scores(parts, &mut refs, &by_relevance);
+            }
+            c
+        };
+        collapsed = Some(c);
+        Vec::new()
+    } else if req.sort.is_empty() {
         best(parts, &ranked, effective_sort(req), offset, limit)
     } else {
         let scored = super::sorted::scored(req);
@@ -557,29 +632,50 @@ pub(super) fn search(
             parts_of_stems(parts, schema, req, &words.highlight_stems, &words.pattern_stems);
     }
 
-    let (mut total_hits, mut facets, mut own) = (0, None::<FacetCounts>, Vec::new());
+    let (mut total_hits, mut facets) = (0, None::<FacetCounts>);
     let to_count: Option<Vec<_>> = to_count.into_iter().collect();
     let counts = super::counts::count(parts, to_count.as_ref().unwrap_or(&matched), req);
     let mut profiles = Vec::new();
-    for (index, (ranked, profile)) in ranked.into_iter().enumerate() {
-        let here: Vec<InternalHit> =
-            page.iter().filter(|(i, _)| *i == index).map(|(_, hit)| *hit).collect();
-        words.combined = combined[index].take();
-        let read = read_hits(parts[index], schema, req, keys, &here, &words)?;
-        own.push(read.into_iter().peekable());
-        total_hits += ranked.total_hits;
-        if let Some(counts) = ranked.facets {
-            merge_into_opt_facets(&mut facets, counts, parts[index].clock);
+    let mut groups = None;
+    let hits = if let Some(collapsed) = collapsed {
+        for (index, (ranked, profile)) in ranked.into_iter().enumerate() {
+            if let Some(fc) = ranked.facets {
+                merge_into_opt_facets(&mut facets, fc, parts[index].clock);
+            }
+            profiles.extend(profile);
         }
-        profiles.extend(profile);
-    }
-    // `read_hits` leaves out a hit in memory whose text ID is gone.
-    let mut hits: Vec<SearchHit> = Vec::with_capacity(page.len());
-    for (index, hit) in &page {
-        let Some(read) = own[*index].next_if(|h| h.id == hit.ext_id) else { continue };
-        hits.push(read);
-    }
-    let next = super::next_page(parts, schema, &mut sorted, req, limit)?;
+        total_hits = collapsed.total_groups;
+        let (lead_hits, hit_groups) =
+            super::group::hydrate_grouped(parts.len(), collapsed.hits, |index, here| {
+                words.combined = combined[index].take();
+                read_hits(parts[index], schema, req, keys, here, &words)
+            })?;
+        groups = Some(Box::new(hit_groups));
+        lead_hits
+    } else {
+        let mut own = Vec::new();
+        for (index, (ranked, profile)) in ranked.into_iter().enumerate() {
+            let here: Vec<InternalHit> =
+                page.iter().filter(|(i, _)| *i == index).map(|(_, hit)| *hit).collect();
+            words.combined = combined[index].take();
+            let read = read_hits(parts[index], schema, req, keys, &here, &words)?;
+            own.push(read.into_iter().peekable());
+            total_hits += ranked.total_hits;
+            if let Some(counts) = ranked.facets {
+                merge_into_opt_facets(&mut facets, counts, parts[index].clock);
+            }
+            profiles.extend(profile);
+        }
+        // `read_hits` leaves out a hit in memory whose text ID is gone.
+        let mut hits: Vec<SearchHit> = Vec::with_capacity(page.len());
+        for (index, hit) in &page {
+            let Some(read) = own[*index].next_if(|h| h.id == hit.ext_id) else { continue };
+            hits.push(read);
+        }
+        hits
+    };
+    let next =
+        if is_grouped { None } else { super::next_page(parts, schema, &mut sorted, req, limit)? };
     let total = ms();
     let profile = req.profile.then(|| {
         Box::new(SearchProfile {
@@ -593,6 +689,54 @@ pub(super) fn search(
             segments: profiles.into_iter().flat_map(|p| p.segments).collect(),
         })
     });
-    let response = SearchResponse { hits, total_hits, facets, counts, ..SearchResponse::default() };
+    let response =
+        SearchResponse { hits, total_hits, facets, counts, groups, ..SearchResponse::default() };
     Ok(SearchResponse { next, profile, ..response })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::checked::whole;
+    use crate::clock::{is_search_timeout, Clock, Deadline};
+    use crate::memtable::L0Memtable;
+
+    #[test]
+    fn best_merge_checks_clock_and_stops_on_deadline() {
+        let (deadline, _) = Deadline::at_look(1);
+        let clock = Clock::new(None, Some(&deadline));
+        let l0 = L0Memtable::empty([1.0, 1.0, 1.0]);
+        let parts: Vec<Part<'_>> =
+            (0..16).map(|_| Part::new(None, &[], &[], &l0, &clock)).collect();
+        let ranked: Vec<(Ranked, Option<SearchProfile>)> = (0..16)
+            .map(|i| {
+                let hits: Vec<InternalHit> = (0..256)
+                    .map(|j| InternalHit {
+                        ext_id: (i * 1000 + j) as u64,
+                        score: (1000 - j) as f32,
+                        seg_idx: 0,
+                        internal_doc: j as u32,
+                        body_pos: None,
+                        sort_year: 0,
+                    })
+                    .collect();
+                (
+                    Ranked {
+                        hits,
+                        total_hits: 256,
+                        facets: None,
+                        matched: None,
+                        words: SearchedWords::none(),
+                    },
+                    None,
+                )
+            })
+            .collect();
+        let err = whole(|| {
+            let _ = best(&parts, &ranked, SortBy::IdAsc, 0, usize::MAX);
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(is_search_timeout(&err), "{err}");
+    }
 }
