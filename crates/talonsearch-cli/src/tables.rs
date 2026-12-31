@@ -1734,11 +1734,14 @@ mod tests {
         );
         assert_eq!(utf8_id_problems, Vec::<String>::new());
 
-        // MySQL `vector(3)` is rejected on live filtered tables both when referenced by an
-        // `exists`-only predicate AND when completely outside both the mapping and predicate.
-        for pred_json in [
-            serde_json::json!({"embedding": {"exists": true}}),
-            serde_json::json!({"published": true}),
+        // MySQL `vector(3)` and MariaDB `COMPRESSED` columns are rejected on live filtered tables
+        // both when referenced by an `exists`-only predicate AND when completely outside both the
+        // mapping and predicate, while `enum('compressed','plain')` remains accepted.
+        for (pred_json, bad_col_type) in [
+            (serde_json::json!({"embedding": {"exists": true}}), "vector(3)"),
+            (serde_json::json!({"published": true}), "vector(3)"),
+            (serde_json::json!({"published": true}), "varchar(255) /*!100301 COMPRESSED*/"),
+            (serde_json::json!({"published": true}), "blob compressed"),
         ] {
             let pred = talonsearch_cdc_common::RowPredicate::from_json(&pred_json).unwrap();
             let vec_problems = mysql_where_column_problems_from_rows(
@@ -1754,21 +1757,27 @@ mod tests {
                         Some(String::new()),
                     ],
                     vec![
+                        Some("mode".into()),
+                        Some("enum('compressed','plain')".into()),
+                        Some("utf8mb4".into()),
+                        Some(String::new()),
+                    ],
+                    vec![
                         Some("embedding".into()),
-                        Some("vector(3)".into()),
+                        Some(bad_col_type.into()),
                         None,
                         Some(String::new()),
                     ],
                 ],
             );
-            assert_eq!(vec_problems.len(), 1, "{pred_json}: {vec_problems:?}");
+            assert_eq!(vec_problems.len(), 1, "{bad_col_type}: {vec_problems:?}");
             assert!(
                 vec_problems[0].contains("column `embedding`"),
-                "{pred_json}: {}",
+                "{bad_col_type}: {}",
                 vec_problems[0]
             );
-            assert!(vec_problems[0].contains("vector(3)"), "{pred_json}: {}", vec_problems[0]);
-            assert!(vec_problems[0].contains("every"), "{pred_json}: {}", vec_problems[0]);
+            assert!(vec_problems[0].contains(bad_col_type), "{bad_col_type}: {}", vec_problems[0]);
+            assert!(vec_problems[0].contains("every"), "{bad_col_type}: {}", vec_problems[0]);
         }
 
         // Live MySQL/MariaDB FK action validation rejects on MariaDB and MySQL < 9.6:

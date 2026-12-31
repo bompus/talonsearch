@@ -85,9 +85,13 @@ pub fn is_supported_where_charset(charset: &str) -> bool {
 
 /// Returns a reason string when a MySQL/MariaDB `COLUMN_TYPE` is unsupported for live
 /// `source.where` value predicates (`BINARY`/`VARBINARY`/`*BLOB`, `BIT`, `UUID`/`INET4`/`INET6`/
-/// `VECTOR`/spatial `GEOMETRY*`, `ZEROFILL`, `FLOAT`/`DOUBLE`/`REAL`, or `YEAR` columns whose SQL
-/// text formatting can differ from binlog decoding), or `None` when supported.
+/// `VECTOR`/spatial `GEOMETRY*`, MariaDB `COMPRESSED`, `ZEROFILL`, `FLOAT`/`DOUBLE`/`REAL`, or
+/// `YEAR` columns whose SQL text formatting can differ from binlog decoding), or `None` when
+/// supported.
 pub fn unsupported_where_column_type(column_type: &str) -> Option<&'static str> {
+    if is_unsupported_binlog_where_type(column_type) {
+        return Some("binlog-unsupported column type");
+    }
     let low = column_type.to_ascii_lowercase();
     let base = low.split(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or_default();
     if matches!(base, "binary" | "varbinary" | "tinyblob" | "blob" | "mediumblob" | "longblob") {
@@ -101,7 +105,6 @@ pub fn unsupported_where_column_type(column_type: &str) -> Option<&'static str> 
         "uuid"
             | "inet4"
             | "inet6"
-            | "vector"
             | "geometry"
             | "point"
             | "linestring"
@@ -129,12 +132,17 @@ pub fn unsupported_where_column_type(column_type: &str) -> Option<&'static str> 
 }
 
 /// Returns `true` when a MySQL/MariaDB `COLUMN_TYPE` cannot be decoded by the binlog row decoder
-/// at all (`VECTOR`), so live filtered tables containing such a column anywhere in the table must
-/// be rejected up front (use `every` polling instead).
+/// at all (MySQL `VECTOR` wire type `242` or MariaDB `COMPRESSED` column wire types `140`/`141`),
+/// so live filtered tables containing such a column anywhere in the table must be rejected up
+/// front (use `every` polling instead).
 pub fn is_unsupported_binlog_where_type(column_type: &str) -> bool {
     let low = column_type.to_ascii_lowercase();
     let base = low.split(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or_default();
-    base == "vector"
+    if base == "vector" {
+        return true;
+    }
+    !matches!(base, "enum" | "set")
+        && low.split(|c: char| !c.is_ascii_alphabetic()).any(|word| word == "compressed")
 }
 
 pub fn unsupported_where_binlog_type_error(label: &str, col: &str, column_type: &str) -> io::Error {
@@ -215,6 +223,9 @@ pub fn unsupported_where_id_column(
 ) -> Option<&'static str> {
     if let Some(reason) = unsupported_mysql_lossless_id_column(column_type, charset) {
         return Some(reason);
+    }
+    if is_unsupported_binlog_where_type(column_type) {
+        return Some("binlog-unsupported column type");
     }
     let low = column_type.to_ascii_lowercase();
     let base = low.split(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or_default();
@@ -2896,11 +2907,19 @@ mod tests {
                 "{bad_col} must be rejected for live filtered document IDs"
             );
         }
-        // `vector(3)` cannot be decoded from MySQL binlog row images at all, so even `exists`
-        // predicates must be rejected on live tables while `every` polling stays allowed.
+        // `vector(3)` (wire type 242) and MariaDB `COMPRESSED` columns (wire types 140/141) cannot
+        // be decoded from binlog row images at all, so live filtered tables containing them must
+        // be rejected up front while `enum('compressed','plain')` and `every` polling stay allowed.
         assert!(is_unsupported_binlog_where_type("vector(3)"));
         assert!(is_unsupported_binlog_where_type("VECTOR(1536)"));
+        assert!(is_unsupported_binlog_where_type("varchar(255) /*!100301 COMPRESSED*/"));
+        assert!(is_unsupported_binlog_where_type("text /*!100301 COMPRESSED*/"));
+        assert!(is_unsupported_binlog_where_type("blob compressed"));
         assert!(!is_unsupported_binlog_where_type("varchar(64)"));
+        assert!(!is_unsupported_binlog_where_type("enum('compressed','plain')"));
+        assert!(!is_unsupported_binlog_where_type("set('compressed','raw')"));
+        assert!(unsupported_where_id_column("varchar(64) /*!100301 COMPRESSED*/", Some("utf8mb4"))
+            .is_some());
 
         // `uuid`/`inet4`/`inet6` are printable UTF-8 in SQL SELECT so polled copy stays allowed.
         assert!(unsupported_mysql_lossless_id_column("uuid", None).is_none());
@@ -3204,10 +3223,13 @@ mod tests {
         }
 
         // Both `where: {"embedding": {"exists": true}}` AND an unmapped, non-predicate `vector(3)`
-        // column on a live filtered table are rejected up front during TABLE_MAP resolution.
-        for (vi, pred_json) in [
-            serde_json::json!({"embedding": {"exists": true}}),
-            serde_json::json!({"status": "active"}),
+        // or MariaDB `COMPRESSED` column on a live filtered table are rejected up front during
+        // TABLE_MAP resolution.
+        for (vi, (pred_json, col_type)) in [
+            (serde_json::json!({"embedding": {"exists": true}}), "vector(3)"),
+            (serde_json::json!({"status": "active"}), "vector(3)"),
+            (serde_json::json!({"status": "active"}), "varchar(255) /*!100301 COMPRESSED*/"),
+            (serde_json::json!({"status": "active"}), "blob compressed"),
         ]
         .into_iter()
         .enumerate()
@@ -3238,7 +3260,7 @@ mod tests {
                     "varchar(200)".into(),
                     "varchar(200)".into(),
                     "int".into(),
-                    "vector(3)".into(),
+                    col_type.into(),
                 ],
                 vec![false; 5],
                 vec![None; 5],
@@ -3246,11 +3268,11 @@ mod tests {
             let vec_err = vec_proc
                 .apply_raw_event(&table_map_frame(98, "app", "items", &cols, 200))
                 .unwrap_err();
-            assert_eq!(vec_err.kind(), io::ErrorKind::InvalidInput, "{pred_json}: {vec_err}");
+            assert_eq!(vec_err.kind(), io::ErrorKind::InvalidInput, "{col_type}: {vec_err}");
             let vec_msg = vec_err.to_string();
-            assert!(vec_msg.contains("column `embedding`"), "{pred_json}: {vec_msg}");
-            assert!(vec_msg.contains("vector(3)"), "{pred_json}: {vec_msg}");
-            assert!(vec_msg.contains("every"), "{pred_json}: {vec_msg}");
+            assert!(vec_msg.contains("column `embedding`"), "{col_type}: {vec_msg}");
+            assert!(vec_msg.contains(col_type), "{col_type}: {vec_msg}");
+            assert!(vec_msg.contains("every"), "{col_type}: {vec_msg}");
             drop((vec_proc, vec_eng));
             let _ = fs::remove_dir_all(&vec_dir);
         }
