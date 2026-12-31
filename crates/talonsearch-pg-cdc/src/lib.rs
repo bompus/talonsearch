@@ -56,6 +56,8 @@ struct ResolvedRelation {
     /// `Relation` (for example, a PostgreSQL stored generated column or publication column list),
     /// requiring `fetch_row` to evaluate it from the live table.
     missing_filter_col: bool,
+    /// PostgreSQL `REPLICA IDENTITY` flag (`b'f'` = FULL, `b'd'` = DEFAULT, etc.).
+    replica_identity: u8,
     /// Column-definition signature for each `source.where` column in the WAL `Relation`, used to
     /// detect column-definition changes (including `type_mod` rewrites such as `numeric(6,2)` ->
     /// `numeric(6,1)`) across repeated `Relation` messages.
@@ -511,7 +513,7 @@ impl CdcProcessor {
                 self.targets.begin();
                 self.pending_idx.clear();
             }
-            PgOutputMsg::Relation { rel_id, namespace, name, columns, .. } => {
+            PgOutputMsg::Relation { rel_id, namespace, name, replica_identity, columns } => {
                 // It may be mapped under the name it had until now.
                 let prev_rel = self.relations.remove(&rel_id);
                 self.followed.remove(&rel_id);
@@ -577,6 +579,7 @@ impl CdcProcessor {
                             reader: Arc::clone(reader),
                             layout,
                             missing_filter_col,
+                            replica_identity,
                             where_col_sig,
                         },
                     );
@@ -626,6 +629,18 @@ impl CdcProcessor {
                 };
                 match check {
                     RowCheck::Exclude => {
+                        let is_full_image =
+                            self.relations.get(&rel_id).is_some_and(|r| r.replica_identity == b'f');
+                        if is_full_image
+                            && old_tuple.as_deref().is_some_and(|old| {
+                                self.check_row_inclusion(rel_id, old, None)
+                                    == Some((engine_idx, RowCheck::Exclude))
+                            })
+                        {
+                            // Under REPLICA IDENTITY FULL, both old and new rows were excluded, so
+                            // this row was never indexed and must not emit a delete.
+                            return Ok(());
+                        }
                         let new_id = self
                             .extract_engine_and_id(rel_id, &new_tuple)
                             .ok()
@@ -1903,6 +1918,66 @@ mod tests {
         })
         .unwrap();
         assert!(engine.get_doc(1).unwrap().is_none());
+
+        // Under REPLICA IDENTITY FULL, an excluded -> excluded update sharing id=2 must NOT
+        // delete the already-indexed doc 2.
+        proc.apply_message(PgOutputMsg::Relation {
+            rel_id: 10,
+            namespace: "public".into(),
+            name: "articles".into(),
+            replica_identity: b'f',
+            columns: vec![
+                col("id", 20),
+                col("title", 25),
+                col("body", 25),
+                col("published", 16),
+                col("status", 25),
+                col("archived_at", 25),
+                col("region", 25),
+                col("deleted_at", 25),
+            ],
+        })
+        .unwrap();
+        proc.apply_message(PgOutputMsg::Insert {
+            rel_id: 10,
+            tuple: tuple(
+                "2",
+                "Live Two",
+                TupleValue::Text("Body".into()),
+                "t",
+                "active",
+                None,
+                Some("us"),
+                None,
+            ),
+        })
+        .unwrap();
+        assert_eq!(engine.get_doc(2).unwrap().unwrap().title, "Live Two");
+        proc.apply_message(PgOutputMsg::Update {
+            rel_id: 10,
+            old_tuple: Some(tuple(
+                "2",
+                "Excluded Variant",
+                TupleValue::Text("Body".into()),
+                "f",
+                "active",
+                None,
+                Some("us"),
+                None,
+            )),
+            new_tuple: tuple(
+                "2",
+                "Excluded Variant v2",
+                TupleValue::Text("Body".into()),
+                "f",
+                "active",
+                None,
+                Some("us"),
+                None,
+            ),
+        })
+        .unwrap();
+        assert_eq!(engine.get_doc(2).unwrap().unwrap().title, "Live Two");
 
         drop((proc, engine));
         let _ = fs::remove_dir_all(&dir);

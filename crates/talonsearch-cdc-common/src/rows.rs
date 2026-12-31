@@ -396,11 +396,17 @@ impl ColumnPredicate {
     /// rounding, UUID casing, or cross-type column coercions.
     pub fn to_sql_null_filter(&self, column: &str, dialect: Dialect) -> Option<String> {
         let col = quote_sql_ident(column, dialect);
+        let (not_null, is_null) = match dialect {
+            // In PostgreSQL, `ROW('Paris', NULL) IS NOT NULL` evaluates to FALSE even though the
+            // composite value is non-NULL in WAL; `IS DISTINCT FROM NULL` matches WAL semantics.
+            Dialect::Postgres => ("IS DISTINCT FROM NULL", "IS NOT DISTINCT FROM NULL"),
+            Dialect::MySql => ("IS NOT NULL", "IS NULL"),
+        };
         match self {
             Self::Eq(_) | Self::In(_) | Self::Ops { exists: Some(true), .. } => {
-                Some(format!("{col} IS NOT NULL"))
+                Some(format!("{col} {not_null}"))
             }
-            Self::Ops { exists: Some(false), .. } => Some(format!("{col} IS NULL")),
+            Self::Ops { exists: Some(false), .. } => Some(format!("{col} {is_null}")),
             Self::Ops { exists: None, .. } => None,
         }
     }
@@ -1351,11 +1357,11 @@ mod tests {
         assert_eq!(
             pred.to_sql_where(Dialect::Postgres).as_deref(),
             Some(concat!(
-                "\"archived_at\" IS NULL",
-                " AND \"published\" IS NOT NULL",
-                " AND \"region\" IS NOT NULL",
-                " AND \"status\" IS NOT NULL",
-                " AND \"tenant_id\" IS NOT NULL",
+                "\"archived_at\" IS NOT DISTINCT FROM NULL",
+                " AND \"published\" IS DISTINCT FROM NULL",
+                " AND \"region\" IS DISTINCT FROM NULL",
+                " AND \"status\" IS DISTINCT FROM NULL",
+                " AND \"tenant_id\" IS DISTINCT FROM NULL",
             ))
         );
         assert_eq!(
