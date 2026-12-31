@@ -34,7 +34,23 @@ use roaring::RoaringBitmap;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cell::Cell;
 use std::hash::Hash;
+use std::ops::ControlFlow;
 use std::sync::Arc;
+
+#[cfg(test)]
+thread_local! {
+    static COMBINED_WINDOWS_VISITED: Cell<usize> = const { Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn reset_combined_windows_visited() {
+    COMBINED_WINDOWS_VISITED.set(0);
+}
+
+#[cfg(test)]
+pub(crate) fn combined_windows_visited() -> usize {
+    COMBINED_WINDOWS_VISITED.get()
+}
 
 /// A part with more words than this reads its lists one after the other, a stretch of documents at
 /// a time, instead of all of them side by side. Each open list takes 1.3 KB.
@@ -942,8 +958,9 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// Calls `hit` with each match from `lo` to `hi`. `allowed` gives the documents of a window that
-    /// may match, and `next` the first of them from a document on. `cut` is the score to beat.
+    /// Calls `hit` with each match from `lo` to `hi`, stopping as soon as `hit` returns
+    /// `ControlFlow::Break(())`. `allowed` gives the documents of a window that may match, and
+    /// `next` the first of them from a document on. `cut` is the score to beat.
     fn walk<L: List>(
         &mut self,
         root: &mut Node<'_, L>,
@@ -951,7 +968,7 @@ impl<'a> Reader<'a> {
         next: impl Fn(u32) -> Option<u32>,
         allowed: impl Fn(u32, u32) -> SlotSet,
         cut: impl Fn() -> f32,
-        mut hit: impl FnMut(u32, u128),
+        mut hit: impl FnMut(u32, u128) -> ControlFlow<()>,
     ) {
         let mut from = lo;
         while from <= hi {
@@ -966,11 +983,17 @@ impl<'a> Reader<'a> {
             if cut > 0.0 && Self::most(root, base, last) * SLACK <= cut {
                 continue;
             }
+            #[cfg(test)]
+            COMBINED_WINDOWS_VISITED.set(COMBINED_WINDOWS_VISITED.get() + 1);
             let cut = if cut > 0.0 { cut / SLACK } else { f64::MIN };
             let within = allowed(at, last);
             let found = self.find(root, base, last, &within, cut);
-            found.seen.each(|slot| hit(base + slot as u32, found.sums[slot]));
+            let stopped =
+                found.seen.try_each(|slot| hit(base + slot as u32, found.sums[slot])).is_break();
             self.spare.push(found);
+            if stopped {
+                return;
+            }
         }
     }
 }
@@ -1314,7 +1337,7 @@ pub(super) fn search_segment(
     let mut reader = Reader::new(start.ticks, shared.lists);
     let by_score = sort_by == SortBy::Relevance;
     let collect = facet_bm_out.is_some() || !by_score;
-    let mut matched = collect.then(|| DocCollector::new(seg, u64::MAX));
+    let mut matched = collect.then(|| DocCollector::new(seg, start.max_matches));
     let mut heap = TopK::new(limit);
     let (threshold, mut total) = (Cell::new(0.0f32), 0);
     let gone = !tombstones.is_empty();
@@ -1339,11 +1362,11 @@ pub(super) fn search_segment(
         },
         |doc, sum| {
             if gone && tombstones.contains(doc) {
-                return;
+                return ControlFlow::Continue(());
             }
             total += 1;
             if total > start.max_matches {
-                return;
+                return ControlFlow::Break(());
             }
             if let Some(matched) = &mut matched {
                 matched.insert(doc);
@@ -1355,6 +1378,7 @@ pub(super) fn search_segment(
                 threshold.set(least);
                 start.offer(score);
             }
+            ControlFlow::Continue(())
         },
     );
     if total > start.max_matches {
@@ -1404,18 +1428,19 @@ pub(super) fn search_memory(
             |from, last| SlotSet::range(from & WINDOW_LAST, last & WINDOW_LAST),
             || 0.0,
             |place, sum| {
-                if total > max_matches || !wanted.allows(place) {
-                    return;
+                if !wanted.allows(place) {
+                    return ControlFlow::Continue(());
                 }
                 total += 1;
                 if total > max_matches {
-                    return;
+                    return ControlFlow::Break(());
                 }
                 let doc = &table.docs[place as usize].doc;
                 if let Some(facets) = &mut facets {
                     facets.add(doc, table.base + place);
                 }
                 page.offer(table, place, from_whole_score(sum), None);
+                ControlFlow::Continue(())
             },
         );
     }

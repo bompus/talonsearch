@@ -3,8 +3,8 @@ use super::cursor::{
     Cutoff, PosScratchPool, PostingCursor, ScoredDoc, ScoredMeta, TopK, POS_SCRATCH,
 };
 use super::filter::{
-    doc_passes_filter, doc_range, docs_with_any, filter_doc_bounds, select_sorted_docs,
-    sorted_years, top_k_by_ext_id, DocCollector,
+    doc_passes_filter, doc_range, docs_with_any, docs_with_any_capped, filter_doc_bounds,
+    select_sorted_docs, sorted_years, top_k_by_ext_id, DocCollector,
 };
 use super::profile::count_doc_block;
 use crate::checked::Checked;
@@ -21,11 +21,13 @@ use crate::memtable::{best_weighted_proximity_masked, bm25f_weighted_score, coun
 use crate::segment::{MmapSegment, SegmentTombstones};
 use bitpacking::{BitPacker, BitPacker4x};
 use roaring::RoaringBitmap;
-use std::ops::Range;
+use std::ops::{ControlFlow, Range};
 
 #[cfg(test)]
 thread_local! {
     static PROX_FOUND_HIGH_WATER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SINGLE_SCAN_DOCS_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SEGMENT_SCORES_HIGH_WATER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -36,6 +38,26 @@ pub(crate) fn reset_prox_high_water() {
 #[cfg(test)]
 pub(crate) fn prox_high_water() -> usize {
     PROX_FOUND_HIGH_WATER.get()
+}
+
+#[cfg(test)]
+pub(crate) fn reset_single_scan_visited() {
+    SINGLE_SCAN_DOCS_VISITED.set(0);
+}
+
+#[cfg(test)]
+pub(crate) fn single_scan_visited() -> usize {
+    SINGLE_SCAN_DOCS_VISITED.get()
+}
+
+#[cfg(test)]
+pub(crate) fn reset_segment_scores_high_water() {
+    SEGMENT_SCORES_HIGH_WATER.set(0);
+}
+
+#[cfg(test)]
+pub(crate) fn segment_scores_high_water() -> usize {
+    SEGMENT_SCORES_HIGH_WATER.get()
 }
 
 #[expect(clippy::too_many_arguments, reason = "internal scorer with ACL pushdown and facets")]
@@ -378,13 +400,35 @@ pub(super) fn search_l1_terms_general(
     };
 
     let need_cnt = metas.len();
-    let expected = metas.iter().map(|m| u64::from(m.meta.df)).sum();
+    let expected: u64 = metas.iter().map(|m| u64::from(m.meta.df)).sum();
     // Sorting by ID or year needs neither scores nor fields, only which docs match.
     if sort_by != SortBy::Relevance
         && field_mask == FieldMask::All
         && field_weights.is_none()
         && !(require_all && metas.len() >= 2)
     {
+        if start.max_matches != u64::MAX {
+            let matched = match docs_with_any_capped(
+                seg,
+                &seg.postings,
+                bp,
+                metas,
+                filter_bm,
+                filter_range,
+                tombstones,
+                start.max_matches,
+                start.ticks,
+            ) {
+                Ok(m) => m,
+                Err(total) => return (Vec::new(), total),
+            };
+            let out = select_sorted_docs(seg, &matched, None, sort_by, limit, start.ticks);
+            let total = matched.len();
+            if let Some(slot) = facet_bm_out {
+                *slot = Some(matched);
+            }
+            return (out, total);
+        }
         let matched =
             docs_with_any(seg, bp, metas, filter_bm, filter_range, tombstones, start.ticks);
         let out = select_sorted_docs(seg, &matched, None, sort_by, limit, start.ticks);
@@ -395,7 +439,8 @@ pub(super) fn search_l1_terms_general(
         return (out, total);
     }
     let need_bm = sort_by != SortBy::Relevance || facet_bm_out.is_some();
-    let mut matched_bm = DocCollector::new(seg, if need_bm { expected } else { 0 });
+    let mut matched_bm =
+        DocCollector::new(seg, if need_bm { expected.min(start.max_matches) } else { 0 });
     let mut heap = TopK::new(limit);
     let can_prune = sort_by == SortBy::Relevance && !need_exact_total && facet_bm_out.is_none();
     // Docs with every word wait here for their bonus instead of competing by plain score.
@@ -442,6 +487,7 @@ pub(super) fn search_l1_terms_general(
         && sort_by == SortBy::Relevance
         && enable_proximity
         && limit > 0
+        && start.max_matches == u64::MAX
     {
         if let Some(fw) = field_weights {
             let (m0, m1) = if metas[0].meta.df <= metas[1].meta.df {
@@ -715,7 +761,8 @@ pub(super) fn search_l1_terms_general(
         let mut pos_vec: Vec<u32> = Vec::with_capacity(16);
 
         let mut turns = 0usize;
-        // Calls `$hit(doc, score)` for each match of one list up to doc `$last`.
+        // Calls `$hit(doc, score, packed_tf)` for each match of one list up to doc `$last`,
+        // breaking immediately when `$hit` returns `ControlFlow::Break(())`.
         macro_rules! scan {
             ($list:expr, $last:expr, $full:expr, $hit:expr) => {
                 let (cursor, positions_ref, pos_cache, upper) = $list;
@@ -765,7 +812,10 @@ pub(super) fn search_l1_terms_general(
                         if let Some(sc) =
                             eval_term_doc(cursor, positions_ref, pos_cache, &mut pos_vec)
                         {
-                            $hit(d, sc, cursor.current_packed_tf(bp));
+                            let flow: ControlFlow<()> = ($hit)(d, sc, cursor.current_packed_tf(bp));
+                            if flow.is_break() {
+                                break;
+                            }
                         }
                     }
                     cursor.next_doc(bp);
@@ -773,13 +823,16 @@ pub(super) fn search_l1_terms_general(
             };
         }
 
-        let mut wide = SegmentScores::if_smaller(seg, need_cnt, 0);
+        let mut wide = SegmentScores::if_smaller_capped(seg, need_cnt, 0, start.max_matches);
         let mut lists: Vec<_> =
             if wide.is_some() { Vec::new() } else { metas.iter().filter_map(open).collect() };
         if let Some(scores) = &mut wide {
             for mut list in metas.iter().filter_map(open) {
                 start.ticks.tick_list(list.0.documents());
-                scan!(&mut list, hi_bound, false, |d, sc, _| *scores.slot(d) += sc);
+                scan!(&mut list, hi_bound, false, |d, sc, _| {
+                    *scores.slot(d) += sc;
+                    ControlFlow::Continue(())
+                });
             }
             scores.drain(start.ticks, |d, sc| {
                 total += 1;
@@ -799,9 +852,11 @@ pub(super) fn search_l1_terms_general(
         } else if let [list] = &mut lists[..] {
             let all = need_cnt == 1;
             scan!(list, hi_bound, can_prune && all && heap.len() == limit, |d, sc, _| {
+                #[cfg(test)]
+                SINGLE_SCAN_DOCS_VISITED.set(SINGLE_SCAN_DOCS_VISITED.get() + 1);
                 total += 1;
                 if total > start.max_matches {
-                    return;
+                    return ControlFlow::Break(());
                 }
                 if need_bm {
                     matched_bm.insert(d);
@@ -809,6 +864,7 @@ pub(super) fn search_l1_terms_general(
                 if relevance {
                     push_top_k(&mut heap, &mut threshold, limit, d, sc, None, all);
                 }
+                ControlFlow::Continue(())
             });
             if total > start.max_matches {
                 return (Vec::new(), total);
@@ -823,27 +879,31 @@ pub(super) fn search_l1_terms_general(
                 for list in &mut lists {
                     scan!(list, last, false, |d: u32, sc, qtf| {
                         window.add((d - base) as usize, sc, qtf);
+                        ControlFlow::Continue(())
                     });
                 }
-                window.drain(|slot, sc, matched, flags| {
-                    total += 1;
-                    if total > start.max_matches {
-                        return;
-                    }
-                    let d = base + slot;
-                    if need_bm {
-                        matched_bm.insert(d);
-                    }
-                    let all = matched as usize == need_cnt;
-                    if boosted && all {
-                        found.push((d, sc, u32::from(flags)));
-                        #[cfg(test)]
-                        PROX_FOUND_HIGH_WATER.set(PROX_FOUND_HIGH_WATER.get().max(found.len()));
-                    } else if relevance {
-                        push_top_k(&mut heap, &mut threshold, limit, d, sc, None, all);
-                    }
-                });
-                if total > start.max_matches {
+                if window
+                    .try_drain(|slot, sc, matched, flags| {
+                        total += 1;
+                        if total > start.max_matches {
+                            return ControlFlow::Break(());
+                        }
+                        let d = base + slot;
+                        if need_bm {
+                            matched_bm.insert(d);
+                        }
+                        let all = matched as usize == need_cnt;
+                        if boosted && all {
+                            found.push((d, sc, u32::from(flags)));
+                            #[cfg(test)]
+                            PROX_FOUND_HIGH_WATER.set(PROX_FOUND_HIGH_WATER.get().max(found.len()));
+                        } else if relevance {
+                            push_top_k(&mut heap, &mut threshold, limit, d, sc, None, all);
+                        }
+                        ControlFlow::Continue(())
+                    })
+                    .is_break()
+                {
                     return (Vec::new(), total);
                 }
             }
@@ -966,14 +1026,14 @@ pub(super) fn search_l1_groups_and(
     // The rarest group goes first, so the others only look at docs that are still possible.
     let mut order: Vec<usize> = (0..groups.len()).collect();
     order.sort_by_key(|&g| groups[g].iter().map(|m| u64::from(m.meta.df)).sum::<u64>());
-    let expected = groups[order[0]].iter().map(|m| u64::from(m.meta.df)).sum();
+    let expected: u64 = groups[order[0]].iter().map(|m| u64::from(m.meta.df)).sum();
     let open = |&sm| (PostingCursor::new(postings, sm), DecodedPosBlock::default());
 
     let mut heap = TopK::new(limit);
     let mut threshold = 0.0f32;
     let mut total_hits = 0u64;
     let need_bm = sort_by != SortBy::Relevance || facet_bm_out.is_some();
-    let mut facet_acc = need_bm.then(|| DocCollector::new(seg, expected));
+    let mut facet_acc = need_bm.then(|| DocCollector::new(seg, expected.min(max_matches)));
     let mut hit = |d: u32, sum: u128| -> bool {
         total_hits += 1;
         if total_hits > max_matches {
@@ -993,7 +1053,7 @@ pub(super) fn search_l1_groups_and(
     // Whole numbers add up to the same sum in any order, and which group is rarest differs by
     // segment.
     let list_count = groups.iter().map(Vec::len).sum();
-    let wide = SegmentScores::if_smaller(seg, list_count, size_of::<u128>());
+    let wide = SegmentScores::if_smaller_capped(seg, list_count, size_of::<u128>(), max_matches);
     let mut lists: Vec<Vec<(PostingCursor<'_>, DecodedPosBlock)>> = Vec::new();
     if let Some(mut group) = wide {
         let mut sums = vec![0u128; seg.meta.doc_count as usize];
@@ -1373,8 +1433,12 @@ pub(super) fn search_l1_metas_scored(
     let boosted_terms = enable_proximity_boost && (2..=MAX_BOOSTED_TERMS).contains(&metas.len());
     let count_all = need_exact_total || facet_bm_out.is_some();
     // Two words have scorers that add the bonus as they go. They skip docs, so an exact count comes
-    // from a second look, without the bonus.
-    let inline_2_prox = boosted_terms && metas.len() == 2 && field_mask != FieldMask::TitleAndCode;
+    // from a second look, without the bonus. Grouped searches (`max_matches != u64::MAX`) route
+    // through `search_and_boosted` + `search_or_exact`/`search_and` so every pass stops at the cap.
+    let inline_2_prox = boosted_terms
+        && metas.len() == 2
+        && field_mask != FieldMask::TitleAndCode
+        && start.max_matches == u64::MAX;
     if inline_2_prox && count_all {
         let run = |limit, exact, bonus, facets| {
             search_l1_metas_scored(
@@ -1422,6 +1486,11 @@ pub(super) fn search_l1_metas_scored(
             start,
         )
     });
+    if let Some((_, seen)) = &boosted {
+        if *seen > start.max_matches {
+            return (Vec::new(), *seen);
+        }
+    }
     if require_all && facet_bm_out.is_none() {
         if let Some(found) = boosted {
             return found;
@@ -1701,6 +1770,9 @@ pub(super) fn search_single_term(
         {
             return (Vec::new(), 0);
         }
+        if 1 > start.max_matches {
+            return (Vec::new(), 1);
+        }
         let sc = bm25f_score_from_qtf(term_idf, qtf);
         if facet_bm_out.is_none()
             && !need_exact_total
@@ -1722,6 +1794,45 @@ pub(super) fn search_single_term(
 
     if field_mask == FieldMask::All {
         if let Some(slot) = facet_bm_out.as_deref_mut() {
+            if start.max_matches != u64::MAX {
+                let matched = match docs_with_any_capped(
+                    seg,
+                    postings,
+                    bp,
+                    &[sm],
+                    filter_bm,
+                    filter_range,
+                    tombstones,
+                    start.max_matches,
+                    start.ticks,
+                ) {
+                    Ok(m) => m,
+                    Err(total) => return (Vec::new(), total),
+                };
+                let total = matched.len();
+                let docs = if limit == 0 || total == 0 {
+                    Vec::new()
+                } else {
+                    search_single_term(
+                        seg,
+                        postings,
+                        bp,
+                        sm,
+                        field_mask,
+                        filter_bm,
+                        filter_range,
+                        tombstones,
+                        limit,
+                        start,
+                        false,
+                        &mut None,
+                        &[],
+                    )
+                    .0
+                };
+                *slot = Some(matched);
+                return (docs, total);
+            }
             // The best docs are found without reading most of the list. The others only have to be
             // counted, which needs no scores.
             let (docs, _) = search_single_term(
@@ -1767,7 +1878,9 @@ pub(super) fn search_single_term(
     let seeded = initial_threshold > 0.0;
     let mut docs_buf = [0u32; BLOCK_LEN];
     let mut tfs_buf = [0u32; BLOCK_LEN];
-    let mut facet_acc = facet_bm_out.is_some().then(|| DocCollector::new(seg, u64::from(meta.df)));
+    let mut facet_acc = facet_bm_out
+        .is_some()
+        .then(|| DocCollector::new(seg, u64::from(meta.df).min(start.max_matches)));
     let mut single = match excluded {
         [word] => Some(PostingCursor::new(postings, *word)),
         _ => None,
@@ -1787,6 +1900,7 @@ pub(super) fn search_single_term(
         && facet_acc.is_none()
         && has_tombstones
         && excluded.is_empty()
+        && (start.max_matches == u64::MAX || tombstones.len() * 16 < u64::from(meta.df))
         && (tombstones.len() * 8 < u64::from(meta.df)
             || (need_exact_total
                 && meta.df >= 1024
@@ -1826,7 +1940,10 @@ pub(super) fn search_single_term(
             return count;
         }
         // For scattered documents, intersect whole words of bits instead of testing each posting.
-        if sparse || u64::from(meta.df) * 64 < u64::from(seg.meta.doc_count) {
+        if start.max_matches != u64::MAX
+            || sparse
+            || u64::from(meta.df) * 64 < u64::from(seg.meta.doc_count)
+        {
             return None;
         }
         let mut docs = DocCollector::new(seg, u64::from(meta.df));
@@ -1841,7 +1958,8 @@ pub(super) fn search_single_term(
     // A contiguous filter need not test every hit against the deletions
     // just to count it. Read the document IDs in the range without scores.
     let range_total = filter_range.and_then(|(lo, hi)| {
-        if !need_exact_total
+        if start.max_matches != u64::MAX
+            || !need_exact_total
             || !has_tombstones
             || field_mask != FieldMask::All
             || !excluded.is_empty()
@@ -1869,6 +1987,12 @@ pub(super) fn search_single_term(
     } else {
         0u64
     };
+    if start.max_matches != u64::MAX {
+        let known = filter_total.unwrap_or(matched_count);
+        if known > start.max_matches {
+            return (Vec::new(), known);
+        }
+    }
     if can_skip_by_score && seeded && sm.max_score <= threshold {
         return (Vec::new(), filter_total.unwrap_or(matched_count));
     }
@@ -1903,6 +2027,9 @@ pub(super) fn search_single_term(
                 {
                     if count_each {
                         matched_count += hdr.count() as u64;
+                        if matched_count > start.max_matches {
+                            return (Vec::new(), matched_count);
+                        }
                     }
                     if hdr.last_doc >= hi || !cursor.advance_block() {
                         break;
@@ -1921,6 +2048,9 @@ pub(super) fn search_single_term(
                         range = before(u64::from(lo))..before(u64::from(hi) + 1);
                     }
                     matched_count += range.len() as u64;
+                    if matched_count > start.max_matches {
+                        return (Vec::new(), matched_count);
+                    }
                     if !non_competitive {
                         decode_block_tfs(bp, &hdr, payload, &mut tfs_buf);
                         keep_best(
@@ -1971,6 +2101,9 @@ pub(super) fn search_single_term(
                     }
                     if count_each {
                         matched_count += 1;
+                        if matched_count > start.max_matches {
+                            return (Vec::new(), matched_count);
+                        }
                     }
                     if let Some(ref mut acc) = facet_acc {
                         acc.insert(d);
@@ -2019,6 +2152,9 @@ pub(super) fn search_single_term(
                         && cursor.block_max() <= threshold
                     {
                         matched_count += 1;
+                        if matched_count > start.max_matches {
+                            return (Vec::new(), matched_count);
+                        }
                         if let Some(ref mut acc) = facet_acc {
                             acc.insert(fd);
                         }
@@ -2027,6 +2163,9 @@ pub(super) fn search_single_term(
                     let qtf = cursor.current_packed_tf(bp);
                     if field_mask == FieldMask::All || (qtf & 1) != 0 {
                         matched_count += 1;
+                        if matched_count > start.max_matches {
+                            return (Vec::new(), matched_count);
+                        }
                         if let Some(ref mut acc) = facet_acc {
                             acc.insert(fd);
                         }
@@ -2150,6 +2289,9 @@ pub(super) fn search_single_term(
                 && facet_acc.is_none()
             {
                 matched_count += rc;
+                if matched_count > start.max_matches {
+                    return (Vec::new(), matched_count);
+                }
                 continue;
             }
 
@@ -2183,6 +2325,9 @@ pub(super) fn search_single_term(
                         }
                         if count_each {
                             matched_count += 1;
+                            if matched_count > start.max_matches {
+                                return (Vec::new(), matched_count);
+                            }
                         }
                         if let Some(ref mut acc) = facet_acc {
                             acc.insert(fd);
@@ -2276,6 +2421,9 @@ pub(super) fn search_single_term(
                     }
                     if count_each {
                         matched_count += 1;
+                        if matched_count > start.max_matches {
+                            return (Vec::new(), matched_count);
+                        }
                     }
                     if let Some(ref mut acc) = facet_acc {
                         acc.insert(d);
@@ -2436,6 +2584,9 @@ pub(super) fn search_single_term(
             }
             if count_each {
                 matched_count += 1;
+                if matched_count > start.max_matches {
+                    return (Vec::new(), matched_count);
+                }
             }
             if let Some(ref mut fbm) = facet_acc {
                 fbm.insert(d);
@@ -3098,8 +3249,28 @@ impl SegmentScores {
     fn if_smaller(seg: &MmapSegment, lists: usize, other_bytes: usize) -> Option<Self> {
         let docs = seg.meta.doc_count as usize;
         let reader = size_of::<PostingCursor<'_>>() + size_of::<DecodedPosBlock>();
-        (lists > 64 && lists * reader > docs * (size_of::<f32>() + other_bytes))
-            .then(|| Self { scores: vec![0.0; docs], seen: vec![0; docs.div_ceil(64)] })
+        (lists > 64 && lists * reader > docs * (size_of::<f32>() + other_bytes)).then(|| {
+            #[cfg(test)]
+            {
+                SEGMENT_SCORES_HIGH_WATER.set(SEGMENT_SCORES_HIGH_WATER.get().max(docs));
+                super::filter::note_collector_len(docs);
+            }
+            Self { scores: vec![0.0; docs], seen: vec![0; docs.div_ceil(64)] }
+        })
+    }
+
+    /// Like [`Self::if_smaller`], but never allocates a whole-segment array when `max_matches` is
+    /// smaller than the segment's document count so grouped queries stay on bounded windows.
+    fn if_smaller_capped(
+        seg: &MmapSegment,
+        lists: usize,
+        other_bytes: usize,
+        max_matches: u64,
+    ) -> Option<Self> {
+        if max_matches != u64::MAX && u64::from(seg.meta.doc_count) > max_matches {
+            return None;
+        }
+        Self::if_smaller(seg, lists, other_bytes)
     }
 
     #[inline]
@@ -3186,6 +3357,22 @@ impl SlotSet {
         }
     }
 
+    /// Calls `hit` with every slot in the set, in order, stopping early on `ControlFlow::Break`.
+    #[inline]
+    pub(super) fn try_each(
+        &self,
+        mut hit: impl FnMut(usize) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        for (i, &word) in self.0.iter().enumerate() {
+            let mut bits = word;
+            while bits != 0 {
+                hit(i * 64 + bits.trailing_zeros() as usize)?;
+                bits &= bits - 1;
+            }
+        }
+        ControlFlow::Continue(())
+    }
+
     #[inline]
     pub(super) fn insert(&mut self, slot: usize) {
         self.0[slot / 64] |= 1 << (slot % 64);
@@ -3263,6 +3450,25 @@ impl ScoreWindow {
                 hit(slot as u32, score, matched >> 3, (!matched & 7) as u8);
             }
         }
+    }
+
+    /// Like [`Self::drain`], stopping immediately when `hit` returns `ControlFlow::Break(())`.
+    /// Callers breaking early drop the window instead of reusing it.
+    pub(crate) fn try_drain(
+        &mut self,
+        mut hit: impl FnMut(u32, f32, u32, u8) -> ControlFlow<()>,
+    ) -> ControlFlow<()> {
+        for (i, word) in self.seen.0.iter_mut().enumerate() {
+            let mut bits = std::mem::take(word);
+            while bits != 0 {
+                let slot = i * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let score = std::mem::take(&mut self.scores[slot]);
+                let matched = std::mem::take(&mut self.matched[slot]);
+                hit(slot as u32, score, matched >> 3, (!matched & 7) as u8)?;
+            }
+        }
+        ControlFlow::Continue(())
     }
 }
 
@@ -3361,7 +3567,11 @@ pub(super) fn search_or_exact(
     let bounds = filter_doc_bounds(filter_bm, filter_range);
     let hi_bound = bounds.map_or(u32::MAX, |(_, hi)| hi);
     let expected: u64 = metas.iter().map(|m| u64::from(m.meta.df)).sum();
-    if total_terms <= 8 && expected <= SMALL_OR_POSTINGS && facet_bm_out.is_none() {
+    if total_terms <= 8
+        && expected <= SMALL_OR_POSTINGS
+        && expected <= max_matches
+        && facet_bm_out.is_none()
+    {
         let mut heap = TopK::new(limit);
         let mut threshold = 0.0f32;
         let hit = |d, score, all| {
@@ -3390,7 +3600,8 @@ pub(super) fn search_or_exact(
     let mut heap = TopK::new(limit);
     let mut threshold = 0.0f32;
     let mut total_hits = 0u64;
-    let mut facet_acc = facet_bm_out.is_some().then(|| DocCollector::new(seg, expected));
+    let mut facet_acc =
+        facet_bm_out.is_some().then(|| DocCollector::new(seg, expected.min(max_matches)));
     // Calls `$hit(doc, score, packed frequency)` for the matches of one list up to doc `$last`.
     macro_rules! scan {
         ($cursor:expr, $last:expr, $hit:expr) => {
@@ -3408,7 +3619,7 @@ pub(super) fn search_or_exact(
         };
     }
 
-    if let Some(mut all) = SegmentScores::if_smaller(seg, total_terms, 0) {
+    if let Some(mut all) = SegmentScores::if_smaller_capped(seg, total_terms, 0, max_matches) {
         for sm in metas {
             ticks.tick_list(sm.meta.df);
             let mut list = open(sm);
@@ -3453,21 +3664,24 @@ pub(super) fn search_or_exact(
         for c in &mut cursors {
             scan!(c, last, |d: u32, score, qtf| window.add((d - base) as usize, score, qtf));
         }
-        window.drain(|slot, score, matched, _| {
-            total_hits += 1;
-            if total_hits > max_matches {
-                return;
-            }
-            if let Some(ref mut acc) = facet_acc {
-                acc.insert(base + slot);
-            }
-            if heap.len() < limit || score > threshold {
-                let all = matched as usize == total_terms;
-                let d = base + slot;
-                push_top_k(&mut heap, &mut threshold, limit, d, score, None, all);
-            }
-        });
-        if total_hits > max_matches {
+        if window
+            .try_drain(|slot, score, matched, _| {
+                total_hits += 1;
+                if total_hits > max_matches {
+                    return ControlFlow::Break(());
+                }
+                if let Some(ref mut acc) = facet_acc {
+                    acc.insert(base + slot);
+                }
+                if heap.len() < limit || score > threshold {
+                    let all = matched as usize == total_terms;
+                    let d = base + slot;
+                    push_top_k(&mut heap, &mut threshold, limit, d, score, None, all);
+                }
+                ControlFlow::Continue(())
+            })
+            .is_break()
+        {
             return (Vec::new(), total_hits);
         }
     }

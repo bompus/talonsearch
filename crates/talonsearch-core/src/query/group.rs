@@ -164,68 +164,73 @@ impl CustomerLookup {
         doc: u32,
         remaining_runs: &mut usize,
         ticks: &Ticks<'_>,
-    ) -> io::Result<u32> {
+    ) -> u32 {
         match self {
-            Self::One(t) => Ok(*t),
-            Self::Runs(runs) => Ok(Self::find_in_runs(runs, doc)),
-            Self::Direct => Ok(seg.customer_of_internal_id(doc, ticks)),
+            Self::One(t) => *t,
+            Self::Runs(runs) => Self::find_in_runs(runs, doc),
+            Self::Direct => seg.customer_of_internal_id(doc, ticks),
             Self::Sparse(hits) => {
                 *hits += 1;
                 if *hits >= BUILD_CUSTOMER_RUNS_AFTER {
-                    // Only load/validate `roaring.bin` once a segment proves dense.
-                    seg.check_roaring()?;
-                    let tenants = &seg.roaring().tenants;
-                    if tenants.is_empty() {
-                        *self = Self::One(0);
-                        return Ok(0);
-                    }
-                    if tenants.len() == 1 {
-                        let (&t, _) = tenants.iter().next().unwrap();
-                        *self = Self::One(t);
-                        return Ok(t);
-                    }
-                    if let Some(runs) = Self::try_build_runs(tenants, remaining_runs, ticks) {
-                        let tenant = Self::find_in_runs(&runs, doc);
-                        *self = Self::Runs(runs);
-                        return Ok(tenant);
+                    // Only promote to `Runs` using already-loaded roaring maps; never load
+                    // `roaring.bin` on a cold segment.
+                    if let Some(maps) = seg.roaring_if_loaded() {
+                        let tenants = &maps.tenants;
+                        if tenants.is_empty() {
+                            *self = Self::One(0);
+                            return 0;
+                        }
+                        if tenants.len() == 1 {
+                            let (&t, _) = tenants.iter().next().unwrap();
+                            *self = Self::One(t);
+                            return t;
+                        }
+                        if *remaining_runs > 0 {
+                            if let Some(runs) = Self::try_build_runs(tenants, remaining_runs, ticks)
+                            {
+                                let tenant = Self::find_in_runs(&runs, doc);
+                                *self = Self::Runs(runs);
+                                return tenant;
+                            }
+                        }
                     }
                     *self = Self::Direct;
                 }
-                Ok(seg.customer_of_internal_id(doc, ticks))
+                seg.customer_of_internal_id(doc, ticks)
             }
             Self::Unloaded => {
                 if seg.has_sort_runs() {
                     *self = Self::Direct;
-                    return Ok(seg.customer_of_internal_id(doc, ticks));
+                    return seg.customer_of_internal_id(doc, ticks);
                 }
-                // On cold segments (`roaring_lazy` not initialized), stay in `Sparse` and read the
-                // stored customer directly without loading or decompressing `roaring.bin`.
+                // On cold segments (`roaring_lazy` not initialized), stay on direct stored-document
+                // lookup without loading or decompressing `roaring.bin`, regardless of hit count.
                 let Some(maps) = seg.roaring_if_loaded() else {
-                    *self = Self::Sparse(1);
-                    return Ok(seg.customer_of_internal_id(doc, ticks));
+                    *self = Self::Direct;
+                    return seg.customer_of_internal_id(doc, ticks);
                 };
                 let tenants = &maps.tenants;
                 if tenants.is_empty() {
                     *self = Self::One(0);
-                    return Ok(0);
+                    return 0;
                 }
                 if tenants.len() == 1 {
                     let (&t, _) = tenants.iter().next().unwrap();
                     *self = Self::One(t);
-                    return Ok(t);
+                    return t;
                 }
                 if tenants.len() <= SMALL_CUSTOMER_SEG {
                     if let Some(runs) = Self::try_build_runs(tenants, remaining_runs, ticks) {
                         let tenant = Self::find_in_runs(&runs, doc);
                         *self = Self::Runs(runs);
-                        return Ok(tenant);
+                        return tenant;
                     }
                     *self = Self::Direct;
-                    return Ok(seg.customer_of_internal_id(doc, ticks));
+                    return seg.customer_of_internal_id(doc, ticks);
                 }
                 *self =
                     if tenants.len() > *remaining_runs { Self::Direct } else { Self::Sparse(1) };
-                Ok(seg.customer_of_internal_id(doc, ticks))
+                seg.customer_of_internal_id(doc, ticks)
             }
         }
     }
@@ -333,7 +338,7 @@ impl<'a> GroupResolver<'a> {
                     hit.internal_doc,
                     &mut self.remaining_customer_runs,
                     &self.ticks,
-                )?;
+                );
                 state.push_customer(part_idx, hit, tenant);
                 Ok(())
             }
@@ -1015,7 +1020,7 @@ mod tests {
         );
 
         // Dense small-tenant segment (16 customers, 320 docs): uses compact Runs table (<= 16 runs).
-        let eng_small = TalonEngine::create_empty(&dir.join("small"), schema).unwrap();
+        let eng_small = TalonEngine::create_empty(&dir.join("small"), schema.clone()).unwrap();
         let small_docs: Vec<Value> = (1..=320u64)
             .map(|id| {
                 json!({ "id": id, "customer": (id % 16) + 1, "title": "common", "body": "common" })
@@ -1034,7 +1039,7 @@ mod tests {
         assert!(super::LAST_CUSTOMER_RUNS.get() <= 16);
 
         // Freshly reopened high-cardinality segments stay cold (`roaring_lazy` uninitialized) for
-        // both 0-match and sparse 1-hit/segment customer-grouped queries.
+        // 0-match, 1-hit, and >= 32-hit (31, 32, 33) customer-grouped queries.
         drop(eng);
         let cold = TalonEngine::open(&dir.join("high")).unwrap();
         assert!(cold.snap.load().segments().iter().all(|s| s.roaring_if_loaded().is_none()));
@@ -1055,6 +1060,79 @@ mod tests {
             cold.snap.load().segments().iter().all(|s| s.roaring_if_loaded().is_none()),
             "1-hit/segment customer-grouped query must not initialize roaring_lazy on cold segments"
         );
+
+        // High-cardinality single segment with 600 distinct customers; queries matching 31, 32,
+        // and 33 docs (straddling `BUILD_CUSTOMER_RUNS_AFTER = 32`) must return exact groups and
+        // leave `roaring_lazy` uninitialized on a freshly reopened segment.
+        let cold_32_dir = dir.join("cold_32");
+        let eng_32 = TalonEngine::create_empty(&cold_32_dir, schema).unwrap();
+        let docs_32: Vec<Value> = (0..600u64)
+            .map(|i| {
+                let mut terms = vec!["all600"];
+                if i < 31 {
+                    terms.push("hit31");
+                }
+                if i < 32 {
+                    terms.push("hit32");
+                }
+                if i < 33 {
+                    terms.push("hit33");
+                }
+                let customer = if i < 33 { (i % 11) + 1 } else { 1_000 + i };
+                let text = terms.join(" ");
+                json!({ "id": i + 1, "customer": customer, "title": text, "body": text })
+            })
+            .collect();
+        let raw = serde_json::to_vec(&docs_32).unwrap();
+        eng_32.upsert(eng_32.mapper().parse_docs(&raw).unwrap()).unwrap();
+        eng_32.flush_l0(1).unwrap();
+        drop(eng_32);
+
+        let reopened_32 = TalonEngine::open(&cold_32_dir).unwrap();
+        assert!(reopened_32.snap.load().segments().iter().all(|s| s.roaring_if_loaded().is_none()));
+        for (term, expected_groups, expected_total_docs) in
+            [("hit31", 11u64, 31u64), ("hit32", 11, 32), ("hit33", 11, 33)]
+        {
+            let req = parse(
+                &reopened_32,
+                json!({
+                    "q": term,
+                    "group_by": { "field": "customer", "limit": 5 },
+                    "limit": 20
+                }),
+            );
+            let resp = reopened_32.search(&req).unwrap();
+            assert_eq!(resp.total_hits, expected_groups, "{term}");
+            let sum_totals: u64 =
+                resp.groups.as_deref().unwrap().iter().map(|g| g.group_total).sum();
+            assert_eq!(sum_totals, expected_total_docs, "{term}");
+            assert_eq!(super::LAST_CUSTOMER_RUNS.get(), 0, "{term}");
+            assert!(
+                reopened_32.snap.load().segments().iter().all(|s| s.roaring_if_loaded().is_none()),
+                "{term}: customer-grouped query must not initialize roaring_lazy on cold segment"
+            );
+        }
+
+        // Warm segments (where `roaring()` is already loaded and `sort_runs` is absent) still
+        // promote dense queries within `MAX_CUSTOMER_RUNS` and skip run allocation for sparse
+        // (< 32 hit) queries.
+        for seg in reopened_32.snap.load().segments() {
+            let _ = seg.roaring();
+        }
+        let warm_sparse_req = parse(
+            &reopened_32,
+            json!({ "q": "hit31", "group_by": { "field": "customer", "limit": 5 }, "limit": 20 }),
+        );
+        assert_eq!(reopened_32.search(&warm_sparse_req).unwrap().total_hits, 11);
+        assert_eq!(super::LAST_CUSTOMER_RUNS.get(), 0);
+        let warm_dense_req = parse(
+            &reopened_32,
+            json!({ "q": "all600", "group_by": { "field": "customer", "limit": 2 }, "limit": 20 }),
+        );
+        let warm_dense = reopened_32.search(&warm_dense_req).unwrap();
+        assert_eq!(warm_dense.total_hits, 578);
+        assert!(super::LAST_CUSTOMER_RUNS.get() > 0);
+        assert!(super::LAST_CUSTOMER_RUNS.get() <= super::MAX_CUSTOMER_RUNS);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1164,6 +1242,399 @@ mod tests {
                 assert!(
                     hw <= MOST_GROUP_CANDIDATES,
                     "{label}: proximity `found` buffered {hw} > {cap}"
+                );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn combined_and_single_scan_stop_immediately_on_candidate_overflow() {
+        let dir = std::env::temp_dir().join(format!(
+            "talon_group_stop_early_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cap = MOST_GROUP_CANDIDATES as u64;
+        let window_docs = crate::query::WINDOW as u64;
+        let multi_window = window_docs * 3; // 3 full windows (12,288 docs)
+        let parse = |eng: &TalonEngine, body: Value| {
+            serde_json::from_value::<SearchBody>(body)
+                .unwrap()
+                .into_search_request(eng.mapper())
+                .unwrap()
+        };
+        let seed_docs = |eng: &TalonEngine, start: u64, count: u64| {
+            let docs: Vec<Value> = (start..start + count)
+                .map(|id| {
+                    json!({
+                        "id": id,
+                        "page_url": format!("/g/{}", id % 10),
+                        "priority": id,
+                        "title": "alpha",
+                        "body": "alpha beta"
+                    })
+                })
+                .collect();
+            let raw = serde_json::to_vec(&docs).unwrap();
+            eng.upsert(eng.mapper().parse_docs(&raw).unwrap()).unwrap();
+        };
+
+        // 1. Combined query over two segments: seg 0 consumes `cap - 1` slots (5 windows), leaving
+        //    EXACTLY 1 slot for seg 1 (3 full windows). `Reader::walk` must stop on the 2nd match
+        //    in window 0 of seg 1 without visiting windows 1 or 2 of seg 1.
+        let eng_seg = TalonEngine::create_empty(&dir.join("comb_seg"), schema_cap()).unwrap();
+        seed_docs(&eng_seg, 1, cap - 1);
+        eng_seg.flush_l0(1).unwrap();
+        seed_docs(&eng_seg, cap, multi_window);
+        eng_seg.flush_l0(1).unwrap();
+        assert_eq!(eng_seg.snap.load().segments().len(), 2);
+
+        let combined_req = parse(
+            &eng_seg,
+            json!({
+                "query": {
+                    "kind": "combined",
+                    "all": [
+                        { "kind": "terms", "terms": ["alpha"] },
+                        { "kind": "terms", "terms": ["beta"] }
+                    ]
+                },
+                "group_by": "page_url",
+                "limit": 5
+            }),
+        );
+        let seg0_windows = (cap - 1).div_ceil(window_docs) as usize;
+        crate::query::combined::reset_combined_windows_visited();
+        let err = eng_seg.search(&combined_req).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(is_search_too_large(&err), "{err}");
+        assert_eq!(
+            crate::query::combined::combined_windows_visited(),
+            seg0_windows + 1,
+            "combined segment walk must stop on window 0 of seg 1 instead of visiting all 3 windows"
+        );
+
+        // 2. Combined query with seg 0 consuming `cap - 1` slots and L0 holding 3 full windows:
+        //    `combined::search_memory` must stop on window 0 of L0 without visiting windows 1..2.
+        let eng_l0 = TalonEngine::create_empty(&dir.join("comb_l0"), schema_cap()).unwrap();
+        seed_docs(&eng_l0, 1, cap - 1);
+        eng_l0.flush_l0(1).unwrap();
+        seed_docs(&eng_l0, cap, multi_window);
+
+        crate::query::combined::reset_combined_windows_visited();
+        let err = eng_l0.search(&combined_req).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(is_search_too_large(&err), "{err}");
+        assert_eq!(
+            crate::query::combined::combined_windows_visited(),
+            seg0_windows + 1,
+            "combined L0 walk must stop on window 0 instead of visiting all 3 windows"
+        );
+
+        // 3. Single-list `scan!` in `search_l1_terms_general` (`field_mask: text` = `FieldMask::Body`):
+        //    with seg 0 consuming `cap - 1` slots and seg 1 holding 3 windows, `scan!` breaks on
+        //    the 2nd match of seg 1 (`cap + 1` total evaluated docs, not `cap - 1 + 12,288`).
+        let body_req = parse(
+            &eng_seg,
+            json!({
+                "query": {
+                    "kind": "terms",
+                    "terms": ["beta"],
+                    "field_mask": "text"
+                },
+                "group_by": "page_url",
+                "limit": 5
+            }),
+        );
+        crate::query::scorers::reset_single_scan_visited();
+        let err = eng_seg.search(&body_req).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(is_search_too_large(&err), "{err}");
+        assert_eq!(
+            crate::query::scorers::single_scan_visited(),
+            MOST_GROUP_CANDIDATES + 1,
+            "single-list scan! must stop immediately on the (cap + 1)-th match"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn grouped_segment_scorers_bound_collectors_and_wide_or_to_remaining_budget() {
+        let dir = std::env::temp_dir().join(format!(
+            "talon_group_seg_hw_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cap = MOST_GROUP_CANDIDATES as u64;
+        let parse = |eng: &TalonEngine, body: Value| {
+            serde_json::from_value::<SearchBody>(body)
+                .unwrap()
+                .into_search_request(eng.mapper())
+                .unwrap()
+        };
+        let wide_terms: Vec<String> = (0..70).map(|i| format!("w{i}")).collect();
+
+        // Helper: seed docs matching single term `common` AND rotating across 70 wide-OR terms
+        // (`w0`..`w69`) so `SegmentScores::if_smaller` (> 64 lists) would trigger on ungrouped
+        // searches.
+        let seed_docs = |eng: &TalonEngine, start: u64, count: u64| {
+            let docs: Vec<Value> = (start..start + count)
+                .map(|id| {
+                    let w = format!("w{}", id % 70);
+                    json!({
+                        "id": id,
+                        "page_url": format!("/g/{}", id % 10),
+                        "priority": id,
+                        "title": format!("common {w}"),
+                        "body": format!("common paira pairb {w}")
+                    })
+                })
+                .collect();
+            let raw = serde_json::to_vec(&docs).unwrap();
+            eng.upsert(eng.mapper().parse_docs(&raw).unwrap()).unwrap();
+        };
+
+        // 1. Flushed sorted single-term query (`search_l1_terms_general` -> `docs_with_any_capped`),
+        //    flushed single-term with facets (`search_single_term` -> `docs_with_any_capped`),
+        //    flushed 2-term proximity (`search_l1_metas_scored`), and flushed wide OR (`search_or_exact`
+        //    with > 64 terms): cap - 1 and cap succeed; cap + 1 and cap + 5,000 overflow without
+        //    buffering beyond `cap` or allocating whole-segment `SegmentScores`.
+        for (label, count, expect_ok) in [
+            ("single_cap_minus_1", cap - 1, true),
+            ("single_cap", cap, true),
+            ("single_cap_plus_1", cap + 1, false),
+            ("single_cap_plus_5000", cap + 5_000, false),
+        ] {
+            let eng = TalonEngine::create_empty(&dir.join(label), schema_cap()).unwrap();
+            seed_docs(&eng, 1, count);
+            eng.flush_l0(1).unwrap();
+
+            // 1a. Flushed sorted single-term (`sort_by: IdAsc`)
+            let mut sorted_req =
+                parse(&eng, json!({ "q": "common", "group_by": "page_url", "limit": 5 }));
+            sorted_req.sort_by = crate::SortBy::IdAsc;
+            crate::query::filter::reset_collector_high_water();
+            let res = eng.search(&sorted_req);
+            if expect_ok {
+                assert_eq!(res.unwrap().total_hits, 10, "{label} sorted");
+            } else {
+                let err = res.unwrap_err();
+                assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{label} sorted");
+                assert!(is_search_too_large(&err), "{label} sorted: {err}");
+                let hw = crate::query::filter::collector_high_water();
+                assert!(
+                    hw <= MOST_GROUP_CANDIDATES,
+                    "{label} sorted single-term buffered {hw} > {cap}"
+                );
+            }
+
+            // 1b. Flushed wide OR (70 terms, with facets so DocCollector is active too)
+            let wide_req = parse(
+                &eng,
+                json!({
+                    "query": {
+                        "kind": "terms",
+                        "terms": wide_terms,
+                        "require_all": false
+                    },
+                    "facets": ["page_url"],
+                    "group_by": "page_url",
+                    "limit": 5
+                }),
+            );
+            crate::query::filter::reset_collector_high_water();
+            crate::query::scorers::reset_segment_scores_high_water();
+            let res = eng.search(&wide_req);
+            if expect_ok {
+                assert_eq!(res.unwrap().total_hits, 10, "{label} wide_or");
+            } else {
+                let err = res.unwrap_err();
+                assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{label} wide_or");
+                assert!(is_search_too_large(&err), "{label} wide_or: {err}");
+                assert_eq!(
+                    crate::query::scorers::segment_scores_high_water(),
+                    0,
+                    "{label} wide_or must route through bounded windows instead of SegmentScores"
+                );
+                let hw = crate::query::filter::collector_high_water();
+                assert!(hw <= MOST_GROUP_CANDIDATES, "{label} wide_or buffered {hw} > {cap}");
+            }
+
+            // 1c. Flushed single-term with facets (`search_single_term` line 1743)
+            let facet_req = parse(
+                &eng,
+                json!({
+                    "q": "common",
+                    "facets": ["page_url"],
+                    "group_by": "page_url",
+                    "limit": 5
+                }),
+            );
+            crate::query::filter::reset_collector_high_water();
+            let res = eng.search(&facet_req);
+            if expect_ok {
+                assert_eq!(res.unwrap().total_hits, 10, "{label} single_facet");
+            } else {
+                let err = res.unwrap_err();
+                assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{label} single_facet");
+                assert!(is_search_too_large(&err), "{label} single_facet: {err}");
+                let hw = crate::query::filter::collector_high_water();
+                assert!(hw <= MOST_GROUP_CANDIDATES, "{label} single_facet buffered {hw} > {cap}");
+            }
+
+            // 1d. Flushed 2-term proximity OR (`search_l1_metas_scored` line 1403)
+            let prox2_req = parse(
+                &eng,
+                json!({
+                    "q": "paira pairb",
+                    "default_operator": "or",
+                    "enable_proximity_boost": true,
+                    "group_by": "page_url",
+                    "limit": 5
+                }),
+            );
+            crate::query::filter::reset_collector_high_water();
+            let res = eng.search(&prox2_req);
+            if expect_ok {
+                assert_eq!(res.unwrap().total_hits, 10, "{label} prox2");
+            } else {
+                let err = res.unwrap_err();
+                assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{label} prox2");
+                assert!(is_search_too_large(&err), "{label} prox2: {err}");
+                let hw = crate::query::filter::collector_high_water();
+                assert!(hw <= MOST_GROUP_CANDIDATES, "{label} prox2 buffered {hw} > {cap}");
+            }
+        }
+
+        // 2. Two-segment split: seg 0 matches `cap - 10` docs (leaving `remaining = 10` for seg 1).
+        //    Verify seg 1 with 10 matches succeeds, while seg 1 with 11 or 5,000 matches overflows
+        //    with seg 1's collector high-water strictly <= remaining (10) and SegmentScores unused
+        //    on seg 1.
+        for (label, seg1_count, expect_ok) in [
+            ("two_seg_exact", 10u64, true),
+            ("two_seg_plus_1", 11, false),
+            ("two_seg_5000", 5_000, false),
+        ] {
+            let eng = TalonEngine::create_empty(&dir.join(label), schema_cap()).unwrap();
+            seed_docs(&eng, 1, cap - 10);
+            eng.flush_l0(1).unwrap();
+            seed_docs(&eng, cap, seg1_count);
+            eng.flush_l0(1).unwrap();
+            assert_eq!(eng.snap.load().segments().len(), 2);
+
+            let mut sorted_req =
+                parse(&eng, json!({ "q": "common", "group_by": "page_url", "limit": 5 }));
+            sorted_req.sort_by = crate::SortBy::IdAsc;
+            crate::query::filter::reset_collector_high_water();
+            let res = eng.search(&sorted_req);
+            if expect_ok {
+                assert_eq!(res.unwrap().total_hits, 10, "{label} sorted");
+            } else {
+                let err = res.unwrap_err();
+                assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{label} sorted");
+                assert!(is_search_too_large(&err), "{label} sorted: {err}");
+                assert!(crate::query::filter::collector_high_water() <= (cap - 10) as usize);
+            }
+
+            let wide_req = parse(
+                &eng,
+                json!({
+                    "query": {
+                        "kind": "terms",
+                        "terms": wide_terms,
+                        "require_all": false
+                    },
+                    "facets": ["page_url"],
+                    "group_by": "page_url",
+                    "limit": 5
+                }),
+            );
+            crate::query::filter::reset_collector_high_water();
+            let res = eng.search(&wide_req);
+            if expect_ok {
+                assert_eq!(res.unwrap().total_hits, 10, "{label} wide_or");
+            } else {
+                let err = res.unwrap_err();
+                assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput, "{label} wide_or");
+                assert!(is_search_too_large(&err), "{label} wide_or: {err}");
+                assert!(crate::query::filter::collector_high_water() <= (cap - 10) as usize);
+            }
+
+            // Direct remaining-budget check on seg 1 alone (`remaining = 10` on a 5,000-doc seg):
+            // proves neither `docs_with_any_capped` nor `search_or_exact` buffers > 10 entries.
+            if seg1_count == 5_000 {
+                let snap = eng.snap.load();
+                let seg1 = &snap.segments()[1];
+                let bp = <bitpacking::BitPacker4x as bitpacking::BitPacker>::new();
+                let clock = crate::clock::Clock::new(None, None);
+                let ticks = crate::clock::Ticks::new(&clock);
+                let empty_ts = crate::segment::SegmentTombstones::default();
+                let (tid, meta) = seg1.dict().lookup_term("common").unwrap();
+                let sm = crate::query::cursor::ScoredMeta::local(tid, meta, seg1.meta.doc_count);
+
+                crate::query::filter::reset_collector_high_water();
+                let err = crate::query::filter::docs_with_any_capped(
+                    seg1,
+                    &seg1.postings,
+                    bp,
+                    &[sm],
+                    None,
+                    None,
+                    &empty_ts,
+                    10,
+                    &ticks,
+                )
+                .unwrap_err();
+                assert_eq!(err, 11);
+                assert!(
+                    crate::query::filter::collector_high_water() <= 10,
+                    "seg1 docs_with_any_capped buffered {} > 10",
+                    crate::query::filter::collector_high_water()
+                );
+
+                let wide_metas: Vec<_> = wide_terms
+                    .iter()
+                    .filter_map(|t| {
+                        let (tid, m) = seg1.dict().lookup_term(t)?;
+                        Some(crate::query::cursor::ScoredMeta::local(tid, m, seg1.meta.doc_count))
+                    })
+                    .collect();
+                assert!(wide_metas.len() > 64);
+                let mut facet_slot: Option<roaring::RoaringBitmap> = None;
+                let mut facet_opt = Some(&mut facet_slot);
+                crate::query::filter::reset_collector_high_water();
+                crate::query::scorers::reset_segment_scores_high_water();
+                let (docs, total) = crate::query::scorers::search_or_exact(
+                    seg1,
+                    bp,
+                    &wide_metas,
+                    crate::FieldMask::All,
+                    None,
+                    None,
+                    &empty_ts,
+                    11,
+                    10,
+                    &ticks,
+                    &mut facet_opt,
+                );
+                assert!(docs.is_empty());
+                assert_eq!(total, 11);
+                assert_eq!(
+                    crate::query::scorers::segment_scores_high_water(),
+                    0,
+                    "seg1 wide_or with remaining=10 must not allocate SegmentScores for 5,000 docs"
+                );
+                assert!(
+                    crate::query::filter::collector_high_water() <= 10,
+                    "seg1 wide_or buffered {} > 10",
+                    crate::query::filter::collector_high_water()
                 );
             }
         }

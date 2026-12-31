@@ -655,6 +655,9 @@ pub(super) fn search_l1_phrase_scored(
     } else {
         run_phrase_both(&mut pos_caches_heap, &mut pos_scratch_heap);
     }
+    if total_hits > start.max_matches {
+        return (Vec::new(), total_hits);
+    }
 
     let out = if custom_sort {
         let bm = facet_acc.as_ref().unwrap();
