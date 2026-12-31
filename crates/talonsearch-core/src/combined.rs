@@ -2,7 +2,7 @@
 
 use crate::analyzer::{
     as_typed, cjk_cluster_len, cjk_expanded_len, is_cjk, is_cjk_compound, is_cjk_start, lowercase,
-    words, words_grouped_cjk, words_with_cont,
+    words, words_with_cont,
 };
 use crate::doc::{FieldMask, QueryKind, SearchRequest, MAX_PHRASE_WORDS};
 use crate::fold::is_mark;
@@ -37,22 +37,6 @@ pub(crate) struct Size {
     pub(crate) parts: usize,
     pub(crate) words: usize,
     pub(crate) phrase_words: usize,
-}
-
-/// If `word` is a mixed-script compound ending in a non-CJK tail of at least 2 folded characters
-/// (such as `"東京tower"` or `"東京tow"`), returns `Some((head, tail))`.
-pub(crate) fn split_mixed_prefix_tail(word: &str) -> Option<(&str, &str)> {
-    if !is_cjk_compound(word) {
-        return None;
-    }
-    let tail = words_grouped_cjk(word).last()?;
-    if tail.as_ptr().addr() + tail.len() != word.as_ptr().addr() + word.len() {
-        return None;
-    }
-    if tail.chars().next().is_some_and(is_cjk_start) {
-        return None;
-    }
-    lowercase(tail).chars().nth(1).is_some().then(|| (&word[..word.len() - tail.len()], tail))
 }
 
 /// Part cost of a CJK compound that expands into `cjk_compound_phrase_open`, including cut-end
@@ -139,16 +123,12 @@ fn add_up(query: &QueryKind, depth: usize, in_none: bool, size: &mut Size) -> Re
                 size.parts += (start + end).max(1);
                 return Ok(());
             }
-            QueryKind::Prefix { prefix, prefer_exact, .. } => {
+            QueryKind::Prefix { prefix, .. } => {
                 if is_cjk_compound(prefix) {
                     let words = cjk_expanded_len(prefix);
                     size.words += words;
-                    if *prefer_exact && split_mixed_prefix_tail(prefix).is_some() {
-                        size.parts += 2;
-                    } else {
-                        size.phrase_words += words;
-                        size.parts += cjk_open_phrase_parts(prefix, false, true);
-                    }
+                    size.phrase_words += words;
+                    size.parts += cjk_open_phrase_parts(prefix, false, true);
                 } else {
                     size.words += 1;
                     size.parts += 1;
@@ -480,7 +460,7 @@ pub(crate) fn needs_cjk_fuzzy_plan(term: &str, max_dist: u8) -> bool {
     is_cjk_compound(term) || (max_dist > 0 && words(term).next().is_some_and(is_cjk_bigram))
 }
 
-pub(crate) fn cjk_compound_phrase_open(
+fn cjk_compound_phrase_open(
     text: &str,
     field_mask: FieldMask,
     want_open_start: bool,
@@ -566,14 +546,6 @@ fn collect_colliding_typed_terms(
         }
         QueryKind::Prefix { prefix, prefer_exact: true, .. } => {
             check_word(prefix);
-            if is_cjk_compound(prefix) {
-                if let Some((head, tail)) = split_mixed_prefix_tail(prefix) {
-                    for w in words(head) {
-                        check_word(w);
-                    }
-                    check_word(tail);
-                }
-            }
         }
         QueryKind::Combined { all, any, prefer, .. } => {
             for child in all.iter().chain(any).chain(prefer) {
@@ -933,75 +905,13 @@ fn normalize_query(
             if !compound && !has_syn {
                 return Ok(None);
             }
-            let check_syns = scored && schema.synonyms.has_cjk_compounds();
-            let base = if compound {
-                if *prefer_exact {
-                    if let Some((head, tail)) = split_mixed_prefix_tail(prefix) {
-                        let (head_plain, head_expanded) = expand_compound_bigrams(
-                            head,
-                            true,
-                            *field_mask,
-                            schema,
-                            check_syns,
-                            force_expand,
-                            skip_synonyms,
-                            syn_budget,
-                        )?;
-                        let mut all = Vec::with_capacity(head_expanded.len() + 2);
-                        if !head_plain.is_empty() {
-                            all.push(QueryKind::Terms {
-                                terms: head_plain,
-                                require_all: true,
-                                field_mask: *field_mask,
-                                highlight: false,
-                            });
-                        }
-                        all.extend(head_expanded);
-                        let tail_prefix = QueryKind::Prefix {
-                            prefix: as_typed(tail),
-                            field_mask: *field_mask,
-                            highlight: false,
-                            prefer_exact: true,
-                        };
-                        let tail_low = lowercase(tail);
-                        let tail_has_syn = check_syns
-                            && (schema.synonyms.has_compound_in_group(&tail_low)
-                                || (force_expand.contains(&tail_low)
-                                    && schema.synonyms.has(&tail_low)));
-                        if tail_has_syn {
-                            let mut tail_any = vec![tail_prefix];
-                            let mut tail_single = Vec::new();
-                            let mut seen_tail: KeyedSet<String> = KeyedSet::default();
-                            seen_tail.insert(tail_low.clone());
-                            skip_synonyms.insert(tail_low.clone());
-                            for syn in schema.synonyms.words(&tail_low).into_iter().skip(1) {
-                                if is_cjk_compound(&syn) {
-                                    charge_synonym_phrase(syn_budget, &syn)?;
-                                    tail_any.push(cjk_compound_phrase(&syn, *field_mask));
-                                } else if !syn.is_empty() && seen_tail.insert(syn.clone()) {
-                                    skip_synonyms.insert(syn.clone());
-                                    tail_single.push(syn);
-                                }
-                            }
-                            if !tail_single.is_empty() {
-                                tail_any.push(QueryKind::Terms {
-                                    terms: tail_single,
-                                    require_all: false,
-                                    field_mask: *field_mask,
-                                    highlight: false,
-                                });
-                            }
-                            all.push(combine(Lists { any: tail_any, ..Lists::default() }));
-                        } else {
-                            all.push(tail_prefix);
-                        }
-                        combine(Lists { all, ..Lists::default() })
-                    } else {
-                        cjk_compound_phrase_open(prefix, *field_mask, false, true)
-                    }
-                } else {
-                    cjk_compound_phrase_open(prefix, *field_mask, false, true)
-                }
+            if compound && *prefer_exact && !has_syn {
+                // Planned directly by `Planner::prefer_exact_prefix` to keep positional order,
+                // continuation flags, field co-location, and exact-tail IDF preference intact.
+                return Ok(None);
+            }
+            let base = if compound && !*prefer_exact {
+                cjk_compound_phrase_open(prefix, *field_mask, false, true)
             } else {
                 QueryKind::Prefix {
                     prefix: prefix.clone(),
