@@ -216,15 +216,29 @@ impl InfixDict {
         kept(&self.file, &self.keys, read)
     }
 
+    fn read_varint_checked(buf: &[u8], cursor: &mut usize) -> io::Result<u32> {
+        let mut result = 0u32;
+        let mut shift = 0u32;
+        loop {
+            let b = *buf.get(*cursor).ok_or_else(|| damaged("a part is truncated"))?;
+            *cursor += 1;
+            if shift == 28 && b > 0x0f {
+                return Err(damaged("a varint overflows u32"));
+            }
+            result |= u32::from(b & 0x7f) << shift;
+            if b < 0x80 {
+                return Ok(result);
+            }
+            shift += 7;
+        }
+    }
+
     fn decode_part_bytes(raw: &[u8], count: usize) -> io::Result<Part> {
         let mut cur = 0;
         let mut block_ends = vec![0u32];
         for _ in 0..count.div_ceil(FC_BLOCK) {
-            if cur >= raw.len() {
-                return Err(damaged("a part is truncated"));
-            }
             let next = block_ends[block_ends.len() - 1]
-                .checked_add(read_varint(raw, &mut cur))
+                .checked_add(Self::read_varint_checked(raw, &mut cur)?)
                 .ok_or_else(|| damaged("the word offsets overflow"))?;
             block_ends.push(next);
         }
@@ -239,10 +253,7 @@ impl InfixDict {
         let mut before = 0i32;
         let mut of_words = Vec::with_capacity(count);
         for _ in 0..count {
-            if cur >= raw.len() {
-                return Err(damaged("a part is truncated"));
-            }
-            let n = read_varint(raw, &mut cur);
+            let n = Self::read_varint_checked(raw, &mut cur)?;
             before = before.wrapping_add((n >> 1) as i32 ^ -((n & 1) as i32));
             of_words.push(Spelling(before as u32));
         }
@@ -916,5 +927,40 @@ pub(crate) mod tests {
             infix.for_each_in_block(block, 4..usize::MAX, |_, _| {});
         }
         assert!((1..5).contains(&unpacked()), "{}", unpacked());
+    }
+
+    #[test]
+    fn decode_part_bytes_rejects_truncated_and_overflowing_varints() {
+        // Valid 5-byte u32::MAX decodes cleanly.
+        let mut cur = 0;
+        let max_bytes = [0xff, 0xff, 0xff, 0xff, 0x0f];
+        assert_eq!(InfixDict::read_varint_checked(&max_bytes, &mut cur).unwrap(), u32::MAX);
+        assert_eq!(cur, 5);
+
+        // Truncated continuation bytes and overflowing varints in block offsets.
+        for bad_offsets in [
+            &[0x80][..],
+            &[0x80, 0x80][..],
+            &[0xff, 0xff, 0xff, 0xff, 0x10][..],
+            &[0xff, 0xff, 0xff, 0xff, 0x80, 0x00][..],
+        ] {
+            assert!(
+                InfixDict::decode_part_bytes(bad_offsets, 1).is_err(),
+                "block offsets {bad_offsets:?}"
+            );
+        }
+
+        // Valid 1-word block length (2 bytes of word data) followed by malformed spelling delta.
+        for bad_spelling in [
+            &[0x02, b'a', b'b', 0x80][..],
+            &[0x02, b'a', b'b', 0x80, 0x80][..],
+            &[0x02, b'a', b'b', 0xff, 0xff, 0xff, 0xff, 0x10][..],
+            &[0x02, b'a', b'b', 0xff, 0xff, 0xff, 0xff, 0x80, 0x00][..],
+        ] {
+            assert!(
+                InfixDict::decode_part_bytes(bad_spelling, 1).is_err(),
+                "spelling delta {bad_spelling:?}"
+            );
+        }
     }
 }

@@ -593,6 +593,11 @@ pub(crate) fn take(
     keep: Option<usize>,
 ) -> io::Result<Taken> {
     let dir = cfg.built(idx)?.ok_or_else(|| fail("it has not been built yet"))?;
+    if talonsearch_core::bundle::is_private_companion_dir(&dir) {
+        return Err(fail(
+            "cannot back up a `private/` companion index directly; back up its parent index instead",
+        ));
+    }
     let _lock = store.lock_for_backup(&cfg.data_dir)?;
     // Its lock also keeps others from `frozen_dir`, until that is gone.
     let mut known = Known::open(cfg, idx)?;
@@ -647,6 +652,12 @@ fn copy_to_store(
     for file in &frozen.files {
         let path = frozen_dir.join(file);
         let name = file.to_string_lossy().replace('\\', "/");
+        if !is_file_of_index(&name) {
+            return Err(fail(format!(
+                "{} is not a file of a standalone index; back up the parent index instead",
+                dir.join(file).display()
+            )));
+        }
         let size = fs::metadata(&path)?.len();
         let seen_as = seen_as(&name, &path)?;
         let before = known
@@ -947,5 +958,85 @@ mod tests {
             assert_eq!(parse_time(given), None, "{given}");
         }
         assert!(!is_time_name("2026-12-22T17:05:09Z"));
+    }
+
+    #[test]
+    fn backup_refuses_standalone_private_companion_while_parent_backup_and_restore_work() {
+        let root = std::env::temp_dir().join(format!("talon_backup_priv_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("data")).unwrap();
+
+        let cfg_path = root.join("parent.json");
+        fs::write(
+            &cfg_path,
+            br#"{
+                "data_dir": "data",
+                "indexes": {
+                    "notes": {
+                        "fields": { "title": "title", "secret": "private" }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let cfg = Config::load(&cfg_path).unwrap();
+        let idx = cfg.index("notes").unwrap();
+        let eng = cfg.open(idx).unwrap();
+        let docs = eng
+            .mapper()
+            .parse_docs(br#"[{"id":1,"title":"Public note","secret":"private_backup_token"}]"#)
+            .unwrap();
+        eng.upsert_batch_live(docs).unwrap();
+        eng.compact(1).unwrap();
+        drop(eng);
+
+        // Backing up and restoring the parent index with `private/` works end-to-end.
+        let parent_store = Store::new(root.join("parent_backups").to_str().unwrap()).unwrap();
+        let taken = take(&cfg, idx, &parent_store, None).unwrap();
+        assert_eq!(taken.backup.documents, 1);
+        let read_back = parent_store.read("notes", &taken.backup.at).unwrap();
+        assert!(read_back.files.contains_key("private/primary.sync"));
+
+        restore(&cfg, idx, &parent_store, None, true).unwrap();
+        let restored = cfg.open(idx).unwrap();
+        let pub_res: serde_json::Value = serde_json::from_slice(&talonsearch_core::command::run(
+            &restored,
+            restored.mapper(),
+            r#"{"op":"search","q":"private_backup_token"}"#,
+        ))
+        .unwrap();
+        assert_eq!(pub_res["search"]["total_hits"], 0);
+        let priv_res: serde_json::Value = serde_json::from_slice(&talonsearch_core::command::run(
+            &restored,
+            restored.mapper(),
+            r#"{"op":"search","q":"private_backup_token","include_private":true}"#,
+        ))
+        .unwrap();
+        assert_eq!(priv_res["search"]["total_hits"], 1);
+        drop(restored);
+
+        // Backing up the standalone `private/` companion directory directly is refused before
+        // committing any backup list into the store.
+        let companion_cfg_path = root.join("companion.json");
+        fs::write(
+            &companion_cfg_path,
+            br#"{
+                "data_dir": "data/notes",
+                "indexes": {
+                    "private": {
+                        "fields": { "title": "title", "secret": "text" }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+        let companion_cfg = Config::load(&companion_cfg_path).unwrap();
+        let comp_idx = companion_cfg.index("private").unwrap();
+        let comp_store = Store::new(root.join("comp_backups").to_str().unwrap()).unwrap();
+        let err = take(&companion_cfg, comp_idx, &comp_store, None).err().unwrap();
+        assert!(err.to_string().contains("private"), "{err}");
+        assert_eq!(comp_store.times("private").unwrap(), Vec::<String>::new());
+
+        fs::remove_dir_all(&root).unwrap();
     }
 }

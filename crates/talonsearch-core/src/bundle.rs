@@ -78,8 +78,10 @@ fn invalid_data(msg: impl Into<String>) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, msg.into())
 }
 
+/// Returns `true` when `dir` is (or was frozen from) an internal `<index>/private` companion
+/// index rather than a standalone public index.
 #[cfg(not(target_family = "wasm"))]
-pub(crate) fn is_private_companion_dir(dir: &Path) -> bool {
+pub fn is_private_companion_dir(dir: &Path) -> bool {
     if dir.as_os_str().is_empty() {
         return false;
     }
@@ -87,7 +89,7 @@ pub(crate) fn is_private_companion_dir(dir: &Path) -> bool {
         return true;
     }
     if dir.join("manifest.json").exists()
-        && EngineCore::read_manifest(dir).is_ok_and(|m| m.private_companion)
+        && EngineCore::read_manifest(dir).is_ok_and(|m| m.private_companion == Some(true))
     {
         return true;
     }
@@ -106,25 +108,48 @@ pub(crate) fn is_private_companion_dir(dir: &Path) -> bool {
 }
 
 #[cfg(target_family = "wasm")]
-pub(crate) fn is_private_companion_dir(_dir: &Path) -> bool {
+pub fn is_private_companion_dir(_dir: &Path) -> bool {
     false
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn reject_private(schema: &IndexSchema, dir: Option<&Path>, is_companion: bool) -> io::Result<()> {
+fn reject_private(
+    schema: &IndexSchema,
+    dir: Option<&Path>,
+    private_companion: Option<bool>,
+) -> io::Result<()> {
     if schema.fields.has_private() {
         return Err(io::Error::new(
             ErrorKind::InvalidInput,
             "cannot create a browser bundle from an index with `private` fields; remove `private` fields from the schema first",
         ));
     }
-    if is_companion || dir.is_some_and(is_private_companion_dir) {
+    if private_companion == Some(true) || dir.is_some_and(is_private_companion_dir) {
         return Err(io::Error::new(
             ErrorKind::InvalidInput,
             "cannot create a browser bundle from a `private/` companion index directory",
         ));
     }
+    if private_companion != Some(false) {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "cannot create a browser bundle from an index without public provenance in manifest.json; rebuild the public index with this version first",
+        ));
+    }
     Ok(())
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn reject_private_dir(index_dir: &Path) -> io::Result<()> {
+    if is_private_companion_dir(index_dir) {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "cannot create a browser bundle from a `private/` companion index directory",
+        ));
+    }
+    let manifest = EngineCore::read_manifest(index_dir)?;
+    let schema = EngineCore::read_schema(index_dir)?;
+    reject_private(&schema, Some(index_dir), manifest.private_companion)
 }
 
 /// Generates a fresh, independent `IdKey` for a `text_id` bundle so the source index's private
@@ -180,7 +205,7 @@ fn write_segment_files(
     documents: usize,
     out: &mut impl Write,
 ) -> io::Result<BundleStats> {
-    reject_private(schema, None, false)?;
+    reject_private(schema, None, Some(false))?;
     if schema.fields.has_text_ids() && id_key.is_none() {
         return Err(invalid_data("index with `text_id` is missing its `id_key`"));
     }
@@ -294,12 +319,7 @@ fn collect_live_docs(snap: &EngineSnapshot) -> io::Result<Vec<DocInput>> {
 /// a writer or server is currently open on it). Does not modify the source index.
 #[cfg(not(target_family = "wasm"))]
 pub fn write_bundle_from_dir(index_dir: &Path, out: &mut impl Write) -> io::Result<BundleStats> {
-    if is_private_companion_dir(index_dir) {
-        return Err(io::Error::new(
-            ErrorKind::InvalidInput,
-            "cannot create a browser bundle from a `private/` companion index directory",
-        ));
-    }
+    reject_private_dir(index_dir)?;
     if TalonEngine::is_outdated(index_dir)? {
         let quoted = crate::quoted(index_dir);
         return Err(invalid_data(format!(
@@ -318,8 +338,9 @@ pub fn write_bundle_from_dir(index_dir: &Path, out: &mut impl Write) -> io::Resu
                 stored.problems().join("; ")
             )));
         }
+        let manifest = EngineCore::read_manifest(index_dir)?;
         let schema = stored.schema().clone();
-        reject_private(&schema, Some(index_dir), false)?;
+        reject_private(&schema, Some(index_dir), manifest.private_companion)?;
         let mapper = EngineCore::read_mapper(index_dir, &schema)?;
         let bundle_key = fresh_bundle_key(&schema, mapper.id_key());
         let mut docs = Vec::with_capacity(stored.len());
@@ -337,12 +358,7 @@ pub fn write_bundle_from_dir(index_dir: &Path, out: &mut impl Write) -> io::Resu
 /// `index_dir`.
 #[cfg(not(target_family = "wasm"))]
 pub fn write_bundle_file_from_dir(index_dir: &Path, path: &Path) -> io::Result<BundleStats> {
-    if is_private_companion_dir(index_dir) {
-        return Err(io::Error::new(
-            ErrorKind::InvalidInput,
-            "cannot create a browser bundle from a `private/` companion index directory",
-        ));
-    }
+    reject_private_dir(index_dir)?;
     write_new_bundle_file(path, Some(index_dir), |writer| write_bundle_from_dir(index_dir, writer))
 }
 
@@ -448,7 +464,7 @@ impl EngineCore {
     /// Does not mutate the index; works on both read-write and read-only handles.
     #[cfg(not(target_family = "wasm"))]
     pub fn write_bundle(&self, out: &mut impl Write) -> io::Result<BundleStats> {
-        reject_private(&self.schema, Some(&self.root_dir), self.is_private_companion)?;
+        reject_private(&self.schema, Some(&self.root_dir), self.private_companion)?;
         crate::checked::whole(|| {
             self.maybe_refresh_reader()?;
             let snap = self.snap.load();
@@ -483,7 +499,7 @@ impl EngineCore {
     /// exclusively so an existing file is never overwritten or truncated.
     #[cfg(not(target_family = "wasm"))]
     pub fn write_bundle_file(&self, path: &Path) -> io::Result<BundleStats> {
-        reject_private(&self.schema, Some(&self.root_dir), self.is_private_companion)?;
+        reject_private(&self.schema, Some(&self.root_dir), self.private_companion)?;
         let source_dir = (!self.root_dir.as_os_str().is_empty()).then_some(self.root_dir.as_path());
         write_new_bundle_file(path, source_dir, |writer| self.write_bundle(writer))
     }
@@ -618,7 +634,7 @@ impl TalonEngine {
             shm_writer: None,
             shm_reader: None,
             read_only_bundle: true,
-            is_private_companion: false,
+            private_companion: Some(false),
             maintenance: Maintenance::new(1),
             half_published: AtomicBool::new(false),
             complete: Mutex::new(None),
