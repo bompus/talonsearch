@@ -1,8 +1,8 @@
 //! The shape of a combined search: its limits, and what is no more than a simpler search.
 
 use crate::analyzer::{
-    as_typed, cjk_cluster_len, cjk_expanded_len, is_cjk_compound, is_cjk_start, lowercase, words,
-    words_grouped_cjk, words_with_cont,
+    as_typed, cjk_cluster_len, cjk_expanded_len, is_cjk, is_cjk_compound, is_cjk_start, lowercase,
+    words, words_grouped_cjk, words_with_cont,
 };
 use crate::doc::{FieldMask, QueryKind, SearchRequest, MAX_PHRASE_WORDS};
 use crate::fold::is_mark;
@@ -469,6 +469,17 @@ pub(crate) fn is_cjk_bigram(token: &str) -> bool {
     c1 < token.len() && token[c1..].chars().next().is_some_and(is_cjk_start)
 }
 
+/// Whether a `Fuzzy` query on `term` with `max_dist` needs the CJK compound/boundary planner:
+/// any multi-token CJK/mixed compound, or a single 2-cluster CJK bigram with `max_dist > 0`
+/// (so 1-byte internal insertions like `東京~1` -> `東x京` are found alongside single-token edits).
+#[inline]
+pub(crate) fn needs_cjk_fuzzy_plan(term: &str, max_dist: u8) -> bool {
+    if term.is_ascii() || !term.chars().any(is_cjk) {
+        return false;
+    }
+    is_cjk_compound(term) || (max_dist > 0 && words(term).next().is_some_and(is_cjk_bigram))
+}
+
 fn cjk_compound_phrase_open(
     text: &str,
     field_mask: FieldMask,
@@ -532,25 +543,36 @@ fn collect_colliding_typed_terms(
     if skip_synonyms.is_empty() {
         return;
     }
+    let mut check_word = |word: &str| {
+        let low = lowercase(word);
+        if skip_synonyms.contains(&low)
+            && !force_expand.contains(&low)
+            && !schema.synonyms.has_compound_in_group(&low)
+            && schema.synonyms.has(&low)
+        {
+            force_expand.insert(low);
+        }
+    };
     match query {
         QueryKind::Terms { terms, .. } => {
             for term in terms {
-                let low = lowercase(term);
-                if skip_synonyms.contains(&low)
-                    && !force_expand.contains(&low)
-                    && schema.synonyms.has(&low)
-                {
-                    force_expand.insert(low);
+                check_word(term);
+                if is_cjk_compound(term) {
+                    for w in words(term) {
+                        check_word(w);
+                    }
                 }
             }
         }
         QueryKind::Prefix { prefix, prefer_exact: true, .. } => {
-            let low = lowercase(prefix);
-            if skip_synonyms.contains(&low)
-                && !force_expand.contains(&low)
-                && schema.synonyms.has(&low)
-            {
-                force_expand.insert(low);
+            check_word(prefix);
+            if is_cjk_compound(prefix) {
+                if let Some((head, tail)) = split_mixed_prefix_tail(prefix) {
+                    for w in words(head) {
+                        check_word(w);
+                    }
+                    check_word(tail);
+                }
             }
         }
         QueryKind::Combined { all, any, prefer, .. } => {
@@ -560,6 +582,76 @@ fn collect_colliding_typed_terms(
         }
         _ => {}
     }
+}
+
+/// Splits a CJK/mixed compound into indexed tokens, expanding direct 1-hop synonyms on any
+/// individual token that belongs to a compound synonym group or collided with `skip_synonyms`.
+#[expect(clippy::too_many_arguments, reason = "query normalization carries shared synonym state")]
+fn expand_compound_bigrams(
+    text: &str,
+    require_all: bool,
+    field_mask: FieldMask,
+    schema: &IndexSchema,
+    check_syns: bool,
+    force_expand: &KeyedSet<String>,
+    skip_synonyms: &mut KeyedSet<String>,
+    syn_budget: &mut Size,
+) -> io::Result<(Vec<String>, Vec<QueryKind>)> {
+    let mut plain = Vec::new();
+    let mut expanded = Vec::new();
+    for w in words(text) {
+        let bg = as_typed(w);
+        let bg_low = lowercase(&bg);
+        let bg_has_syn = check_syns
+            && (schema.synonyms.has_compound_in_group(&bg_low)
+                || (force_expand.contains(&bg_low) && schema.synonyms.has(&bg_low)));
+        if !bg_has_syn {
+            plain.push(bg);
+            continue;
+        }
+        skip_synonyms.insert(bg_low.clone());
+        let mut bg_single = Vec::new();
+        let mut seen_single: KeyedSet<String> = KeyedSet::default();
+        seen_single.insert(bg_low.clone());
+        let mut bg_phrases = Vec::new();
+        for syn in schema.synonyms.words(&bg_low).into_iter().skip(1) {
+            if is_cjk_compound(&syn) {
+                charge_synonym_phrase(syn_budget, &syn)?;
+                bg_phrases.push(cjk_compound_phrase(&syn, field_mask));
+            } else if !syn.is_empty() && seen_single.insert(syn.clone()) {
+                skip_synonyms.insert(syn.clone());
+                bg_single.push(syn);
+            }
+        }
+        if require_all {
+            let mut alts = Vec::with_capacity(bg_single.len() + 1);
+            alts.push(bg);
+            alts.extend(bg_single);
+            if bg_phrases.is_empty() {
+                expanded.push(QueryKind::Terms {
+                    terms: alts,
+                    require_all: false,
+                    field_mask,
+                    highlight: false,
+                });
+            } else {
+                let mut any = Vec::with_capacity(bg_phrases.len() + 1);
+                any.push(QueryKind::Terms {
+                    terms: alts,
+                    require_all: false,
+                    field_mask,
+                    highlight: false,
+                });
+                any.extend(bg_phrases);
+                expanded.push(combine(Lists { any, ..Lists::default() }));
+            }
+        } else {
+            plain.push(bg);
+            plain.extend(bg_single);
+            expanded.extend(bg_phrases);
+        }
+    }
+    Ok((plain, expanded))
 }
 
 fn normalize_query(
@@ -678,8 +770,21 @@ fn normalize_query(
                 changed = true;
                 if compound && !has_syn {
                     // Plain unquoted/structured CJK `Terms` split into bigrams governed by
-                    // `require_all` (`OR` matches any bigram; `AND` requires all bigrams).
-                    plain.extend(words(term).map(as_typed));
+                    // `require_all` (`OR` matches any bigram; `AND` requires all bigrams), while
+                    // preserving direct 1-hop synonyms on individual bigrams that collide with
+                    // `skip_synonyms` or belong to a compound synonym group.
+                    let (bg_plain, bg_expanded) = expand_compound_bigrams(
+                        term,
+                        *require_all,
+                        *field_mask,
+                        schema,
+                        check_syns,
+                        force_expand,
+                        skip_synonyms,
+                        syn_budget,
+                    )?;
+                    plain.extend(bg_plain);
+                    expanded.extend(bg_expanded);
                     continue;
                 }
                 // Resolve direct 1-hop synonyms once in O(N) using a set; suppress downstream
@@ -700,15 +805,39 @@ fn normalize_query(
                     }
                 }
                 if compound {
-                    let bigrams: Vec<String> = words(term).map(as_typed).collect();
+                    let (bg_plain, bg_expanded) = expand_compound_bigrams(
+                        term,
+                        *require_all,
+                        *field_mask,
+                        schema,
+                        check_syns,
+                        force_expand,
+                        skip_synonyms,
+                        syn_budget,
+                    )?;
                     if *require_all {
                         let mut any = Vec::with_capacity(syn_phrases.len() + 2);
-                        any.push(QueryKind::Terms {
-                            terms: bigrams,
-                            require_all: true,
-                            field_mask: *field_mask,
-                            highlight: false,
-                        });
+                        let base_part = if bg_expanded.is_empty() {
+                            QueryKind::Terms {
+                                terms: bg_plain,
+                                require_all: true,
+                                field_mask: *field_mask,
+                                highlight: false,
+                            }
+                        } else {
+                            let mut all = Vec::with_capacity(bg_expanded.len() + 1);
+                            if !bg_plain.is_empty() {
+                                all.push(QueryKind::Terms {
+                                    terms: bg_plain,
+                                    require_all: true,
+                                    field_mask: *field_mask,
+                                    highlight: false,
+                                });
+                            }
+                            all.extend(bg_expanded);
+                            combine(Lists { all, ..Lists::default() })
+                        };
+                        any.push(base_part);
                         if !syn_single.is_empty() {
                             any.push(QueryKind::Terms {
                                 terms: syn_single,
@@ -720,8 +849,9 @@ fn normalize_query(
                         any.extend(syn_phrases);
                         expanded.push(combine(Lists { any, ..Lists::default() }));
                     } else {
-                        plain.extend(bigrams);
+                        plain.extend(bg_plain);
                         plain.extend(syn_single);
+                        expanded.extend(bg_expanded);
                         expanded.extend(syn_phrases);
                     }
                 } else {
@@ -803,22 +933,69 @@ fn normalize_query(
             if !compound && !has_syn {
                 return Ok(None);
             }
+            let check_syns = scored && schema.synonyms.has_cjk_compounds();
             let base = if compound {
                 if *prefer_exact {
                     if let Some((head, tail)) = split_mixed_prefix_tail(prefix) {
-                        let head_terms = QueryKind::Terms {
-                            terms: words(head).map(as_typed).collect(),
-                            require_all: true,
-                            field_mask: *field_mask,
-                            highlight: false,
-                        };
+                        let (head_plain, head_expanded) = expand_compound_bigrams(
+                            head,
+                            true,
+                            *field_mask,
+                            schema,
+                            check_syns,
+                            force_expand,
+                            skip_synonyms,
+                            syn_budget,
+                        )?;
+                        let mut all = Vec::with_capacity(head_expanded.len() + 2);
+                        if !head_plain.is_empty() {
+                            all.push(QueryKind::Terms {
+                                terms: head_plain,
+                                require_all: true,
+                                field_mask: *field_mask,
+                                highlight: false,
+                            });
+                        }
+                        all.extend(head_expanded);
                         let tail_prefix = QueryKind::Prefix {
                             prefix: as_typed(tail),
                             field_mask: *field_mask,
                             highlight: false,
                             prefer_exact: true,
                         };
-                        combine(Lists { all: vec![head_terms, tail_prefix], ..Lists::default() })
+                        let tail_low = lowercase(tail);
+                        let tail_has_syn = check_syns
+                            && (schema.synonyms.has_compound_in_group(&tail_low)
+                                || (force_expand.contains(&tail_low)
+                                    && schema.synonyms.has(&tail_low)));
+                        if tail_has_syn {
+                            let mut tail_any = vec![tail_prefix];
+                            let mut tail_single = Vec::new();
+                            let mut seen_tail: KeyedSet<String> = KeyedSet::default();
+                            seen_tail.insert(tail_low.clone());
+                            skip_synonyms.insert(tail_low.clone());
+                            for syn in schema.synonyms.words(&tail_low).into_iter().skip(1) {
+                                if is_cjk_compound(&syn) {
+                                    charge_synonym_phrase(syn_budget, &syn)?;
+                                    tail_any.push(cjk_compound_phrase(&syn, *field_mask));
+                                } else if !syn.is_empty() && seen_tail.insert(syn.clone()) {
+                                    skip_synonyms.insert(syn.clone());
+                                    tail_single.push(syn);
+                                }
+                            }
+                            if !tail_single.is_empty() {
+                                tail_any.push(QueryKind::Terms {
+                                    terms: tail_single,
+                                    require_all: false,
+                                    field_mask: *field_mask,
+                                    highlight: false,
+                                });
+                            }
+                            all.push(combine(Lists { any: tail_any, ..Lists::default() }));
+                        } else {
+                            all.push(tail_prefix);
+                        }
+                        combine(Lists { all, ..Lists::default() })
                     } else {
                         cjk_compound_phrase_open(prefix, *field_mask, false, true)
                     }

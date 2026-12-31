@@ -5705,3 +5705,279 @@ fn cjk_match_all_parts_infix_terms_part_limits_and_duplicate_infix_dedup() {
     assert_eq!(scores[0], scores[1], "1 vs 2 copies score");
     assert_eq!(scores[0], scores[2], "1 vs 129 copies score");
 }
+
+#[test]
+fn cjk_parenthesized_compound_under_default_or_and_explicit_and_in_l0_and_segments() {
+    use talonsearch_core::DefaultOperator;
+
+    let docs = [
+        doc(1, "東京 Osaka", "", "東京とOsaka"),
+        doc(2, "京都 Osaka", "", "京都とOsaka"),
+        doc(3, "東京都 Osaka", "", "東京都とOsaka"),
+        doc(4, "東京ガイド", "", "東京だけ"),
+        doc(5, "Rust Osaka", "", "RustとOsaka"),
+        doc(6, "検索 Osaka", "", "検索とOsaka"),
+    ];
+    in_memory_and_saved("cjk_paren_or_and", &docs, |engine| {
+        let ids_for = |q: &str| {
+            let req = ParsedSearchRequest {
+                query: q.into(),
+                default_operator: DefaultOperator::Or,
+                limit: 10,
+                ..ParsedSearchRequest::default()
+            }
+            .into_search_request(engine.mapper())
+            .unwrap();
+            let mut from_search: Vec<u64> =
+                engine.search(&req).unwrap().hits.into_iter().map(|h| h.id).collect();
+            from_search.sort_unstable();
+            let mut from_ids = Vec::new();
+            let mut reader = engine.search_ids(&req, None).unwrap();
+            while reader.left() > 0 {
+                reader.read_numbers(&mut from_ids);
+            }
+            from_ids.sort_unstable();
+            assert_eq!(from_search, from_ids, "ranked vs ids mismatch for `{q}`");
+            from_search
+        };
+
+        let grouped_cjk = ids_for("(東京都) AND Osaka");
+        let explicit_cjk = ids_for("(東京 OR 京都) AND Osaka");
+        assert_eq!(grouped_cjk, [1, 2, 3]);
+        assert_eq!(grouped_cjk, explicit_cjk);
+
+        let grouped_mixed = ids_for("(Rust検索) AND Osaka");
+        let explicit_mixed = ids_for("(Rust OR 検索) AND Osaka");
+        assert_eq!(grouped_mixed, [5, 6]);
+        assert_eq!(grouped_mixed, explicit_mixed);
+    });
+}
+
+#[test]
+fn cjk_compound_bigram_synonym_survives_request_level_skip_in_l0_and_segments() {
+    let dir = temp_dir("cjk_compound_bigram_synonym_skip");
+    let schema: IndexSchema = serde_json::from_value(serde_json::json!({
+        "synonyms": [
+            ["首都圏", "capital"],
+            ["capital", "東京"],
+            ["東京", "tokyo"]
+        ],
+        "fields": { "title": "title", "body": "text" }
+    }))
+    .unwrap();
+    let engine = TalonEngine::create_empty(&dir.0, schema).unwrap();
+    let docs = serde_json::json!([
+        { "id": 1, "title": "首都圏 ガイド", "body": "首都圏" },
+        { "id": 2, "title": "capital guide", "body": "capital" },
+        { "id": 3, "title": "東京 ガイド", "body": "東京" },
+        { "id": 4, "title": "tokyo guide", "body": "tokyo" },
+        { "id": 5, "title": "京駅 ガイド", "body": "京駅" },
+        { "id": 6, "title": "capital 京駅 tokyo", "body": "capital 京駅 tokyo" },
+    ]);
+    let parsed = engine.mapper().parse_docs(&serde_json::to_vec(&docs).unwrap()).unwrap();
+    engine.upsert_batch_live(parsed).unwrap();
+
+    for flush in [false, true] {
+        if flush {
+            engine.flush_l0(1).unwrap();
+        }
+        let check = |q: &str, want: &[u64]| {
+            let req = ParsedSearchRequest {
+                query: q.into(),
+                limit: 20,
+                ..ParsedSearchRequest::default()
+            }
+            .into_search_request(engine.mapper())
+            .unwrap();
+            let mut from_search: Vec<u64> =
+                engine.search(&req).unwrap().hits.into_iter().map(|h| h.id).collect();
+            from_search.sort_unstable();
+            assert_eq!(from_search, want, "search `{q}` flush={flush}");
+
+            let mut from_ids = Vec::new();
+            let mut reader = engine.search_ids(&req, None).unwrap();
+            while reader.left() > 0 {
+                reader.read_numbers(&mut from_ids);
+            }
+            from_ids.sort_unstable();
+            assert_eq!(from_ids, want, "ids `{q}` flush={flush}");
+        };
+
+        // `capital` alone expands 1 hop (`首都圏`, `東京`) and excludes `tokyo`-only doc 4.
+        check("capital", &[1, 2, 3, 6]);
+        // `capital OR 東京駅` retains the `tokyo`-only hit (doc 4) from typed `東京駅`'s `東京` bigram.
+        check("capital OR 東京駅", &[1, 2, 3, 4, 5, 6]);
+        // `capital AND 東京駅` matches doc 6 (`capital` + `tokyo` + `京駅`) without leaking 2nd-hop
+        // `capital -> tokyo` onto doc 4.
+        check("capital AND 東京駅", &[6]);
+    }
+}
+
+#[test]
+fn cjk_two_char_bigram_fuzzy_matches_internal_insertion_across_ranked_ids_and_several_indexes() {
+    use talonsearch_core::SeveralIndexes;
+
+    let docs = [
+        doc(1, "東x京 ガイド", "", "東x京"),
+        doc(2, "東 x 京 ガイド", "", "東 x 京"),
+        doc(3, "東京 ガイド", "", "東京"),
+        doc(4, "other", "", "unrelated"),
+    ];
+    in_memory_and_saved("cjk_bigram_fuzzy_insertion", &docs, |engine| {
+        let check = |req: &SearchRequest, want: &[u64], label: &str| {
+            let mut from_search: Vec<u64> =
+                engine.search(req).unwrap().hits.into_iter().map(|h| h.id).collect();
+            from_search.sort_unstable();
+            assert_eq!(from_search, want, "search {label}");
+
+            let mut from_ids = Vec::new();
+            let mut reader = engine.search_ids(req, None).unwrap();
+            while reader.left() > 0 {
+                reader.read_numbers(&mut from_ids);
+            }
+            from_ids.sort_unstable();
+            assert_eq!(from_ids, want, "ids {label}");
+        };
+
+        let text_d1 = ParsedSearchRequest {
+            query: "東京~1".into(),
+            limit: 10,
+            ..ParsedSearchRequest::default()
+        }
+        .into_search_request(engine.mapper())
+        .unwrap();
+        check(&text_d1, &[1, 3], "text 東京~1");
+
+        let struct_d1 = SearchRequest {
+            query: QueryKind::Fuzzy {
+                term: "東京".into(),
+                max_dist: 1,
+                field_mask: FieldMask::All,
+                highlight: true,
+            },
+            limit: 10,
+            ..SearchRequest::default()
+        };
+        check(&struct_d1, &[1, 3], "struct 東京~1");
+
+        let struct_d0 = SearchRequest {
+            query: QueryKind::Fuzzy {
+                term: "東京".into(),
+                max_dist: 0,
+                field_mask: FieldMask::All,
+                highlight: false,
+            },
+            limit: 10,
+            ..SearchRequest::default()
+        };
+        check(&struct_d0, &[3], "struct 東京~0");
+    });
+
+    // Multi-index (`SeveralIndexes`): `東x京` in index A, `東京` in index B, spaced `東 x 京` in A.
+    let dir_a = temp_dir("cjk_bigram_fuzzy_multi_a");
+    let dir_b = temp_dir("cjk_bigram_fuzzy_multi_b");
+    let a = TalonEngine::create_empty(&dir_a.0, IndexSchema::default()).unwrap();
+    let b = TalonEngine::create_empty(&dir_b.0, IndexSchema::default()).unwrap();
+    a.upsert_batch_live(vec![doc(1, "東x京", "", "東x京"), doc(2, "東 x 京", "", "東 x 京")])
+        .unwrap();
+    b.upsert_batch_live(vec![doc(3, "東京", "", "東京")]).unwrap();
+
+    for flush in [false, true] {
+        if flush {
+            a.flush_l0(1).unwrap();
+            b.flush_l0(1).unwrap();
+        }
+        let multi = SeveralIndexes::new(vec![("a", &a), ("b", &b)]).unwrap();
+        let req_d1 = ParsedSearchRequest {
+            query: "東京~1".into(),
+            limit: 10,
+            ..ParsedSearchRequest::default()
+        }
+        .into_search_request(a.mapper())
+        .unwrap();
+        let mut hits: Vec<u64> =
+            multi.search(&req_d1).unwrap().hits.into_iter().map(|h| h.id).collect();
+        hits.sort_unstable();
+        assert_eq!(hits, [1, 3], "multi 東京~1 flush={flush}");
+
+        let req_d0 = SearchRequest {
+            query: QueryKind::Fuzzy {
+                term: "東京".into(),
+                max_dist: 0,
+                field_mask: FieldMask::All,
+                highlight: false,
+            },
+            limit: 10,
+            ..SearchRequest::default()
+        };
+        let mut hits0: Vec<u64> =
+            multi.search(&req_d0).unwrap().hits.into_iter().map(|h| h.id).collect();
+        hits0.sort_unstable();
+        assert_eq!(hits0, [3], "multi 東京~0 flush={flush}");
+    }
+}
+
+#[test]
+fn cjk_fuzzy_grouped_slots_handle_17x17_shared_middle_variants_without_stopped_words() {
+    // 17 valid Han chars within 1 UTF-8 byte of `東` (U+6771, E6 9D B1): U+6768..=U+6778.
+    let left_chars: Vec<char> =
+        (0x6768u32..=0x6778u32).map(|c| char::from_u32(c).unwrap()).collect();
+    // 17 valid Han chars within 1 UTF-8 byte of `都` (U+90FD, E9 83 BD): U+90ED..=U+90FD.
+    let right_chars: Vec<char> =
+        (0x90EDu32..=0x90FDu32).map(|c| char::from_u32(c).unwrap()).collect();
+    assert_eq!(left_chars.len(), 17);
+    assert_eq!(right_chars.len(), 17);
+    assert!(left_chars.contains(&'東'));
+    assert!(right_chars.contains(&'都'));
+
+    let mut docs = Vec::new();
+    let mut id = 1u64;
+    // Populate all 34 bigrams (`17` left + `17` right sharing middle char `京` = 289 combinations)
+    // as standalone 2-char docs that do NOT form a 3-char compound.
+    for &lc in &left_chars {
+        let s = format!("{lc}京");
+        docs.push(doc(id, &s, "", &s));
+        id += 1;
+    }
+    for &rc in &right_chars {
+        let s = format!("京{rc}");
+        docs.push(doc(id, &s, "", &s));
+        id += 1;
+    }
+    let exact_id = id;
+    docs.push(doc(exact_id, "東京都", "", "東京都"));
+    id += 1;
+    let near1_id = id;
+    let near1 = format!("{}京都", char::from_u32(0x6770).unwrap());
+    docs.push(doc(near1_id, &near1, "", &near1));
+    id += 1;
+    let near2_id = id;
+    let near2 = format!("{}京{}", char::from_u32(0x6770).unwrap(), char::from_u32(0x90FC).unwrap());
+    docs.push(doc(near2_id, &near2, "", &near2));
+    id += 1;
+    let spaced_id = id;
+    docs.push(doc(spaced_id, "東京 京都", "", "東京 京都"));
+
+    in_memory_and_saved("cjk_fuzzy_17x17_grouped", &docs, |engine| {
+        let req = ParsedSearchRequest {
+            query: "東京都~2".into(),
+            limit: 20,
+            ..ParsedSearchRequest::default()
+        }
+        .into_search_request(engine.mapper())
+        .unwrap();
+
+        let mut from_search: Vec<u64> =
+            engine.search(&req).unwrap().hits.into_iter().map(|h| h.id).collect();
+        from_search.sort_unstable();
+        assert_eq!(from_search, [exact_id, near1_id, near2_id]);
+
+        let mut from_ids = Vec::new();
+        let mut reader = engine.search_ids(&req, None).unwrap();
+        while reader.left() > 0 {
+            reader.read_numbers(&mut from_ids);
+        }
+        from_ids.sort_unstable();
+        assert_eq!(from_ids, [exact_id, near1_id, near2_id]);
+    });
+}
