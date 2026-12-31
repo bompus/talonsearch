@@ -1370,3 +1370,32 @@ test("serve reserves configured source-free index names against HTTP alias creat
     await new Promise((r) => srv.p.once("exit", r));
   }
 });
+
+test("second serve with disjoint config fails on writer lock without mutating data_dir", async () => {
+  const dir1 = project("serve-lock-first", {
+    http: "127.0.0.1:0",
+    indexes: { a: {} },
+  });
+  const sharedData = path.join(dir1, "talonsearch-data");
+  const dir2 = project("serve-lock-second", {
+    data_dir: sharedData,
+    http: "127.0.0.1:0",
+    indexes: { b: {} },
+  });
+
+  const p1 = spawn(BIN, ["serve"], { cwd: dir1, stdio: ["ignore", "pipe", "pipe"] });
+  try {
+    await addressOf(p1);
+    const fillMarker = path.join(sharedData, ".a.fill");
+    fs.writeFileSync(fillMarker, "marker\n");
+
+    const second = run(dir2, ["serve"]);
+    expect(second.code).not.toBe(0);
+    expect(second.err).toContain("already open by another writable talonsearchd");
+    expect(fs.existsSync(path.join(sharedData, "b"))).toBe(false);
+    expect(fs.readFileSync(fillMarker, "utf8")).toBe("marker\n");
+  } finally {
+    p1.kill("SIGKILL");
+    await new Promise((r) => p1.once("exit", r));
+  }
+});

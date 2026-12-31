@@ -1212,6 +1212,14 @@ fn cmd_serve(cfg: &Config) -> io::Result<()> {
         ));
     }
     fs::create_dir_all(&cfg.data_dir)?;
+    // Take the single-writer data-directory lock before opening/creating indexes or pruning
+    // `.fill` markers so a rejected second listener-enabled `talonsearch serve` leaves the
+    // running server's data directory untouched.
+    let writer_lock = if only_follows {
+        None
+    } else {
+        Some(Arc::new(talonsearchd::acquire_writer_lock(&cfg.data_dir)?))
+    };
     for idx in &cfg.indexes {
         if only_follows && idx.source.is_none() {
             continue;
@@ -1364,6 +1372,7 @@ fn cmd_serve(cfg: &Config) -> io::Result<()> {
         allowed_hosts: cfg.allowed_hosts.clone(),
         managed,
         configured_names,
+        writer_lock,
         until_open: locks,
         slow_over: cfg.slow_over,
         slow_words: cfg.slow_words,

@@ -447,6 +447,13 @@ impl Config {
     ) -> io::Result<()> {
         let (dir, prev, next) = (self.dir_of(idx), self.previous_of(idx), self.next_of(idx));
         stop_point(0);
+        let _alias_coord = if self.data_dir.join("aliases.lock").exists()
+            || self.data_dir.join("aliases.json").exists()
+        {
+            Some(talonsearch_core::lock_alias_coord(&self.data_dir)?)
+        } else {
+            None
+        };
         talonsearchd::check_alias_collision(&self.data_dir, &idx.name)?;
         for d in [&dir, &prev] {
             refuse_foreign(d)?;

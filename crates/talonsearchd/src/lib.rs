@@ -142,27 +142,39 @@ pub(crate) struct Served {
     written: Mutex<((u64, u64), Instant)>,
     /// On-disk incarnation identity recorded when opened in `--read-only-live` mode.
     identity: Option<IndexIdentity>,
-    /// Number of in-flight requests currently operating on this index so `delete` waits for them
-    /// to finish before closing the engine and removing its files.
-    inflight: Mutex<usize>,
+    /// Number of in-flight requests currently operating on this index and whether it is retiring
+    /// for deletion, so `delete` and request entry are mutually exclusive.
+    inflight: Mutex<InflightState>,
     drained: Condvar,
+}
+
+struct InflightState {
+    active: usize,
+    retiring: bool,
 }
 
 /// Guard marking an active request on a [`Served`] index.
 pub(crate) struct InFlight(Arc<Served>);
 
 impl InFlight {
-    pub(crate) fn enter(served: Arc<Served>) -> Self {
-        *served.inflight.lock() += 1;
-        Self(served)
+    /// Enters an in-flight guard on `served`, returning `None` if `served` has already begun
+    /// retiring for deletion.
+    pub(crate) fn try_enter(served: Arc<Served>) -> Option<Self> {
+        let mut state = served.inflight.lock();
+        if state.retiring {
+            return None;
+        }
+        state.active += 1;
+        drop(state);
+        Some(Self(served))
     }
 }
 
 impl Drop for InFlight {
     fn drop(&mut self) {
-        let mut count = self.0.inflight.lock();
-        *count -= 1;
-        if *count == 0 {
+        let mut state = self.0.inflight.lock();
+        state.active -= 1;
+        if state.active == 0 && state.retiring {
             self.0.drained.notify_all();
         }
     }
@@ -208,15 +220,16 @@ impl Served {
             source,
             written,
             identity,
-            inflight: Mutex::new(0),
+            inflight: Mutex::new(InflightState { active: 0, retiring: false }),
             drained: Condvar::new(),
         })
     }
 
-    fn wait_drained(&self) {
-        let mut count = self.inflight.lock();
-        while *count > 0 {
-            self.drained.wait(&mut count);
+    fn retire_and_drain(&self) {
+        let mut state = self.inflight.lock();
+        state.retiring = true;
+        while state.active > 0 {
+            self.drained.wait(&mut state);
         }
     }
 
@@ -285,20 +298,60 @@ impl From<std::io::Error> for DeleteError {
     }
 }
 
+/// Acquires the single-writer exclusive OS lock (`aliases.lock`) for `data_dir` without blocking.
+/// Fails with `WouldBlock` when another writable `talonsearchd` or `talonsearch serve` already
+/// owns `data_dir`.
+pub fn acquire_writer_lock(data_dir: &Path) -> std::io::Result<fs::File> {
+    fs::create_dir_all(data_dir)?;
+    let lock = open_or_create(&data_dir.join(ALIASES_LOCK))?;
+    match lock.try_lock() {
+        Ok(()) => Ok(lock),
+        Err(fs::TryLockError::WouldBlock) => Err(std::io::Error::new(
+            ErrorKind::WouldBlock,
+            format!(
+                "data directory '{}' is already open by another writable talonsearchd process; use --read-only-live for concurrent readers",
+                data_dir.display()
+            ),
+        )),
+        Err(fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
+/// Whether `path/writer.lock` is currently held by an active writer (such as an in-progress native
+/// build between `claim_new` and publishing `manifest.json`).
+fn is_writer_locked(path: &Path) -> bool {
+    let lock_path = path.join("writer.lock");
+    let Ok(file) = fs::OpenOptions::new().read(true).write(true).open(&lock_path) else {
+        return false;
+    };
+    match file.try_lock() {
+        Ok(()) => {
+            let _ = file.unlock();
+            false
+        }
+        Err(_) => true,
+    }
+}
+
+fn is_active_physical_dir(path: &Path) -> bool {
+    path.join("manifest.json").exists() || is_writer_locked(path)
+}
+
 /// Whether `data_dir/<name>` looks like an on-disk physical index directory.
 fn has_physical_dir(data_dir: &Path, name: &str) -> bool {
     is_valid_index_name(name) && data_dir.join(name).join("manifest.json").exists()
 }
 
-/// Case-insensitive ASCII check for whether any physical index directory (or CLI set-aside
-/// `.<name>.previous` recovery directory) matching `name` exists on disk, so alias/index
-/// collision guards behave identically across case-sensitive and case-insensitive filesystems.
+/// Case-insensitive ASCII check for whether any physical index directory, active native build
+/// holding `writer.lock`, or CLI set-aside `.<name>.previous` recovery directory matching `name`
+/// exists on disk, so alias/index collision guards behave identically across case-sensitive and
+/// case-insensitive filesystems.
 fn has_physical_dir_ci(data_dir: &Path, name: &str) -> bool {
     if !is_valid_index_name(name) {
         return false;
     }
     let prev_name = format!(".{name}.previous");
-    if data_dir.join(name).join("manifest.json").exists()
+    if is_active_physical_dir(&data_dir.join(name))
         || data_dir.join(&prev_name).join("manifest.json").exists()
     {
         return true;
@@ -314,12 +367,15 @@ fn has_physical_dir_ci(data_dir: &Path, name: &str) -> bool {
         let Some(entry_name) = path.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        let matches_name = entry_name.eq_ignore_ascii_case(name)
-            || entry_name
-                .strip_prefix('.')
-                .and_then(|s| s.strip_suffix(".previous"))
-                .is_some_and(|stem| stem.eq_ignore_ascii_case(name));
-        if matches_name && path.join("manifest.json").exists() {
+        if entry_name.eq_ignore_ascii_case(name) && is_active_physical_dir(&path) {
+            return true;
+        }
+        if entry_name
+            .strip_prefix('.')
+            .and_then(|s| s.strip_suffix(".previous"))
+            .is_some_and(|stem| stem.eq_ignore_ascii_case(name))
+            && path.join("manifest.json").exists()
+        {
             return true;
         }
     }
@@ -570,13 +626,30 @@ impl LiveStamp {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RetryDirStamp {
+    dir: Option<FileStamp>,
+    manifest: Option<FileStamp>,
+    shm: Option<FileStamp>,
+}
+
+impl RetryDirStamp {
+    fn of(path: &Path) -> Self {
+        Self {
+            dir: FileStamp::of(path),
+            manifest: FileStamp::of(&path.join("manifest.json")),
+            shm: FileStamp::of(&path.join("state.shm")),
+        }
+    }
+}
+
 struct IndexRegistry {
     data_dir: PathBuf,
     allow_local_import: bool,
     read_only_live: bool,
     /// Exclusive OS lock held for the lifetime of a writable daemon so only one writable
     /// `talonsearchd` owns a `data_dir` at a time (`None` in `--read-only-live` mode).
-    _writer_lock: Option<fs::File>,
+    _writer_lock: Option<Arc<fs::File>>,
     managed: Vec<ManagedIndex>,
     /// Physical index names declared in the caller's config (including source-free indexes),
     /// reserved case-insensitively against HTTP alias creation so the config stays restartable.
@@ -592,9 +665,11 @@ struct IndexRegistry {
     unavailable: Mutex<FxHashMap<String, String>>,
     /// Last observed `aliases.json` + `data_dir` metadata in `--read-only-live` mode.
     live_stamp: Mutex<Option<LiveStamp>>,
-    /// Valid-named subdirectories seen in `data_dir` without a `manifest.json` yet (e.g. in-progress
-    /// index builds) so `--read-only-live` discovers them as soon as `manifest.json` appears.
-    pending_dirs: Mutex<FxHashSet<String>>,
+    /// Valid-named subdirectories seen in `data_dir` that are not yet open in `--read-only-live`
+    /// mode (in-progress builds without `manifest.json`, or newly created/unopened indexes whose
+    /// `state.shm` has not appeared yet), stamped so `/indexes` and `/health` retry as soon as
+    /// their directory, `manifest.json`, or `state.shm` changes.
+    pending_dirs: Mutex<FxHashMap<String, RetryDirStamp>>,
     /// Active HTTP sync sessions keyed by unpredictable 128-bit random tokens so an alias swap
     /// mid-sync never strands subsequent batches, commit, or abort calls, and raw engine IDs are
     /// never accepted over HTTP.
@@ -613,6 +688,8 @@ struct IndexRegistry {
     fail_alias_sync_dir: AtomicBool,
     #[cfg(test)]
     before_upsert: Mutex<Option<UpsertHook>>,
+    #[cfg(test)]
+    before_enter: Mutex<Option<UpsertHook>>,
 }
 
 #[cfg(test)]
@@ -657,6 +734,7 @@ impl Rests {
 }
 
 impl IndexRegistry {
+    #[cfg(test)]
     fn open(
         data_dir: PathBuf,
         allow_local_import: bool,
@@ -665,31 +743,40 @@ impl IndexRegistry {
         cors_origin: Option<String>,
         slow: SlowLog,
     ) -> std::io::Result<Self> {
+        Self::open_with_writer_lock(
+            data_dir,
+            allow_local_import,
+            read_only_live,
+            managed,
+            cors_origin,
+            slow,
+            None,
+        )
+    }
+
+    fn open_with_writer_lock(
+        data_dir: PathBuf,
+        allow_local_import: bool,
+        read_only_live: bool,
+        managed: Vec<ManagedIndex>,
+        cors_origin: Option<String>,
+        slow: SlowLog,
+        held_writer_lock: Option<Arc<fs::File>>,
+    ) -> std::io::Result<Self> {
         fs::create_dir_all(&data_dir)?;
         let writer_lock = if read_only_live {
             None
+        } else if let Some(lock) = held_writer_lock {
+            Some(lock)
         } else {
-            let lock = open_or_create(&data_dir.join(ALIASES_LOCK))?;
-            match lock.try_lock() {
-                Ok(()) => Some(lock),
-                Err(fs::TryLockError::WouldBlock) => {
-                    return Err(std::io::Error::new(
-                        ErrorKind::WouldBlock,
-                        format!(
-                            "data directory '{}' is already open by another writable talonsearchd process; use --read-only-live for concurrent readers",
-                            data_dir.display()
-                        ),
-                    ));
-                }
-                Err(fs::TryLockError::Error(e)) => return Err(e),
-            }
+            Some(Arc::new(acquire_writer_lock(&data_dir)?))
         };
         let stamp_before = read_only_live.then(|| LiveStamp::read(&data_dir));
         let mut map: FxHashMap<String, Arc<Served>> = FxHashMap::default();
         let mut damaged = FxHashMap::default();
         let mut outdated = BTreeMap::new();
         let mut unavailable = FxHashMap::default();
-        let mut pending_dirs = FxHashSet::default();
+        let mut pending_dirs = FxHashMap::default();
         for m in &managed {
             let is_twice = Served::managed(m).map_or_else(
                 || outdated.insert(m.name.clone(), Outdated::Upgrading).is_some(),
@@ -714,7 +801,7 @@ impl IndexRegistry {
                 }
                 if !path.join("manifest.json").exists() {
                     if read_only_live {
-                        pending_dirs.insert(name.to_owned());
+                        pending_dirs.insert(name.to_owned(), RetryDirStamp::of(&path));
                     }
                     continue;
                 }
@@ -751,6 +838,9 @@ impl IndexRegistry {
                         } else {
                             unavailable.insert(name.to_owned(), e.to_string());
                         }
+                        if read_only_live {
+                            pending_dirs.insert(name.to_owned(), RetryDirStamp::of(&path));
+                        }
                     }
                 }
             }
@@ -784,6 +874,8 @@ impl IndexRegistry {
             fail_alias_sync_dir: AtomicBool::new(false),
             #[cfg(test)]
             before_upsert: Mutex::new(None),
+            #[cfg(test)]
+            before_enter: Mutex::new(None),
         })
     }
 
@@ -963,10 +1055,9 @@ impl IndexRegistry {
         let mut needs_refresh = self.live_stamp.lock().as_ref() != Some(&stamp);
         if !needs_refresh {
             let pending = self.pending_dirs.lock();
-            needs_refresh = pending.iter().any(|name| {
-                let dir = self.data_dir.join(name);
-                !dir.is_dir() || dir.join("manifest.json").exists()
-            });
+            needs_refresh = pending
+                .iter()
+                .any(|(name, prev)| RetryDirStamp::of(&self.data_dir.join(name)) != *prev);
         }
         if !needs_refresh {
             let cat = self.catalog.load();
@@ -1029,7 +1120,7 @@ impl IndexRegistry {
                 return;
             };
             let mut disk_names: FxHashSet<String> = FxHashSet::default();
-            let mut pending: FxHashSet<String> = FxHashSet::default();
+            let mut pending: FxHashMap<String, RetryDirStamp> = FxHashMap::default();
             for entry in entries.flatten() {
                 let path = entry.path();
                 if !path.is_dir() {
@@ -1044,7 +1135,7 @@ impl IndexRegistry {
                 if path.join("manifest.json").exists() {
                     disk_names.insert(name.to_owned());
                 } else {
-                    pending.insert(name.to_owned());
+                    pending.insert(name.to_owned(), RetryDirStamp::of(&path));
                 }
             }
 
@@ -1092,6 +1183,7 @@ impl IndexRegistry {
                         } else {
                             next_unavailable.insert(name.clone(), e.to_string());
                         }
+                        pending.insert(name.clone(), RetryDirStamp::of(&path));
                     }
                 }
             }
@@ -1117,6 +1209,7 @@ impl IndexRegistry {
             next_damaged.retain(|name, _| find_alias_ci(&loaded, name).is_none());
             next_outdated.retain(|name, _| find_alias_ci(&loaded, name).is_none());
             next_unavailable.retain(|name, _| find_alias_ci(&loaded, name).is_none());
+            pending.retain(|name, _| find_alias_ci(&loaded, name).is_none());
             next.aliases = loaded;
 
             if LiveStamp::read(&self.data_dir) == stamp_before {
@@ -1288,6 +1381,32 @@ impl IndexRegistry {
                 ),
             ));
         }
+        if let Some((owner, target)) = cur
+            .aliases
+            .iter()
+            .find(|(_, target)| target.eq_ignore_ascii_case(name) && target.as_str() != name)
+        {
+            return Err((
+                "409 Conflict",
+                "index_exists",
+                format!(
+                    "cannot create index '{name}': persisted alias '{owner}' targets '{target}' with different casing"
+                ),
+            ));
+        }
+        if let Some(configured) = self
+            .configured_names
+            .iter()
+            .find(|cfg_name| cfg_name.eq_ignore_ascii_case(name) && cfg_name.as_str() != name)
+        {
+            return Err((
+                "409 Conflict",
+                "index_exists",
+                format!(
+                    "cannot create index '{name}': configured index '{configured}' uses different casing"
+                ),
+            ));
+        }
         if cur.indexes.keys().any(|k| k.eq_ignore_ascii_case(name))
             || self.outdated.lock().keys().any(|k| k.eq_ignore_ascii_case(name))
             || self.damaged.lock().keys().any(|k| k.eq_ignore_ascii_case(name))
@@ -1353,6 +1472,8 @@ impl IndexRegistry {
             ));
         }
         let _guard = self.mutate_lock.lock();
+        let _alias_coord = talonsearch_core::lock_alias_coord(&self.data_dir)
+            .map_err(|e| ("500 Internal Server Error", "alias_persist_failed", e.to_string()))?;
         let cur = self.catalog.load();
         if let Some(configured) =
             self.configured_names.iter().find(|n| n.eq_ignore_ascii_case(alias))
@@ -1554,7 +1675,7 @@ impl IndexRegistry {
         // Wait for any in-flight operations (including announced sync batches) that already
         // resolved this index to finish before closing the engine and removing its files from disk.
         if let Some(eng) = old {
-            eng.wait_drained();
+            eng.retire_and_drain();
             eng.close();
         }
         if dir.exists() {
@@ -1987,35 +2108,41 @@ fn dispatch_heterogeneous_msearch(
     }
     let hint_refs: Vec<&str> = item_names.iter().map(String::as_str).collect();
     reg.refresh_read_only_live(&hint_refs);
-    let cat = reg.catalog.load();
-    let mut slots: FxHashMap<String, usize> = FxHashMap::default();
-    let mut resolved: Vec<(String, InFlight, Arc<DocMapper>)> = Vec::new();
-    let mut item_slots = Vec::with_capacity(raw_reqs.len());
-    for name in item_names {
-        let target = cat.resolve_name(&name);
-        if let Some(&slot) = slots.get(target) {
+    let (resolved, item_slots) = 'resolve: loop {
+        let cat = reg.catalog.load();
+        let mut slots: FxHashMap<String, usize> = FxHashMap::default();
+        let mut resolved: Vec<(String, InFlight, Arc<DocMapper>)> = Vec::new();
+        let mut item_slots = Vec::with_capacity(raw_reqs.len());
+        for name in &item_names {
+            let target = cat.resolve_name(name);
+            if let Some(&slot) = slots.get(target) {
+                item_slots.push(slot);
+                continue;
+            }
+            let Some(eng) = cat.indexes.get(target) else {
+                return reg.write_missing(json_buf, target, "");
+            };
+            if eng.is_filling() {
+                write_json_err(
+                    json_buf,
+                    "index_filling",
+                    &format!(
+                        "index '{target}' has not been filled from its database yet; try again later"
+                    ),
+                );
+                return ("503 Service Unavailable", None);
+            }
+            let Some(guard) = InFlight::try_enter(Arc::clone(eng)) else {
+                continue 'resolve;
+            };
+            let slot = resolved.len();
+            let mapper = mapper_for(guard.mapper(), js_numbers);
+            slots.insert(target.to_owned(), slot);
+            resolved.push((target.to_owned(), guard, mapper));
             item_slots.push(slot);
-            continue;
         }
-        let Some(eng) = cat.indexes.get(target) else {
-            return reg.write_missing(json_buf, target, "");
-        };
-        if eng.is_filling() {
-            write_json_err(
-                json_buf,
-                "index_filling",
-                &format!(
-                    "index '{target}' has not been filled from its database yet; try again later"
-                ),
-            );
-            return ("503 Service Unavailable", None);
-        }
-        let slot = resolved.len();
-        let mapper = mapper_for(eng.mapper(), js_numbers);
-        slots.insert(target.to_owned(), slot);
-        resolved.push((target.to_owned(), InFlight::enter(Arc::clone(eng)), mapper));
-        item_slots.push(slot);
-    }
+        break (resolved, item_slots);
+    };
     let deadline = Some(reg.deadline());
     let mut reqs = Vec::with_capacity(raw_reqs.len());
     for (idx, (item, slot)) in raw_reqs.into_iter().zip(item_slots).enumerate() {
@@ -3381,7 +3508,7 @@ fn arriving_batch(reg: &IndexRegistry, method: &str, path: &str) -> Option<Admit
     if reg.is_managed(&pin.physical) {
         return None;
     }
-    let eng = InFlight::enter(eng);
+    let eng = InFlight::try_enter(eng)?;
     // The answer says why there is no such sync.
     let arriving = eng.sync_expect(&pin.core_sync_id).ok()?;
     Some(AdmittedBatch {
@@ -3858,24 +3985,21 @@ fn dispatch_http_with_admitted(
 
     let raw_idx_name = idx_name;
     let owned_eng: Option<(String, InFlight)>;
-    let mut resolved_sync_id: Option<String> = None;
+    let resolved_sync_id: Option<String>;
     let (idx_name, eng): (&str, &Served) = if let Some(batch) = admitted {
         resolved_sync_id = Some(batch.core_sync_id.clone());
         (batch.physical.as_str(), &batch.eng)
     } else {
         reg.refresh_read_only_live(&[raw_idx_name]);
-        let sync_override = match (s2, s3) {
-            (Some("sync"), Some(http_token)) => {
+        let (target_name, guard, sync_id) = loop {
+            let mut sync_override: Option<String> = None;
+            let mut loop_sync_id: Option<String> = None;
+            if let (Some("sync"), Some(http_token)) = (s2, s3) {
                 if let Some(pin) = reg.sync_pin(raw_idx_name, http_token) {
-                    resolved_sync_id = Some(pin.core_sync_id);
-                    Some(pin.physical)
-                } else {
-                    None
+                    loop_sync_id = Some(pin.core_sync_id);
+                    sync_override = Some(pin.physical);
                 }
             }
-            _ => None,
-        };
-        let resolved = {
             let cat = reg.catalog.load();
             let target = sync_override.as_deref().unwrap_or_else(|| cat.resolve_name(raw_idx_name));
             let Some(eng) = cat.indexes.get(target).cloned() else {
@@ -3886,9 +4010,18 @@ fn dispatch_http_with_admitted(
                 };
                 return reg.write_missing(json_buf, target, &hint);
             };
-            (target.to_owned(), InFlight::enter(eng))
+            let target_owned = target.to_owned();
+            drop(cat);
+            #[cfg(test)]
+            if let Some(hook) = reg.before_enter.lock().as_mut() {
+                hook(&target_owned);
+            }
+            if let Some(guard) = InFlight::try_enter(eng) {
+                break (target_owned, guard, loop_sync_id);
+            }
         };
-        owned_eng = Some(resolved);
+        resolved_sync_id = sync_id;
+        owned_eng = Some((target_name, guard));
         let (name, guard) = owned_eng.as_ref().unwrap();
         (name.as_str(), guard)
     };
@@ -4168,34 +4301,36 @@ fn dispatch_http_with_admitted(
                     return ("400 Bad Request", None);
                 }
             };
+            let http_token = match generate_http_sync_token() {
+                Ok(token) => token,
+                Err(e) => return write_failed(json_buf, "sync_failed", &e),
+            };
+            // Serialize core sync creation and HTTP token publication so overlapping
+            // `POST /indexes/:name/sync` calls can never leave `syncs` pointing at an older
+            // overwritten core session.
+            let mut syncs = reg.syncs.lock();
             match eng.sync_begin(scope) {
                 Ok(core_sync_id) => {
-                    let http_token = match generate_http_sync_token() {
-                        Ok(token) => token,
-                        Err(e) => {
-                            let _ = eng.sync_abort(&core_sync_id);
-                            return write_failed(json_buf, "sync_failed", &e);
-                        }
-                    };
-                    {
-                        let mut syncs = reg.syncs.lock();
-                        syncs.retain(|_, pin| pin.physical != idx_name);
-                        syncs.insert(
-                            http_token.clone(),
-                            SyncPin {
-                                requested: raw_idx_name.to_owned(),
-                                physical: idx_name.to_owned(),
-                                core_sync_id,
-                            },
-                        );
-                    }
+                    syncs.retain(|_, pin| pin.physical != idx_name);
+                    syncs.insert(
+                        http_token.clone(),
+                        SyncPin {
+                            requested: raw_idx_name.to_owned(),
+                            physical: idx_name.to_owned(),
+                            core_sync_id,
+                        },
+                    );
+                    drop(syncs);
                     let _ = serde_json::to_writer(
                         &mut *json_buf,
                         &SyncBeginResp { ok: true, sync_id: &http_token, index: idx_name },
                     );
                     ("201 Created", None)
                 }
-                Err(e) => write_failed(json_buf, "sync_failed", &e),
+                Err(e) => {
+                    drop(syncs);
+                    write_failed(json_buf, "sync_failed", &e)
+                }
             }
         }
         ("POST", Some("sync"), Some(http_token)) if is_commit => {
@@ -4462,6 +4597,9 @@ pub struct ServerOptions {
     /// Index names declared in the caller's configuration (including source-free indexes),
     /// reserved case-insensitively against HTTP alias creation so the config stays restartable.
     pub configured_names: Vec<String>,
+    /// Pre-acquired `aliases.lock` handle from [`acquire_writer_lock`] so callers such as
+    /// `talonsearch serve` can claim single-writer ownership before mutating `data_dir`.
+    pub writer_lock: Option<Arc<fs::File>>,
     /// Files that are closed once every index is open. The caller's locks, for example.
     pub until_open: Vec<Arc<fs::File>>,
 }
@@ -4481,6 +4619,7 @@ impl Default for ServerOptions {
             slow_words: false,
             managed: Vec::new(),
             configured_names: Vec::new(),
+            writer_lock: None,
             until_open: Vec::new(),
         }
     }
@@ -4619,6 +4758,7 @@ pub fn serve(opts: ServerOptions) -> std::io::Result<()> {
         slow_words,
         managed,
         configured_names,
+        writer_lock,
         until_open,
     } = opts;
     if http_addr.is_none() && http_unix.is_none() {
@@ -4634,13 +4774,14 @@ pub fn serve(opts: ServerOptions) -> std::io::Result<()> {
             "this system has no Unix sockets for servers: set an HTTP address and no socket path",
         ));
     }
-    let mut reg = IndexRegistry::open(
+    let mut reg = IndexRegistry::open_with_writer_lock(
         data_dir.clone(),
         allow_local_import,
         read_only_live,
         managed,
         cors_origin.clone(),
         SlowLog::new(slow_over, slow_words),
+        writer_lock,
     )?;
     for name in &configured_names {
         if let Some((alias, target)) = find_alias_ci(&reg.catalog.load().aliases, name) {
@@ -8116,6 +8257,326 @@ mod tests {
         assert_eq!((st.as_str(), res["total_hits"].as_u64()), ("200", Some(0)));
 
         drop((reader, writer));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn alias_creation_is_rejected_while_native_build_holds_writer_lock() {
+        let dir =
+            std::env::temp_dir().join(format!("talon_alias_writer_lock_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let open = || {
+            IndexRegistry::open(
+                dir.clone(),
+                false,
+                false,
+                Vec::new(),
+                None,
+                SlowLog::new(None, false),
+            )
+            .unwrap()
+        };
+        let reg = open();
+        assert_eq!(http_call(&reg, "POST", "/indexes/v1", "", b"{}").0, "201");
+
+        // Simulate a native build that called `claim_new` and holds `writer.lock` before
+        // publishing `manifest.json`.
+        let building_dir = dir.join("building");
+        fs::create_dir_all(&building_dir).unwrap();
+        let lock_file = open_or_create(&building_dir.join("writer.lock")).unwrap();
+        lock_file.try_lock().unwrap();
+        assert!(!building_dir.join("manifest.json").exists());
+
+        for alias in ["building", "BUILDING"] {
+            let (st, v) =
+                http_call(&reg, "PUT", &format!("/aliases/{alias}"), "", br#"{"index":"v1"}"#);
+            assert_eq!(
+                (st.as_str(), v["code"].as_str()),
+                ("409", Some("alias_conflict")),
+                "alias={alias} resp={v}"
+            );
+        }
+
+        // Release the simulated claim lock, finish creating the physical index, and verify the
+        // data directory reopens cleanly with both physical indexes and no conflicting alias.
+        drop(lock_file);
+        drop(TalonEngine::create_empty(&building_dir, IndexSchema::default()).unwrap());
+        drop(reg);
+
+        let reopened = open();
+        assert_eq!(
+            http_call(&reopened, "GET", "/indexes", "", b""),
+            ("200".into(), serde_json::json!(["building", "v1"]))
+        );
+        assert_eq!(
+            http_call(&reopened, "GET", "/aliases", "", b""),
+            ("200".into(), serde_json::json!({"aliases": {}}))
+        );
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retiring_engine_rejects_late_entry_and_re_resolves_alias_upsert() {
+        let dir = std::env::temp_dir().join(format!("talon_alias_retire_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let reg = Arc::new(
+            IndexRegistry::open(
+                dir.clone(),
+                false,
+                false,
+                Vec::new(),
+                None,
+                SlowLog::new(None, false),
+            )
+            .unwrap(),
+        );
+        assert_eq!(http_call(&reg, "POST", "/indexes/v1", "", b"{}").0, "201");
+        assert_eq!(http_call(&reg, "POST", "/indexes/v2", "", b"{}").0, "201");
+        assert_eq!(http_call(&reg, "PUT", "/aliases/live", "", br#"{"index":"v1"}"#).0, "200");
+
+        let old_v1 = reg.get("v1").unwrap();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let mut paused_once = false;
+        *reg.before_enter.lock() = Some(Box::new(move |target: &str| {
+            if target == "v1" && !paused_once {
+                paused_once = true;
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+            }
+        }));
+
+        let reg_w = Arc::clone(&reg);
+        let handle = thread::spawn(move || {
+            http_call(
+                &reg_w,
+                "POST",
+                "/indexes/live/documents",
+                "",
+                br#"[{"id":77,"title":"boundary"}]"#,
+            )
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+        // While the upsert holds `v1` from the old catalog BEFORE `InFlight::try_enter`, swap
+        // `live -> v2` and delete `v1` completely (retiring `old_v1`).
+        assert_eq!(http_call(&reg, "PUT", "/aliases/live", "", br#"{"index":"v2"}"#).0, "200");
+        assert_eq!(http_call(&reg, "DELETE", "/indexes/v1", "", b"").0, "200");
+        assert!(InFlight::try_enter(old_v1).is_none());
+
+        // Release the paused upsert: `try_enter` sees `old_v1` retiring, re-resolves `live -> v2`,
+        // and lands doc 77 cleanly on `v2`!
+        release_tx.send(()).unwrap();
+        let (st, body) = handle.join().unwrap();
+        assert_eq!((st.as_str(), body["count"].as_u64()), ("200", Some(1)));
+        assert_eq!(http_call(&reg, "GET", "/indexes/v2/documents/77", "", b"").0, "200");
+
+        *reg.before_enter.lock() = None;
+        drop(reg);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn overlapping_sync_starts_keep_winning_token_bound_to_active_core_session() {
+        let dir = std::env::temp_dir().join(format!("talon_sync_overlap_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let reg = Arc::new(
+            IndexRegistry::open(
+                dir.clone(),
+                false,
+                false,
+                Vec::new(),
+                None,
+                SlowLog::new(None, false),
+            )
+            .unwrap(),
+        );
+        assert_eq!(http_call(&reg, "POST", "/indexes/v1", "", b"{}").0, "201");
+
+        for round in 0..8 {
+            let barrier = Arc::new(std::sync::Barrier::new(8));
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    let (reg, barrier) = (Arc::clone(&reg), Arc::clone(&barrier));
+                    thread::spawn(move || {
+                        barrier.wait();
+                        let (st, body) = http_call(&reg, "POST", "/indexes/v1/sync", "", b"{}");
+                        assert_eq!(st, "201", "round={round} body={body}");
+                        body["sync_id"].as_str().unwrap().to_owned()
+                    })
+                })
+                .collect();
+            let tokens: Vec<String> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+            let active_tokens: Vec<String> = reg.syncs.lock().keys().cloned().collect();
+            assert_eq!(active_tokens.len(), 1, "round={round}: {active_tokens:?}");
+            let winner = &active_tokens[0];
+            assert!(tokens.contains(winner), "round={round}: winner {winner} not returned");
+
+            // The winning token must work end-to-end (batch + commit) against the core session.
+            let batch_path = format!("/indexes/v1/sync/{winner}");
+            let doc = format!(r#"[{{"id":{},"title":"round"}}]"#, round + 1);
+            assert_eq!(
+                http_call(&reg, "POST", &batch_path, "", doc.as_bytes()).0,
+                "200",
+                "round={round}"
+            );
+            let (st, rep) = http_call(
+                &reg,
+                "POST",
+                &format!("{batch_path}/commit"),
+                "",
+                br#"{"allow_empty":false}"#,
+            );
+            assert_eq!((st.as_str(), rep["written"].as_u64()), ("200", Some(1)));
+        }
+
+        drop(reg);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_only_live_discovers_index_when_state_shm_appears_after_manifest() {
+        fn copy_dir_without_shm(src: &Path, dst: &Path) {
+            fs::create_dir_all(dst).unwrap();
+            for entry in fs::read_dir(src).unwrap() {
+                let entry = entry.unwrap();
+                let name = entry.file_name();
+                if name == "state.shm" {
+                    continue;
+                }
+                let src_path = entry.path();
+                let dst_path = dst.join(&name);
+                if src_path.is_dir() {
+                    copy_dir_without_shm(&src_path, &dst_path);
+                } else {
+                    fs::copy(&src_path, &dst_path).unwrap();
+                }
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("talon_ro_delayed_shm_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Build a valid index in a sibling staging directory outside `data_dir`, then copy all
+        // files EXCEPT `state.shm` into `data_dir/delayed`, simulating a build right before
+        // `state.shm` appears.
+        let stage =
+            std::env::temp_dir().join(format!("talon_ro_delayed_stage_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&stage);
+        let eng = TalonEngine::create_empty(&stage, IndexSchema::default()).unwrap();
+        eng.upsert(eng.mapper().parse_docs(br#"[{"id":5,"title":"beacon"}]"#).unwrap()).unwrap();
+        drop(eng);
+
+        let delayed = dir.join("delayed");
+        copy_dir_without_shm(&stage, &delayed);
+
+        // Start `--read-only-live` while `delayed/manifest.json` exists without `state.shm`.
+        let reader = IndexRegistry::open(
+            dir.clone(),
+            false,
+            true,
+            Vec::new(),
+            None,
+            SlowLog::new(None, false),
+        )
+        .unwrap();
+        assert_eq!(
+            http_call(&reader, "GET", "/indexes", "", b""),
+            ("200".into(), serde_json::json!([]))
+        );
+        assert_eq!(
+            http_call(&reader, "GET", "/health", "", b"").1["indexes"],
+            serde_json::json!([])
+        );
+
+        // Now place `state.shm` inside `delayed/` WITHOUT modifying `data_dir` itself or sending
+        // any targeted `/indexes/delayed/...` request.
+        fs::copy(stage.join("state.shm"), delayed.join("state.shm")).unwrap();
+
+        // The next `GET /indexes` and `GET /health` immediately discover `delayed`!
+        assert_eq!(
+            http_call(&reader, "GET", "/indexes", "", b""),
+            ("200".into(), serde_json::json!(["delayed"]))
+        );
+        assert_eq!(
+            http_call(&reader, "GET", "/health", "", b"").1["indexes"],
+            serde_json::json!(["delayed"])
+        );
+        assert_eq!(
+            http_call(&reader, "POST", "/indexes/delayed/search", "", br#"{"q":"beacon"}"#).1
+                ["hits"][0]["id"],
+            5
+        );
+
+        drop(reader);
+        let _ = fs::remove_dir_all(&stage);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn create_index_rejects_case_variants_of_reserved_targets_and_configured_names() {
+        let dir =
+            std::env::temp_dir().join(format!("talon_alias_case_target_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let open = || {
+            IndexRegistry::open(
+                dir.clone(),
+                false,
+                false,
+                Vec::new(),
+                None,
+                SlowLog::new(None, false),
+            )
+            .unwrap()
+        };
+        let mut reg = open();
+        reg.configured_names = vec!["catalog".to_owned()];
+
+        // 1. Absent persisted alias target: `live -> products` persisted while `products` is gone.
+        assert_eq!(http_call(&reg, "POST", "/indexes/products", "", b"{}").0, "201");
+        assert_eq!(
+            http_call(&reg, "PUT", "/aliases/live", "", br#"{"index":"products"}"#).0,
+            "200"
+        );
+        drop(reg);
+        fs::remove_dir_all(dir.join("products")).unwrap();
+
+        let mut reg = open();
+        reg.configured_names = vec!["catalog".to_owned()];
+        let (st, v) = http_call(&reg, "POST", "/indexes/PRODUCTS", "", b"{}");
+        assert_eq!((st.as_str(), v["code"].as_str()), ("409", Some("index_exists")));
+        assert!(!dir.join("PRODUCTS").exists());
+        // Exact spelling `products` is allowed and immediately restores `live -> products`.
+        assert_eq!(http_call(&reg, "POST", "/indexes/products", "", b"{}").0, "201");
+        assert_eq!(
+            http_call(
+                &reg,
+                "POST",
+                "/indexes/live/documents",
+                "",
+                br#"[{"id":1,"title":"restored"}]"#,
+            )
+            .0,
+            "200"
+        );
+        assert_eq!(
+            http_call(&reg, "POST", "/indexes/live/search", "", br#"{"q":"restored"}"#).1["hits"]
+                [0]["id"],
+            1
+        );
+
+        // 2. Deleted configured physical index: `catalog` configured & deleted; `CATALOG` is
+        // rejected with 409, while exact spelling `catalog` is allowed.
+        assert_eq!(http_call(&reg, "POST", "/indexes/catalog", "", b"{}").0, "201");
+        assert_eq!(http_call(&reg, "DELETE", "/indexes/catalog", "", b"").0, "200");
+        let (st, v) = http_call(&reg, "POST", "/indexes/CATALOG", "", b"{}");
+        assert_eq!((st.as_str(), v["code"].as_str()), ("409", Some("index_exists")));
+        assert!(!dir.join("CATALOG").exists());
+        assert_eq!(http_call(&reg, "POST", "/indexes/catalog", "", b"{}").0, "201");
+
+        drop(reg);
         let _ = fs::remove_dir_all(&dir);
     }
 }

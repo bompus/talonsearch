@@ -216,6 +216,7 @@ fn main() {
         slow_words,
         managed: Vec::new(),
         configured_names: Vec::new(),
+        writer_lock: None,
         until_open: Vec::new(),
     });
     if let Err(e) = served {

@@ -87,27 +87,32 @@ final class TalonHttpClient
         return $this->requestJson('DELETE', '/indexes/' . rawurlencode($name));
     }
 
-    /** @return array<string, string> */
+    /**
+     * Note: PHP coerces integer-like JSON object keys (such as `"0"`) to `int` array keys.
+     * Pass keys straight through to `setAlias()` or `deleteAlias()`, which accept `int|string`.
+     *
+     * @return array<int|string, string>
+     */
     public function listAliases(): array
     {
-        /** @var array<string, string> */
+        /** @var array<int|string, string> */
         return $this->requestJson('GET', '/aliases')['aliases'] ?? [];
     }
 
     /** @return array<string, mixed> */
-    public function setAlias(string $alias, string $index): array
+    public function setAlias(int|string $alias, string $index): array
     {
         return $this->requestJson(
             'PUT',
-            '/aliases/' . rawurlencode($alias),
+            '/aliases/' . rawurlencode((string) $alias),
             json_encode(['index' => $index], JSON_THROW_ON_ERROR),
         );
     }
 
     /** @return array<string, mixed> */
-    public function deleteAlias(string $alias): array
+    public function deleteAlias(int|string $alias): array
     {
-        return $this->requestJson('DELETE', '/aliases/' . rawurlencode($alias));
+        return $this->requestJson('DELETE', '/aliases/' . rawurlencode((string) $alias));
     }
 
     /** @return array<string, mixed> */

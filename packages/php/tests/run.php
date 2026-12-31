@@ -918,6 +918,23 @@ PHP);
     assertTrue($http->stats('articles_v2')['documents'] === 2 && $http->getDoc('articles', 100) === null, 'sync landed on v2 only');
     assertTrue(($http->deleteAlias('live')['ok'] ?? false) === true, 'deleteAlias');
     assertTrue($http->listAliases() === [], 'listAliases empty after delete');
+
+    // Numeric alias names ("0") are coerced to int keys by PHP's json_decode; strict_types=1
+    // callers must be able to pass returned keys directly back to setAlias and deleteAlias.
+    assertTrue(
+        $http->setAlias('0', 'articles') === ['ok' => true, 'alias' => '0', 'index' => 'articles', 'previous' => null],
+        'setAlias numeric key 0',
+    );
+    $numericAliases = $http->listAliases();
+    assertTrue($numericAliases === [0 => 'articles'], 'listAliases numeric key 0');
+    foreach ($numericAliases as $aliasKey => $targetIndex) {
+        assertTrue($targetIndex === 'articles', 'numeric alias target');
+        $repointed = $http->setAlias($aliasKey, 'articles_v2');
+        assertTrue($repointed['alias'] === '0' && $repointed['index'] === 'articles_v2', 'setAlias via int key');
+        assertTrue(($http->deleteAlias($aliasKey)['ok'] ?? false) === true, 'deleteAlias via int key');
+    }
+    assertTrue($http->listAliases() === [], 'listAliases empty after deleting numeric alias');
+
     $http->deleteIndex('articles_v2');
 
     $http->deleteIndex('articles');

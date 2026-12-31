@@ -723,6 +723,14 @@ fn made_before(root_dir: &Path) -> std::io::Error {
     std::io::Error::new(ErrorKind::InvalidData, why)
 }
 
+/// Short-lived exclusive coordination lock serializing alias updates against fresh physical index
+/// claims (`claim_new`) and CLI `swap_in` installs inside `data_dir`.
+pub fn lock_alias_coord(data_dir: &Path) -> std::io::Result<File> {
+    let lock = own_file::open_or_create(&data_dir.join(".aliases-coord.lock"))?;
+    lock.lock()?;
+    Ok(lock)
+}
+
 /// Fails with `AlreadyExists` when `root_dir`'s directory name collides (case-insensitively in
 /// ASCII) with a persisted alias in `<parent>/aliases.json`.
 fn refuse_alias_collision(root_dir: &Path) -> std::io::Result<()> {
@@ -811,6 +819,14 @@ impl TalonEngine {
     fn claim_new(root_dir: &Path) -> std::io::Result<File> {
         // Also before the directory is made, which would be in the way of the index set aside
         // or shadow a persisted alias in `<parent>/aliases.json`.
+        let coord_lock = std::path::absolute(root_dir)
+            .ok()
+            .and_then(|abs| abs.parent().map(Path::to_path_buf))
+            .filter(|parent| {
+                parent.join("aliases.lock").exists() || parent.join("aliases.json").exists()
+            })
+            .map(|parent| lock_alias_coord(&parent))
+            .transpose()?;
         refuse_alias_collision(root_dir)?;
         refuse_set_aside(root_dir)?;
         fs::create_dir_all(root_dir)?;
@@ -826,6 +842,8 @@ impl TalonEngine {
         }
         refuse_alias_collision(root_dir)?;
         refuse_set_aside(root_dir)?;
+        // `writer.lock` is now held on disk so concurrent alias writes observe the reservation.
+        drop(coord_lock);
         // What is left of a deleted index. Its segments hold texts of its documents, and a frozen copy can
         // share their files, so none may be written to. By its state, readers of the old index would take
         // the new one for theirs.

@@ -154,31 +154,37 @@ pub(crate) fn dispatch(
     // All of them, or no answer: one that left out an index would look like a whole one.
     let hint_refs: Vec<&str> = names.iter().map(String::as_str).collect();
     reg.refresh_read_only_live(&hint_refs);
-    let cat = reg.catalog.load();
-    let mut guards = Vec::with_capacity(names.len());
-    let mut seen_targets: FxHashMap<&str, &str> = FxHashMap::default();
-    for name in &names {
-        let resolved = cat.resolve_name(name);
-        let Some(index) = cat.indexes.get(resolved) else {
-            return reg.write_missing(out, resolved, "");
-        };
-        if index.is_filling() {
-            let msg = format!(
-                "index '{resolved}' has not been filled from its database yet; try again later"
-            );
-            write_json_err(out, "index_filling", &msg);
-            return ("503 Service Unavailable", None);
-        }
-        if let Some(prev) = seen_targets.insert(resolved, name.as_str()) {
-            if prev != name.as_str() {
-                let msg =
-                    format!("indexes '{prev}' and '{name}' both resolve to index '{resolved}'");
-                write_json_err(out, "invalid_query", &msg);
-                return refuse(reg);
+    let guards: Vec<(&str, InFlight)> = 'resolve: loop {
+        let cat = reg.catalog.load();
+        let mut guards = Vec::with_capacity(names.len());
+        let mut seen_targets: FxHashMap<&str, &str> = FxHashMap::default();
+        for name in &names {
+            let resolved = cat.resolve_name(name);
+            let Some(index) = cat.indexes.get(resolved) else {
+                return reg.write_missing(out, resolved, "");
+            };
+            if index.is_filling() {
+                let msg = format!(
+                    "index '{resolved}' has not been filled from its database yet; try again later"
+                );
+                write_json_err(out, "index_filling", &msg);
+                return ("503 Service Unavailable", None);
             }
+            if let Some(prev) = seen_targets.insert(resolved, name.as_str()) {
+                if prev != name.as_str() {
+                    let msg =
+                        format!("indexes '{prev}' and '{name}' both resolve to index '{resolved}'");
+                    write_json_err(out, "invalid_query", &msg);
+                    return refuse(reg);
+                }
+            }
+            let Some(guard) = InFlight::try_enter(Arc::clone(index)) else {
+                continue 'resolve;
+            };
+            guards.push((name.as_str(), guard));
         }
-        guards.push((name.as_str(), InFlight::enter(Arc::clone(index))));
-    }
+        break guards;
+    };
     let found: Vec<_> = guards.iter().map(|(name, guard)| (*name, &*guard.engine)).collect();
     let answered = SeveralIndexes::new(found).and_then(|indexes| {
         let mapper = &mapper_for(indexes.mapper(), js_numbers);
