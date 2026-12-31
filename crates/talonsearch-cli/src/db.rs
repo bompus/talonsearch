@@ -2285,5 +2285,33 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(json_err.contains("only supports `exists` on JSON columns"), "{json_err}");
+
+        // Incompatible document ID column type (e.g. VARCHAR PK for a numeric ID index) is
+        // rejected on BOTH an empty table and a populated table whose SQL WHERE pushdown prunes
+        // every row.
+        let text_id_cols = [
+            Column { name: "id".into(), kind: ColumnKind::Text },
+            Column { name: "title".into(), kind: ColumnKind::Text },
+            Column { name: "published".into(), kind: ColumnKind::Bool },
+        ];
+        let pred = RowPredicate::from_json(&json!({"published": true})).unwrap();
+        let id_reader = RowReader::for_index_with_where(&mapper, None, Some(pred.clone()));
+        let empty_id_err =
+            validate_empty_table_columns(&id_reader, "table items", &text_id_cols, false)
+                .unwrap_err()
+                .to_string();
+        assert!(empty_id_err.contains("is not a number"), "{empty_id_err}");
+        let pruned_id_err = build_select_sql_for_columns(
+            &id_reader,
+            "table items",
+            &text_id_cols,
+            "\"public\".\"items\"",
+            Some(&pred),
+            Dialect::Postgres,
+            Some(5),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(pruned_id_err.contains("is not a number"), "{pruned_id_err}");
     }
 }
