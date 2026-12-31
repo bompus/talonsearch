@@ -218,7 +218,14 @@ impl Drop for TempDir {
 pub(crate) enum BundleSource<'a> {
     Checked(&'a Checked),
     Bytes(&'static str, Vec<u8>),
-    File(&'static str, fs::File),
+    /// An on-disk file. When `remove_after_stream` is `Some(path)`, the file belongs to a private
+    /// temporary build directory and is unlinked immediately after its handle is dropped and its
+    /// streamed bytes pass verification so its disk space does not coexist with the full output.
+    File {
+        name: &'static str,
+        file: fs::File,
+        remove_after_stream: Option<PathBuf>,
+    },
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -274,7 +281,7 @@ fn write_bundle_sources(
                 (file.name(), len, crc32)
             }
             BundleSource::Bytes(name, bytes) => (*name, bytes.len() as u64, crc32fast::hash(bytes)),
-            BundleSource::File(name, file) => {
+            BundleSource::File { name, file, .. } => {
                 if scan_buf.is_empty() {
                     scan_buf.resize(STREAM_BUF_BYTES, 0);
                 }
@@ -331,10 +338,13 @@ fn write_bundle_sources(
             BundleSource::Bytes(_, bytes) => {
                 out.write_all(&bytes)?;
             }
-            BundleSource::File(name, mut file) => {
+            BundleSource::File { name, mut file, remove_after_stream } => {
                 file.rewind()?;
                 let mut hw = HashingWriter::new(out);
-                let copied = io::copy(&mut file.take(entry.len.saturating_add(1)), &mut hw)?;
+                let copied = {
+                    let mut limited = file.take(entry.len.saturating_add(1));
+                    io::copy(&mut limited, &mut hw)?
+                };
                 if copied != entry.len
                     || hw.written != entry.len
                     || hw.hasher.finalize() != entry.crc32
@@ -342,6 +352,9 @@ fn write_bundle_sources(
                     return Err(invalid_data(format!(
                         "bundle source file `{name}` changed while writing bundle"
                     )));
+                }
+                if let Some(path) = remove_after_stream {
+                    let _ = fs::remove_file(path);
                 }
             }
         }
@@ -360,16 +373,24 @@ fn write_segment_dir(
     id_key: Option<IdKey>,
     seg_dir: &Path,
     documents: usize,
+    unlink_consumed: bool,
     out: &mut impl Write,
 ) -> io::Result<BundleStats> {
     let mut sources = Vec::with_capacity(SEGMENT_FILES.len());
     for &name in SEGMENT_FILES {
+        let path = seg_dir.join(name);
         if name == "sums.bin" {
+            if unlink_consumed {
+                let _ = fs::remove_file(&path);
+            }
             continue;
         }
-        let path = seg_dir.join(name);
         match fs::File::open(&path) {
-            Ok(file) => sources.push(BundleSource::File(name, file)),
+            Ok(file) => sources.push(BundleSource::File {
+                name,
+                file,
+                remove_after_stream: unlink_consumed.then_some(path),
+            }),
             Err(e) if e.kind() == ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }
@@ -407,7 +428,7 @@ fn write_single_segment_bundle(
         )?;
     }
     drop(docs);
-    write_segment_dir(schema, id_key, &seg_dir, doc_count, out)
+    write_segment_dir(schema, id_key, &seg_dir, doc_count, true, out)
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -868,11 +889,14 @@ mod tests {
         ];
         build_segment_from_docs(&docs, &seg_dir, &schema, 1).unwrap();
 
-        // Clean streaming write produces a valid bundle that opens and searches cleanly.
+        // Clean streaming write produces a valid bundle that opens and searches cleanly, and
+        // leaves source files intact when `unlink_consumed` is false.
         let mut clean = Vec::new();
-        let stats = write_segment_dir(&schema, None, &seg_dir, docs.len(), &mut clean).unwrap();
+        let stats =
+            write_segment_dir(&schema, None, &seg_dir, docs.len(), false, &mut clean).unwrap();
         assert_eq!(stats.documents, 2);
         assert_eq!(stats.bytes as usize, clean.len());
+        assert!(seg_dir.join("postings.bin").exists());
         let opened = TalonEngine::from_bundle(clean).unwrap();
         assert_eq!(opened.search_parsed("kettle", 10).unwrap().hits[0].id, 1);
 
@@ -892,7 +916,8 @@ mod tests {
                 f.write_all(&[orig[0] ^ 0x01]).unwrap();
             }),
         };
-        let err = write_segment_dir(&schema, None, &seg_dir, docs.len(), &mut w).unwrap_err();
+        let err =
+            write_segment_dir(&schema, None, &seg_dir, docs.len(), false, &mut w).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidData, "{err}");
         fs::write(&postings_path, &orig_postings).unwrap();
 
@@ -907,7 +932,8 @@ mod tests {
                 f.set_len(new_len).unwrap();
             }),
         };
-        let err = write_segment_dir(&schema, None, &seg_dir, docs.len(), &mut w).unwrap_err();
+        let err =
+            write_segment_dir(&schema, None, &seg_dir, docs.len(), false, &mut w).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidData, "{err}");
         fs::write(&postings_path, &orig_postings).unwrap();
 
@@ -921,7 +947,8 @@ mod tests {
                 f.write_all(&[0xaa]).unwrap();
             }),
         };
-        let err = write_segment_dir(&schema, None, &seg_dir, docs.len(), &mut w).unwrap_err();
+        let err =
+            write_segment_dir(&schema, None, &seg_dir, docs.len(), false, &mut w).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidData, "{err}");
 
         // 4. Fast-path mmap mutation between Pass 1 and Pass 2 -> damaged error.
@@ -948,6 +975,83 @@ mod tests {
         let err = fast_eng.write_bundle(&mut w).unwrap_err();
         assert!(crate::is_damaged(&err), "expected damaged error, got: {err}");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streaming_private_temp_segment_unlinks_files_progressively() {
+        struct UnlinkObserver {
+            buf: Vec<u8>,
+            first_file: std::path::PathBuf,
+            saw_first_present_during_write: bool,
+            saw_first_unlinked_during_write: bool,
+        }
+
+        impl Write for UnlinkObserver {
+            fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+                self.buf.extend_from_slice(data);
+                if self.first_file.exists() {
+                    self.saw_first_present_during_write = true;
+                } else {
+                    self.saw_first_unlinked_during_write = true;
+                }
+                Ok(data.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let dir = std::env::temp_dir()
+            .join(format!("talon_bundle_progressive_unlink_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let seg_dir = dir.join("seg");
+        let schema = IndexSchema::default();
+        let docs = vec![
+            DocInput {
+                id: 1,
+                title: "Progressive cleanup kettle".into(),
+                body: "Unlink private temp files as soon as each file is streamed".into(),
+                ..DocInput::default()
+            },
+            DocInput {
+                id: 2,
+                title: "Camp stove".into(),
+                body: "Reclaim disk space before output finishes".into(),
+                ..DocInput::default()
+            },
+        ];
+        build_segment_from_docs(&docs, &seg_dir, &schema, 1).unwrap();
+        assert!(seg_dir.join("postings.bin").exists());
+        assert!(seg_dir.join("sums.bin").exists());
+
+        let mut observer = UnlinkObserver {
+            buf: Vec::new(),
+            first_file: seg_dir.join("postings.bin"),
+            saw_first_present_during_write: false,
+            saw_first_unlinked_during_write: false,
+        };
+        let stats =
+            write_segment_dir(&schema, None, &seg_dir, docs.len(), true, &mut observer).unwrap();
+        assert_eq!(stats.documents, 2);
+        assert_eq!(stats.bytes as usize, observer.buf.len());
+        assert!(
+            observer.saw_first_present_during_write,
+            "expected postings.bin to exist while header/early payload was written"
+        );
+        assert!(
+            observer.saw_first_unlinked_during_write,
+            "expected postings.bin to be unlinked before later segment files finished streaming"
+        );
+        assert_eq!(
+            fs::read_dir(&seg_dir).unwrap().count(),
+            0,
+            "every private temp segment file (including sums.bin) should be unlinked once streamed"
+        );
+
+        let opened = TalonEngine::from_bundle(observer.buf).unwrap();
+        assert_eq!(opened.search_parsed("kettle", 10).unwrap().hits[0].id, 1);
         let _ = fs::remove_dir_all(&dir);
     }
 
