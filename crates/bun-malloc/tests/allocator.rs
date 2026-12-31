@@ -1145,6 +1145,10 @@ mod system {
     #[test]
     #[cfg(target_os = "linux")]
     fn the_scavenger_does_that_for_a_parked_thread() {
+        // With the default epoch interval, buffered pages are kept for 256 epochs
+        // (about 26s of scavenger sweeps), which straddles the deadline below under
+        // load; with no minimum interval every sweep ends an epoch.
+        Opt::PurgeHolesMinInterval.set(0);
         with_heap(None, |heap| {
             let freed = leave_holes(heap);
             let start = std::time::Instant::now();

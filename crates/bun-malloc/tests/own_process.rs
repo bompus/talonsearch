@@ -218,13 +218,22 @@ fn what_is_freed_in_the_swept_pages_of_a_sleeping_thread_is_given_back() {
 #[test]
 fn what_is_freed_in_a_swept_orphan_is_given_back() {
     in_own_process(|| {
+        // As in the sleeping-thread test: with the default epoch interval the first
+        // sweep keeps age-0 orphans, and only a later epoch punches them.
+        Opt::PurgeHolesMinInterval.set(0);
         let mut blocks = allocate(256, 16 * KIB);
         for offset in [16 * KIB, 32 * KIB, 48 * KIB] {
             let freed = one_of_each_slab(&mut blocks, offset);
             on_another_thread(|| free(&freed));
             assert_eq!(count_resident(&freed), 64);
-            mi_on_thread_idle();
-            assert!(is_given_back_soon(&freed));
+            // The scavenger sweeps only parked threads, and this thread is running, so
+            // drive the sweeps (and epochs) from here until the orphans are punched.
+            let start = std::time::Instant::now();
+            while count_resident(&freed) > 0 && start.elapsed() < Duration::from_secs(30) {
+                mi_on_thread_idle();
+                thread::sleep(Duration::from_millis(1));
+            }
+            assert_eq!(count_resident(&freed), 0);
         }
     });
 }
