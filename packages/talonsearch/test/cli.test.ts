@@ -1399,3 +1399,20 @@ test("second serve with disjoint config fails on writer lock without mutating da
     await new Promise((r) => p1.once("exit", r));
   }
 });
+
+test("serve with an index named aliases-coord starts cleanly without lock deadlock", async () => {
+  const dir = project("aliases-coord-serve", {
+    http: "127.0.0.1:0",
+    indexes: { "aliases-coord": {} },
+  });
+  const p = spawn(BIN, ["serve"], { cwd: dir, stdio: ["ignore", "pipe", "pipe"] });
+  try {
+    const addr = await addressOf(p);
+    const res = await fetch(`http://${addr}/indexes`);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual(["aliases-coord"]);
+  } finally {
+    p.kill("SIGKILL");
+    await new Promise((r) => p.once("exit", r));
+  }
+});

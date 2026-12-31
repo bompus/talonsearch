@@ -724,24 +724,19 @@ fn made_before(root_dir: &Path) -> std::io::Error {
 }
 
 /// Short-lived exclusive coordination lock serializing alias updates against fresh physical index
-/// claims (`claim_new`) and CLI `swap_in` installs inside `data_dir`.
+/// claims (`claim_new`) and CLI `swap_in` installs inside `data_dir`. Named without a leading dot
+/// so it can never collide with CLI per-index locks (`.<name>.lock`).
 pub fn lock_alias_coord(data_dir: &Path) -> std::io::Result<File> {
-    let lock = own_file::open_or_create(&data_dir.join(".aliases-coord.lock"))?;
+    let lock = own_file::open_or_create(&data_dir.join("aliases.coord.lock"))?;
     lock.lock()?;
     Ok(lock)
 }
 
-/// Fails with `AlreadyExists` when `root_dir`'s directory name collides (case-insensitively in
-/// ASCII) with a persisted alias in `<parent>/aliases.json`.
-fn refuse_alias_collision(root_dir: &Path) -> std::io::Result<()> {
-    let abs = std::path::absolute(root_dir)?;
-    let Some(name) = abs.file_name().and_then(|s| s.to_str()) else {
-        return Ok(());
-    };
-    let Some(parent) = abs.parent() else {
-        return Ok(());
-    };
-    let aliases_path = parent.join("aliases.json");
+/// Fails with `AlreadyExists` when `name` either collides (case-insensitively in ASCII) with a
+/// persisted alias key in `<data_dir>/aliases.json`, OR matches a persisted alias target with
+/// different ASCII casing (exact target spelling is allowed so an absent target can be recovered).
+pub fn check_persisted_alias_name(data_dir: &Path, name: &str) -> std::io::Result<()> {
+    let aliases_path = data_dir.join("aliases.json");
     let raw = match own_file::read_regular(&aliases_path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
@@ -753,19 +748,45 @@ fn refuse_alias_collision(root_dir: &Path) -> std::io::Result<()> {
             format!("invalid '{}': {e}", aliases_path.display()),
         )
     })?;
-    for (alias, target) in obj {
+    for (alias, target) in &obj {
         if alias.eq_ignore_ascii_case(name) {
             let target_str = target.as_str().unwrap_or("<invalid>");
             return Err(std::io::Error::new(
                 ErrorKind::AlreadyExists,
                 format!(
-                    "index name '{name}' is reserved by alias '{alias}' -> '{target_str}' in '{}'; delete the alias or choose another directory",
+                    "index '{name}' collides with persisted alias '{alias}' -> '{target_str}' in '{}'; delete the alias (`DELETE /aliases/{alias}`) or rename the index",
                     aliases_path.display()
                 ),
             ));
         }
     }
+    for (alias, target) in &obj {
+        if let Some(target_str) = target.as_str() {
+            if target_str.eq_ignore_ascii_case(name) && target_str != name {
+                return Err(std::io::Error::new(
+                    ErrorKind::AlreadyExists,
+                    format!(
+                        "index '{name}' collides with persisted alias target '{target_str}' (referenced by alias '{alias}') in '{}' with different casing; use '{target_str}' or update the alias",
+                        aliases_path.display()
+                    ),
+                ));
+            }
+        }
+    }
     Ok(())
+}
+
+/// Fails with `AlreadyExists` when `root_dir`'s directory name collides with a persisted alias
+/// or case-variant alias target in `<parent>/aliases.json`.
+fn refuse_alias_collision(root_dir: &Path) -> std::io::Result<()> {
+    let abs = std::path::absolute(root_dir)?;
+    let Some(name) = abs.file_name().and_then(|s| s.to_str()) else {
+        return Ok(());
+    };
+    let Some(parent) = abs.parent() else {
+        return Ok(());
+    };
+    check_persisted_alias_name(parent, name)
 }
 
 /// Fails when a new index in `root_dir` would hide the one that a stopped rebuild or restore has

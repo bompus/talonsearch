@@ -424,21 +424,11 @@ fn open_read_only_served(path: &Path) -> std::io::Result<Arc<Served>> {
 }
 
 /// Fails with `AlreadyExists` if `name` collides (case-insensitively in ASCII) with a persisted
-/// alias in `data_dir/aliases.json`. Used by CLI entry points (`talonsearch serve`, `import`,
-/// `sync`, `restore`) before creating or installing a physical index directory so a configured
-/// physical index can never silently take over a persisted alias.
+/// alias key or differently-cased alias target in `data_dir/aliases.json`. Used by CLI entry
+/// points (`talonsearch serve`, `import`, `sync`, `restore`, `recover`) before creating or
+/// installing a physical index directory.
 pub fn check_alias_collision(data_dir: &Path, name: &str) -> std::io::Result<()> {
-    let aliases = read_raw_aliases(data_dir)?;
-    if let Some((alias, target)) = find_alias_ci(&aliases, name) {
-        return Err(std::io::Error::new(
-            ErrorKind::AlreadyExists,
-            format!(
-                "index '{name}' collides with persisted alias '{alias}' -> '{target}' in '{}'; delete the alias (`DELETE /aliases/{alias}`) or rename the index",
-                data_dir.join(ALIASES_FILE).display()
-            ),
-        ));
-    }
-    Ok(())
+    talonsearch_core::check_persisted_alias_name(data_dir, name)
 }
 
 /// Reads the raw JSON object stored in `<data_dir>/aliases.json` (or empty map when missing).
@@ -763,6 +753,7 @@ impl IndexRegistry {
         slow: SlowLog,
         held_writer_lock: Option<Arc<fs::File>>,
     ) -> std::io::Result<Self> {
+        const MAX_STARTUP_ATTEMPTS: usize = 3;
         fs::create_dir_all(&data_dir)?;
         let writer_lock = if read_only_live {
             None
@@ -771,82 +762,113 @@ impl IndexRegistry {
         } else {
             Some(Arc::new(acquire_writer_lock(&data_dir)?))
         };
-        let stamp_before = read_only_live.then(|| LiveStamp::read(&data_dir));
-        let mut map: FxHashMap<String, Arc<Served>> = FxHashMap::default();
-        let mut damaged = FxHashMap::default();
-        let mut outdated = BTreeMap::new();
-        let mut unavailable = FxHashMap::default();
-        let mut pending_dirs = FxHashMap::default();
-        for m in &managed {
-            let is_twice = Served::managed(m).map_or_else(
-                || outdated.insert(m.name.clone(), Outdated::Upgrading).is_some(),
-                |served| map.insert(m.name.clone(), served).is_some(),
-            );
-            if !is_valid_index_name(&m.name) || is_twice {
-                return Err(std::io::Error::new(
-                    ErrorKind::InvalidInput,
-                    format!("index name '{}' is invalid or used twice", m.name),
-                ));
-            }
-        }
-        for entry in fs::read_dir(&data_dir)? {
-            let entry = entry?;
-            let path = entry.path();
-            if path.is_dir() {
-                let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-                    continue;
-                };
-                if !is_valid_index_name(name) {
-                    continue;
-                }
-                if !path.join("manifest.json").exists() {
-                    if read_only_live {
-                        pending_dirs.insert(name.to_owned(), RetryDirStamp::of(&path));
+        let max_attempts = if read_only_live { MAX_STARTUP_ATTEMPTS } else { 1 };
+        let (map, damaged, outdated, unavailable, pending_dirs, aliases, live_stamp) = {
+            let mut attempt = 0;
+            loop {
+                attempt += 1;
+                let stamp_before = read_only_live.then(|| LiveStamp::read(&data_dir));
+                let mut map: FxHashMap<String, Arc<Served>> = FxHashMap::default();
+                let mut damaged = FxHashMap::default();
+                let mut outdated = BTreeMap::new();
+                let mut unavailable = FxHashMap::default();
+                let mut pending_dirs = FxHashMap::default();
+                for m in &managed {
+                    let is_twice = Served::managed(m).map_or_else(
+                        || outdated.insert(m.name.clone(), Outdated::Upgrading).is_some(),
+                        |served| map.insert(m.name.clone(), served).is_some(),
+                    );
+                    if !is_valid_index_name(&m.name) || is_twice {
+                        return Err(std::io::Error::new(
+                            ErrorKind::InvalidInput,
+                            format!("index name '{}' is invalid or used twice", m.name),
+                        ));
                     }
-                    continue;
                 }
-                let is_known = map.contains_key(name) || outdated.contains_key(name);
-                if is_known {
-                    continue;
-                }
-                if TalonEngine::is_outdated(&path).unwrap_or(false) {
-                    let why = if read_only_live {
-                        talonsearch_core::log!(
-                            "talonsearchd: index '{name}' was made by an earlier version, and this server only reads. The program that writes it has to build it again, or `talonsearch upgrade {}`; it can be searched here after that",
-                            talonsearch_core::quoted(&path)
-                        );
-                        Outdated::WaitsForWriter
-                    } else {
-                        Outdated::Upgrading
-                    };
-                    outdated.insert(name.to_owned(), why);
-                    continue;
-                }
-                let res = if read_only_live {
-                    open_read_only_served(&path)
-                } else {
-                    TalonEngine::open(&path).map(|eng| Served::new(Arc::new(eng)))
-                };
-                match res {
-                    Ok(served) => {
-                        map.insert(name.to_owned(), served);
-                    }
-                    Err(e) => {
-                        talonsearch_core::log!("talonsearchd: skipping index '{name}': {e}");
-                        if is_damaged(&e) {
-                            damaged.insert(name.to_owned(), e.to_string());
+                for entry in fs::read_dir(&data_dir)? {
+                    let entry = entry?;
+                    let path = entry.path();
+                    if path.is_dir() {
+                        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                            continue;
+                        };
+                        if !is_valid_index_name(name) {
+                            continue;
+                        }
+                        if !path.join("manifest.json").exists() {
+                            if read_only_live {
+                                pending_dirs.insert(name.to_owned(), RetryDirStamp::of(&path));
+                            }
+                            continue;
+                        }
+                        let is_known = map.contains_key(name) || outdated.contains_key(name);
+                        if is_known {
+                            continue;
+                        }
+                        if TalonEngine::is_outdated(&path).unwrap_or(false) {
+                            let why = if read_only_live {
+                                talonsearch_core::log!(
+                                    "talonsearchd: index '{name}' was made by an earlier version, and this server only reads. The program that writes it has to build it again, or `talonsearch upgrade {}`; it can be searched here after that",
+                                    talonsearch_core::quoted(&path)
+                                );
+                                Outdated::WaitsForWriter
+                            } else {
+                                Outdated::Upgrading
+                            };
+                            outdated.insert(name.to_owned(), why);
+                            if read_only_live {
+                                pending_dirs.insert(name.to_owned(), RetryDirStamp::of(&path));
+                            }
+                            continue;
+                        }
+                        let res = if read_only_live {
+                            open_read_only_served(&path)
                         } else {
-                            unavailable.insert(name.to_owned(), e.to_string());
-                        }
-                        if read_only_live {
-                            pending_dirs.insert(name.to_owned(), RetryDirStamp::of(&path));
+                            TalonEngine::open(&path).map(|eng| Served::new(Arc::new(eng)))
+                        };
+                        match res {
+                            Ok(served) => {
+                                map.insert(name.to_owned(), served);
+                            }
+                            Err(e) => {
+                                talonsearch_core::log!(
+                                    "talonsearchd: skipping index '{name}': {e}"
+                                );
+                                if is_damaged(&e) {
+                                    damaged.insert(name.to_owned(), e.to_string());
+                                } else {
+                                    unavailable.insert(name.to_owned(), e.to_string());
+                                }
+                                if read_only_live {
+                                    pending_dirs.insert(name.to_owned(), RetryDirStamp::of(&path));
+                                }
+                            }
                         }
                     }
                 }
+                match load_aliases(&data_dir, &map, &damaged, &outdated, &unavailable, true) {
+                    Ok(aliases) => {
+                        let live_stamp =
+                            stamp_before.filter(|before| *before == LiveStamp::read(&data_dir));
+                        break (
+                            map,
+                            damaged,
+                            outdated,
+                            unavailable,
+                            pending_dirs,
+                            aliases,
+                            live_stamp,
+                        );
+                    }
+                    Err(e)
+                        if read_only_live
+                            && e.kind() == ErrorKind::AlreadyExists
+                            && attempt < max_attempts
+                            && stamp_before.as_ref() != Some(&LiveStamp::read(&data_dir)) => {}
+                    Err(e) => return Err(e),
+                }
             }
-        }
-        let aliases = load_aliases(&data_dir, &map, &damaged, &outdated, &unavailable, true)?;
-        let live_stamp = stamp_before.filter(|before| *before == LiveStamp::read(&data_dir));
+        };
         Ok(Self {
             data_dir,
             allow_local_import,
@@ -1162,6 +1184,7 @@ impl IndexRegistry {
                     next_outdated.insert(name.clone(), Outdated::WaitsForWriter);
                     next_damaged.remove(name);
                     next_unavailable.remove(name);
+                    pending.insert(name.clone(), RetryDirStamp::of(&path));
                     continue;
                 }
                 match open_read_only_served(&path) {
@@ -1174,7 +1197,10 @@ impl IndexRegistry {
                     Err(e) => {
                         if next_outdated.contains_key(name) {
                             // Keep reporting `index_outdated` while `bring_in_outdated` waits for
-                            // the writer to finish putting `state.shm` and segment files in place.
+                            // the writer to finish putting `state.shm` and segment files in place,
+                            // and keep stamping the dir so untargeted `/indexes` discovers it once
+                            // upgraded.
+                            pending.insert(name.clone(), RetryDirStamp::of(&path));
                             continue;
                         }
                         if is_damaged(&e) {
@@ -4371,6 +4397,10 @@ fn dispatch_http_with_admitted(
             }
         }
         ("POST", Some("sync"), Some(http_token)) => {
+            let docs = match mapper.parse_docs(body) {
+                Ok(d) => d,
+                Err(e) => return bad_document(json_buf, &e),
+            };
             let Some(core_sync_id) = resolved_sync_id.as_deref() else {
                 write_json_err(
                     json_buf,
@@ -4378,10 +4408,6 @@ fn dispatch_http_with_admitted(
                     &format!("sync session '{http_token}' not found on index '{raw_idx_name}'"),
                 );
                 return ("404 Not Found", None);
-            };
-            let docs = match mapper.parse_docs(body) {
-                Ok(d) => d,
-                Err(e) => return bad_document(json_buf, &e),
             };
             match eng.sync_put(core_sync_id, docs) {
                 Ok(report) => write_sync_report(json_buf, report),
@@ -8545,6 +8571,13 @@ mod tests {
 
         let mut reg = open();
         reg.configured_names = vec!["catalog".to_owned()];
+        // Core `claim_new` also rejects case-variant `PRODUCTS` while allowing exact `products`.
+        let err = TalonEngine::create_empty(&dir.join("PRODUCTS"), IndexSchema::default())
+            .map(|_| ())
+            .expect_err("claim_new must reject case-variant alias target");
+        assert_eq!(err.kind(), ErrorKind::AlreadyExists, "{err}");
+        assert!(!dir.join("PRODUCTS").exists());
+
         let (st, v) = http_call(&reg, "POST", "/indexes/PRODUCTS", "", b"{}");
         assert_eq!((st.as_str(), v["code"].as_str()), ("409", Some("index_exists")));
         assert!(!dir.join("PRODUCTS").exists());
@@ -8577,6 +8610,163 @@ mod tests {
         assert_eq!(http_call(&reg, "POST", "/indexes/catalog", "", b"{}").0, "201");
 
         drop(reg);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_only_live_discovers_outdated_index_after_in_place_upgrade() {
+        let dir =
+            std::env::temp_dir().join(format!("talon_ro_outdated_live_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let reader = IndexRegistry::open(
+            dir.clone(),
+            false,
+            true,
+            Vec::new(),
+            None,
+            SlowLog::new(None, false),
+        )
+        .unwrap();
+        assert_eq!(
+            http_call(&reader, "GET", "/indexes", "", b""),
+            ("200".into(), serde_json::json!([]))
+        );
+
+        // Place a genuinely outdated index (`word_rules: 2` in its segment meta) in `data_dir`
+        // AFTER `reader` started.
+        let legacy = dir.join("legacy");
+        let eng = TalonEngine::create_empty(&legacy, IndexSchema::default()).unwrap();
+        eng.upsert(eng.mapper().parse_docs(br#"[{"id":9,"title":"upgraded"}]"#).unwrap()).unwrap();
+        eng.compact(1).unwrap();
+        drop(eng);
+        for entry in fs::read_dir(&legacy).unwrap() {
+            let seg = entry.unwrap().path();
+            let meta = seg.join("meta.json");
+            if meta.is_file() {
+                let text = fs::read_to_string(&meta).unwrap();
+                let mut val: Value = serde_json::from_str(&text).unwrap();
+                if let Some(obj) = val.as_object_mut() {
+                    if obj.contains_key("word_rules") {
+                        obj.insert("word_rules".to_owned(), serde_json::json!(2));
+                        obj.remove("has_sums");
+                        fs::write(&meta, serde_json::to_vec_pretty(&val).unwrap()).unwrap();
+                        let _ = fs::remove_file(seg.join("sums.bin"));
+                    }
+                }
+            }
+        }
+        assert!(TalonEngine::is_outdated(&legacy).unwrap());
+        assert_eq!(
+            http_call(&reader, "GET", "/indexes", "", b""),
+            ("200".into(), serde_json::json!([]))
+        );
+        assert_eq!(
+            http_call(&reader, "GET", "/health", "", b"").1["outdated"],
+            serde_json::json!(["legacy"])
+        );
+
+        // Upgrade `legacy/` in place via `open_upgraded` WITHOUT modifying `data_dir` itself.
+        let (upgraded, _) = TalonEngine::open_upgraded(&legacy, |_| {}).unwrap();
+        drop(upgraded);
+
+        // Untargeted `GET /indexes` and `GET /health` immediately discover the upgraded index!
+        assert_eq!(
+            http_call(&reader, "GET", "/indexes", "", b""),
+            ("200".into(), serde_json::json!(["legacy"]))
+        );
+        assert_eq!(
+            http_call(&reader, "POST", "/indexes/legacy/search", "", br#"{"q":"upgraded"}"#).1
+                ["hits"][0]["id"],
+            9
+        );
+
+        drop(reader);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_only_live_startup_retries_across_physical_to_alias_cutover() {
+        struct ClearAliasLoadHook;
+        impl Drop for ClearAliasLoadHook {
+            fn drop(&mut self) {
+                ON_ALIAS_LOAD.with(|cell| *cell.borrow_mut() = None);
+            }
+        }
+
+        let dir =
+            std::env::temp_dir().join(format!("talon_ro_startup_cutover_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let open = |ro| {
+            IndexRegistry::open(dir.clone(), false, ro, Vec::new(), None, SlowLog::new(None, false))
+        };
+        let writer = Arc::new(open(false).unwrap());
+        assert_eq!(http_call(&writer, "POST", "/indexes/products", "", b"{}").0, "201");
+        assert_eq!(http_call(&writer, "POST", "/indexes/products_v2", "", b"{}").0, "201");
+        assert_eq!(
+            http_call(
+                &writer,
+                "POST",
+                "/indexes/products/documents",
+                "",
+                br#"[{"id":1,"title":"lamp"}]"#,
+            )
+            .0,
+            "200"
+        );
+        assert_eq!(
+            http_call(
+                &writer,
+                "POST",
+                "/indexes/products_v2/documents",
+                "",
+                br#"[{"id":2,"title":"lamp"}]"#,
+            )
+            .0,
+            "200"
+        );
+
+        // During `--read-only-live` startup, after physical `products/` has been scanned into
+        // `map`, complete a valid cutover: delete physical `products` and publish alias
+        // `products -> products_v2`. Startup must rescan cleanly instead of aborting!
+        let _clear = ClearAliasLoadHook;
+        let w = Arc::clone(&writer);
+        let mut did_cutover = false;
+        ON_ALIAS_LOAD.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new(move |phase| {
+                if phase == AliasLoadPhase::BeforeRead && !did_cutover {
+                    did_cutover = true;
+                    assert_eq!(http_call(&w, "DELETE", "/indexes/products", "", b"").0, "200");
+                    assert_eq!(
+                        http_call(
+                            &w,
+                            "PUT",
+                            "/aliases/products",
+                            "",
+                            br#"{"index":"products_v2"}"#
+                        )
+                        .0,
+                        "200"
+                    );
+                }
+                Ok(())
+            }));
+        });
+        let reader = open(true).expect("startup must retry across valid physical-to-alias cutover");
+        ON_ALIAS_LOAD.with(|cell| *cell.borrow_mut() = None);
+
+        assert_eq!(
+            http_call(&reader, "GET", "/aliases", "", b""),
+            ("200".into(), serde_json::json!({"aliases": {"products": "products_v2"}}))
+        );
+        assert_eq!(
+            http_call(&reader, "POST", "/indexes/products/search", "", br#"{"q":"lamp"}"#).1
+                ["hits"][0]["id"],
+            2
+        );
+
+        drop((reader, writer));
         let _ = fs::remove_dir_all(&dir);
     }
 }

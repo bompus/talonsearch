@@ -953,6 +953,42 @@ mod tests {
         assert!(prev.join("manifest.json").exists());
         assert_eq!(fs::read_to_string(&aliases_path).unwrap(), persisted);
 
+        // 4. Absent persisted alias target: `live -> target_idx` persisted while `target_idx` is
+        // absent. CLI `open`, `rebuild`, and `recover` must reject differently-cased `TARGET_IDX`
+        // while allowing exact spelling `target_idx`!
+        let cfg_case = Config::parse(
+            br#"{"data_dir": "data", "indexes": {"target_idx": {}, "TARGET_IDX": {}, "aliases-coord": {}}}"#,
+            &root,
+        )
+        .unwrap();
+        let exact_t = cfg_case.index("target_idx").unwrap();
+        let upper_t = cfg_case.index("TARGET_IDX").unwrap();
+        let coord_idx = cfg_case.index("aliases-coord").unwrap();
+        fs::write(&aliases_path, r#"{"live":"target_idx"}"#).unwrap();
+
+        let err = cfg_case.open(upper_t).map(|_| ()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{err}");
+        assert!(!cfg_case.dir_of(upper_t).exists());
+        let err = crate::rebuild(&cfg_case, upper_t, false, |_| {
+            panic!("rebuild must reject case-variant alias target");
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists, "{err}");
+        assert!(!cfg_case.dir_of(upper_t).exists());
+        // Exact spelling `target_idx` is allowed to rebuild/create!
+        let written = SyncReport { written: 1, ..SyncReport::default() };
+        crate::rebuild(&cfg_case, exact_t, false, |eng| eng.upsert(vec![doc(10)]).map(|_| written))
+            .unwrap();
+        assert_eq!(cfg_case.open(exact_t).unwrap().sizes().documents, 1);
+
+        // 5. An index named `aliases-coord` must not deadlock `Config::lock` + `lock_alias_coord`
+        // during `open` or `rebuild` even when `aliases.json` exists.
+        crate::rebuild(&cfg_case, coord_idx, false, |eng| {
+            eng.upsert(vec![doc(11)]).map(|_| written)
+        })
+        .unwrap();
+        assert_eq!(cfg_case.open(coord_idx).unwrap().sizes().documents, 1);
+
         fs::remove_dir_all(&root).unwrap();
     }
 
