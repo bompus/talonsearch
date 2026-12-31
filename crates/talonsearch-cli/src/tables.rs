@@ -55,55 +55,25 @@ pub(crate) fn pg_where_id_uniqueness_sql(schema: &str, table: &str, id_col: &str
 
 pub(crate) fn mysql_where_fk_problems_from_rows(
     label: &str,
+    id_col: &str,
     where_cols: &[&str],
     server_version: &str,
     rows: &[db::Row],
 ) -> Vec<String> {
-    let omits_fk_events =
-        talonsearch_mysql_cdc::mysql_version_omits_fk_binlog_events(server_version);
-    let mut seen_cascades = std::collections::BTreeSet::new();
-    let mut problems = Vec::new();
-    for row in rows {
-        let Some(col) = row.first().and_then(|v| v.as_deref()) else { continue };
-        let constraint = row.get(1).and_then(|v| v.as_deref()).unwrap_or("foreign key");
-        let del_rule = row.get(2).and_then(|v| v.as_deref()).unwrap_or("");
-        let upd_rule = row.get(3).and_then(|v| v.as_deref()).unwrap_or("");
-        if omits_fk_events && del_rule.trim().eq_ignore_ascii_case("CASCADE") {
-            if seen_cascades.insert(constraint.to_ascii_lowercase()) {
-                problems.push(
-                    talonsearch_mysql_cdc::unsupported_where_fk_delete_cascade_error(
-                        label, col, constraint,
-                    )
-                    .to_string(),
-                );
-            }
-            continue;
-        }
-        if !where_cols.iter().any(|c| c.eq_ignore_ascii_case(col)) {
-            continue;
-        }
-        let mut actions = Vec::new();
-        if talonsearch_mysql_cdc::is_mutating_fk_rule(del_rule)
-            && (omits_fk_events || !del_rule.trim().eq_ignore_ascii_case("CASCADE"))
-        {
-            actions.push(format!("ON DELETE {del_rule}"));
-        }
-        if talonsearch_mysql_cdc::is_mutating_fk_rule(upd_rule) {
-            actions.push(format!("ON UPDATE {upd_rule}"));
-        }
-        if !actions.is_empty() {
-            problems.push(
-                talonsearch_mysql_cdc::unsupported_where_fk_action_error(
-                    label,
-                    col,
-                    constraint,
-                    &actions.join(" / "),
-                )
-                .to_string(),
-            );
-        }
-    }
-    problems
+    talonsearch_mysql_cdc::mysql_where_fk_problems(
+        label,
+        id_col,
+        where_cols,
+        server_version,
+        rows.iter().map(|row| {
+            (
+                row.first().and_then(|v| v.as_deref()).unwrap_or(""),
+                row.get(1).and_then(|v| v.as_deref()).unwrap_or("foreign key"),
+                row.get(2).and_then(|v| v.as_deref()).unwrap_or(""),
+                row.get(3).and_then(|v| v.as_deref()).unwrap_or(""),
+            )
+        }),
+    )
 }
 
 pub(crate) fn where_id_uniqueness_problem(
@@ -700,16 +670,19 @@ impl Database {
         Ok(out)
     }
 
-    /// Returns `true` when `schema.table` exists in MySQL/MariaDB `INFORMATION_SCHEMA.TABLES`.
+    /// Probes `{schema}.{table}` directly with `SELECT 1 FROM ... LIMIT 0` so revoking `SELECT`
+    /// privilege (which hides rows from `INFORMATION_SCHEMA.TABLES`) propagates an access-denied
+    /// error instead of falsely reporting the table absent and wiping a populated index. Only a
+    /// confirmed MySQL/MariaDB `ER_NO_SUCH_TABLE` (`1146` / SQLSTATE `42S02`) error returns
+    /// `Ok(false)`.
     pub(crate) fn mysql_table_exists(&self, schema: &str, table: &str) -> io::Result<bool> {
         let Self::Mysql(_) = self else { return Ok(true) };
-        let sql = format!(
-            "SELECT 1 FROM INFORMATION_SCHEMA.TABLES \
-             WHERE TABLE_SCHEMA = {} AND TABLE_NAME = {} LIMIT 1",
-            db::quote_literal(schema),
-            db::quote_literal(table),
-        );
-        Ok(!self.rows(&sql)?.is_empty())
+        let sql = format!("SELECT 1 FROM {}.{} LIMIT 0", self.quote(schema), self.quote(table));
+        match self.rows(&sql) {
+            Ok(_) => Ok(true),
+            Err(e) if talonsearch_mysql_cdc::is_mysql_no_such_table_error(&e) => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     /// Checks that a table with `source.where` has an immediate single-column `PRIMARY KEY` or
@@ -818,7 +791,11 @@ impl Database {
     /// `utf8mb3`, `utf8`, or `ascii`) and cannot target `BINARY`/`VARBINARY`/`BLOB`, `ZEROFILL`,
     /// `FLOAT`/`DOUBLE`/`REAL`, or `YEAR` columns whose SQL text formatting can differ from binlog
     /// decoding.
-    pub(crate) fn unsupported_mysql_where_columns(&self, src: &Source) -> io::Result<Vec<String>> {
+    pub(crate) fn unsupported_mysql_where_columns(
+        &self,
+        src: &Source,
+        id_col: &str,
+    ) -> io::Result<Vec<String>> {
         let Self::Mysql(_) = self else { return Ok(Vec::new()) };
         let (Some(table_name), Some(pred)) = (&src.table, &src.where_) else {
             return Ok(Vec::new());
@@ -892,6 +869,7 @@ impl Database {
             let label = format!("{schema}.{table}");
             problems.extend(mysql_where_fk_problems_from_rows(
                 &label,
+                id_col,
                 &all_cols,
                 &server_version,
                 &fk_rows,
@@ -912,7 +890,7 @@ impl Database {
         let mut problems = self.missing_server_settings(false)?;
         problems.extend(published.problems.iter().cloned());
         problems.extend(self.wrong_slot(src)?);
-        problems.extend(self.unsupported_mysql_where_columns(src)?);
+        problems.extend(self.unsupported_mysql_where_columns(src, mapper.id_name())?);
         problems.extend(self.non_unique_where_id(src, mapper.id_name(), false)?);
         let tables: Vec<FollowedTable> = self
             .needs(src)?
@@ -1531,12 +1509,13 @@ mod tests {
             "declaratively partitioned tables must stay accepted: {pg_uniq_sql}"
         );
 
-        // Live MySQL/MariaDB FK action validation rejects:
-        // - ON DELETE CASCADE on ANY column of the filtered table on MariaDB / MySQL < 9.6
-        //   (even a non-predicate column like `category_id`)
+        // Live MySQL/MariaDB FK action validation rejects on MariaDB and MySQL < 9.6:
+        // - ON DELETE CASCADE on ANY column of the filtered table (even a non-predicate column
+        //   like `category_id`)
         // - Value-rewriting actions (SET NULL / SET DEFAULT / ON UPDATE CASCADE) on `where` cols
-        // while allowing RESTRICT / NO ACTION, unrelated non-cascading columns, and MySQL >= 9.6
-        // ON DELETE CASCADE. Polled `every` sources do not invoke `unsupported_mysql_where_columns`.
+        //   OR on the document-ID column (`id`)
+        // while allowing RESTRICT / NO ACTION, unrelated non-cascading columns, and MySQL >= 9.6.
+        // Polled `every` sources do not invoke `unsupported_mysql_where_columns`.
         let fk_rows = [
             vec![
                 Some("parent_id".into()),
@@ -1547,6 +1526,12 @@ mod tests {
             vec![
                 Some("tenant_id".into()),
                 Some("fk_tenant".into()),
+                Some("RESTRICT".into()),
+                Some("CASCADE".into()),
+            ],
+            vec![
+                Some("id".into()),
+                Some("fk_doc_id".into()),
                 Some("RESTRICT".into()),
                 Some("CASCADE".into()),
             ],
@@ -1571,27 +1556,31 @@ mod tests {
         ];
         let fk_problems = mysql_where_fk_problems_from_rows(
             "app.items",
+            "id",
             &["parent_id", "tenant_id"],
             "11.4.2-MariaDB",
             &fk_rows,
         );
-        assert_eq!(fk_problems.len(), 3, "{fk_problems:?}");
+        assert_eq!(fk_problems.len(), 4, "{fk_problems:?}");
         assert!(fk_problems[0].contains("ON DELETE SET NULL"), "{}", fk_problems[0]);
         assert!(fk_problems[0].contains("every"), "{}", fk_problems[0]);
         assert!(fk_problems[1].contains("ON UPDATE CASCADE"), "{}", fk_problems[1]);
-        assert!(fk_problems[2].contains("ON DELETE CASCADE"), "{}", fk_problems[2]);
-        assert!(fk_problems[2].contains("category_id"), "{}", fk_problems[2]);
+        assert!(fk_problems[2].contains("document ID column `id`"), "{}", fk_problems[2]);
+        assert!(fk_problems[2].contains("ON UPDATE CASCADE"), "{}", fk_problems[2]);
         assert!(fk_problems[2].contains("every"), "{}", fk_problems[2]);
+        assert!(fk_problems[3].contains("ON DELETE CASCADE"), "{}", fk_problems[3]);
+        assert!(fk_problems[3].contains("category_id"), "{}", fk_problems[3]);
+        assert!(fk_problems[3].contains("every"), "{}", fk_problems[3]);
 
-        // On MySQL >= 9.6, non-predicate ON DELETE CASCADE is binlogged so only the predicate
-        // value-rewriting constraints remain rejected.
+        // On MySQL >= 9.6, InnoDB binlogs FK row mutations so live streaming is allowed.
         let fk_problems_96 = mysql_where_fk_problems_from_rows(
             "app.items",
+            "id",
             &["parent_id", "tenant_id"],
             "9.6.0",
             &fk_rows,
         );
-        assert_eq!(fk_problems_96.len(), 2, "{fk_problems_96:?}");
+        assert_eq!(fk_problems_96, Vec::<String>::new(), "{fk_problems_96:?}");
         assert!(
             where_id_uniqueness_problem_for_table("app.items", "id", false, false, true).is_none(),
             "absent renamed-away MySQL table with resumable checkpoint must proceed so apply_ddl clears it"

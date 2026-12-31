@@ -105,6 +105,16 @@ pub fn is_virtual_generated_extra(extra: &str) -> bool {
     extra.to_ascii_lowercase().contains("virtual generated")
 }
 
+/// Returns `true` ONLY when `err` is a confirmed MySQL/MariaDB missing-table error
+/// (`ER_NO_SUCH_TABLE`, error code `1146` / SQLSTATE `42S02`), never for access-denied errors
+/// (`1142`/`1044`/`1143`) or operational errors.
+pub fn is_mysql_no_such_table_error(err: &io::Error) -> bool {
+    let msg = err.to_string();
+    msg.contains("MySQL error 1146 ")
+        || msg.contains("MySQL error 1146:")
+        || msg.contains("SQLSTATE 42S02")
+}
+
 /// Returns `true` when the MySQL/MariaDB server version string (`SELECT VERSION()` / handshake
 /// banner) is affected by InnoDB omitting foreign-key cascade/set-null row changes from the binlog
 /// (all MariaDB versions and MySQL < 9.6, plus unparseable versions conservatively).
@@ -123,7 +133,8 @@ pub fn mysql_version_omits_fk_binlog_events(version: &str) -> bool {
 }
 
 /// Returns `true` when a MySQL/MariaDB foreign-key `DELETE_RULE` or `UPDATE_RULE` can mutate a
-/// child table's `source.where` predicate column without emitting a binlog row event on the child.
+/// child table's `source.where` predicate or document-ID column without emitting a binlog row
+/// event on the child.
 pub fn is_mutating_fk_rule(rule: &str) -> bool {
     matches!(rule.trim().to_ascii_uppercase().as_str(), "SET NULL" | "CASCADE" | "SET DEFAULT")
 }
@@ -143,16 +154,83 @@ pub fn unsupported_where_fk_delete_cascade_error(
 
 pub fn unsupported_where_fk_action_error(
     label: &str,
-    col: &str,
+    target_desc: &str,
     constraint: &str,
     action: &str,
 ) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
         format!(
-            "{label}: `where.{col}` is referenced by foreign key `{constraint}` with {action}, which MySQL/MariaDB can apply without emitting a binlog row event; remove the cascading/SET NULL/SET DEFAULT action or set `every` to poll instead"
+            "{label}: {target_desc} is referenced by foreign key `{constraint}` with {action}, which MariaDB and MySQL < 9.6 can apply without emitting a binlog row event; remove the cascading/SET NULL/SET DEFAULT action or set `every` to poll instead"
         ),
     )
+}
+
+/// Evaluates `INFORMATION_SCHEMA` foreign-key rows `(column_name, constraint_name, delete_rule,
+/// update_rule)` for a live filtered MySQL/MariaDB table, shared between CLI preflight and binlog
+/// startup introspection.
+///
+/// On servers where InnoDB omits foreign-key cascade/set-null row changes from the binlog
+/// (`MariaDB` and `MySQL < 9.6`):
+/// - `ON DELETE CASCADE` on **any** column of the table is rejected (silently deletes matching
+///   rows).
+/// - Value-mutating actions (`ON DELETE SET NULL`/`SET DEFAULT` and `ON UPDATE
+///   CASCADE`/`SET NULL`/`SET DEFAULT`) on any `source.where` predicate column OR the document-ID
+///   column (`id_col`) are rejected (silently mutate membership or document identity).
+pub fn mysql_where_fk_problems<'a, I>(
+    label: &str,
+    id_col: &str,
+    where_cols: &[&str],
+    server_version: &str,
+    rows: I,
+) -> Vec<String>
+where
+    I: IntoIterator<Item = (&'a str, &'a str, &'a str, &'a str)>,
+{
+    if !mysql_version_omits_fk_binlog_events(server_version) {
+        return Vec::new();
+    }
+    let mut seen_cascades = std::collections::BTreeSet::new();
+    let mut problems = Vec::new();
+    for (col, constraint, del_rule, upd_rule) in rows {
+        if del_rule.trim().eq_ignore_ascii_case("CASCADE") {
+            if seen_cascades.insert(constraint.to_ascii_lowercase()) {
+                problems.push(
+                    unsupported_where_fk_delete_cascade_error(label, col, constraint).to_string(),
+                );
+            }
+            continue;
+        }
+        let is_where_col = where_cols.iter().any(|c| c.eq_ignore_ascii_case(col));
+        let is_id_col = col.eq_ignore_ascii_case(id_col);
+        if !is_where_col && !is_id_col {
+            continue;
+        }
+        let mut actions = Vec::new();
+        if is_mutating_fk_rule(del_rule) {
+            actions.push(format!("ON DELETE {del_rule}"));
+        }
+        if is_mutating_fk_rule(upd_rule) {
+            actions.push(format!("ON UPDATE {upd_rule}"));
+        }
+        if !actions.is_empty() {
+            let target_desc = if is_where_col {
+                format!("`where.{col}`")
+            } else {
+                format!("document ID column `{col}`")
+            };
+            problems.push(
+                unsupported_where_fk_action_error(
+                    label,
+                    &target_desc,
+                    constraint,
+                    &actions.join(" / "),
+                )
+                .to_string(),
+            );
+        }
+    }
+    problems
 }
 
 pub(crate) fn unsupported_where_virtual_generated_error(label: &str, col: &str) -> io::Error {
@@ -2427,7 +2505,7 @@ mod tests {
         }
         let err = unsupported_where_fk_action_error(
             "app.items",
-            "parent_id",
+            "`where.parent_id`",
             "fk_parent",
             "ON DELETE SET NULL",
         );
@@ -2439,5 +2517,38 @@ mod tests {
         assert!(casc.to_string().contains("ON DELETE CASCADE"));
         assert!(casc.to_string().contains("category_id"));
         assert!(casc.to_string().contains("every"));
+
+        // Shared FK problem detector rejects document-ID ON UPDATE CASCADE on MariaDB / MySQL < 9.6
+        // and accepts MySQL >= 9.6.
+        let id_fk = [("id", "fk_parent_pk", "RESTRICT", "CASCADE")];
+        let maria_problems =
+            mysql_where_fk_problems("app.items", "id", &["published"], "11.4.2-MariaDB", id_fk);
+        assert_eq!(maria_problems.len(), 1, "{maria_problems:?}");
+        assert!(maria_problems[0].contains("document ID column `id`"), "{}", maria_problems[0]);
+        assert!(maria_problems[0].contains("ON UPDATE CASCADE"), "{}", maria_problems[0]);
+        assert!(maria_problems[0].contains("every"), "{}", maria_problems[0]);
+        assert_eq!(
+            mysql_where_fk_problems("app.items", "id", &["published"], "9.6.0", id_fk),
+            Vec::<String>::new()
+        );
+
+        // Missing-table error classifier accepts ONLY 1146 / 42S02, never access-denied errors.
+        assert!(is_mysql_no_such_table_error(&io::Error::other(
+            "MySQL error 1146 (SQLSTATE 42S02): Table 'app.items' doesn't exist"
+        )));
+        assert!(is_mysql_no_such_table_error(&io::Error::other(
+            "MySQL error 1146: Table 'app.items' doesn't exist"
+        )));
+        for non_missing in [
+            "MySQL error 1142 (SQLSTATE 42000): SELECT command denied to user 'u'@'%' for table 'items'",
+            "MySQL error 1044 (SQLSTATE 42000): Access denied for user 'u'@'%' to database 'app'",
+            "MySQL error 1143 (SQLSTATE 42000): SELECT command denied for column 'id'",
+            "connection reset by peer",
+        ] {
+            assert!(
+                !is_mysql_no_such_table_error(&io::Error::other(non_missing)),
+                "must not classify as missing table: {non_missing}"
+            );
+        }
     }
 }

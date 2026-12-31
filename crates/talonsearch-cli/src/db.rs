@@ -1489,12 +1489,11 @@ fn follow(
     let mysql_server_known =
         matches!(db, Database::Mysql(_)) && data_dir.join(format!(".mysql-{key}.server")).exists();
     for l in &mapped {
-        let mut problems = db.unsupported_mysql_where_columns(&l.source)?;
+        let id_col = l.engine()?.mapper().id_name();
+        let mut problems = db.unsupported_mysql_where_columns(&l.source, id_col)?;
         let allow_absent_mysql =
             mysql_server_known && was_previously_synced_filtered(data_dir, group, l);
-        if let Some(problem) =
-            db.non_unique_where_id(&l.source, l.engine()?.mapper().id_name(), allow_absent_mysql)?
-        {
+        if let Some(problem) = db.non_unique_where_id(&l.source, id_col, allow_absent_mysql)? {
             problems.push(problem);
         }
         if !problems.is_empty() {
@@ -2765,11 +2764,32 @@ mod tests {
             MysqlStartPlan { resume: true, absent_filtered: Vec::new(), reason: None }
         );
 
-        // Stop -> update with minimal metadata -> RENAME TABLE items_pop / items_empty -> restart:
+        // Access-denied probe error (e.g. SELECT privilege revoked -> MySQL 1142) MUST propagate
+        // as an error and preserve all indexed documents, NEVER treating the table as absent.
+        let all = vec![populated.clone(), empty.clone(), sibling.clone()];
+        let access_err = plan_mysql_start(true, true, &dir, group, &all, |l| {
+            if l.name == "items_pop" {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "MySQL error 1142 (SQLSTATE 42000): SELECT command denied to user 'u'@'%' for table 'items_pop'",
+                ))
+            } else {
+                Ok(true)
+            }
+        })
+        .unwrap_err();
+        assert_eq!(access_err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            all[0].engine().unwrap().get_doc(1).unwrap().unwrap().title,
+            "Doc 1",
+            "access-denied startup error must preserve populated index documents"
+        );
+
+        // Stop -> update with minimal metadata -> RENAME TABLE items_pop / items_empty (confirmed
+        // ER_NO_SUCH_TABLE 1146 / 42S02 -> Ok(false)) -> restart:
         // both populated AND initially-empty absent filtered tables force a fresh binlog boundary
         // and get cleared without trying to SELECT from the missing tables or replay pre-rename
         // minimal-metadata TABLE_MAP events.
-        let all = vec![populated.clone(), empty.clone(), sibling.clone()];
         let offline_rename =
             plan_mysql_start(true, true, &dir, group, &all, |l| Ok(l.name == "orders")).unwrap();
         assert!(!offline_rename.resume);
