@@ -655,8 +655,15 @@ fn a_completion_of_very_many_words_has_looks_in_it() {
     let req = CompleteRequest { deadline: Some(deadline), ..CompleteRequest::new("aa") };
     assert_eq!(engine.complete(&req).unwrap().completions[0], "aabest");
     let n = looks.count.load(Relaxed);
-    // To find the words takes most of them, and to put them together the last 100,000.
-    assert!(n >= 750_000, "{n} looks");
+    // The count is not a constant: the combining selects run over a hash map with a
+    // per-process random seed (keyed.rs), so their comparison totals vary by a few
+    // percent between runs (observed 748k-809k), whatever the thread count. What is
+    // guaranteed is the serial work over the 80,001 distinct words: the L0 surface
+    // scan (80,001), the in-memory loop and its per-posting checks (about 160,000),
+    // the caller's tick per kept stem (65,536), the combining loop's turns (16,384),
+    // and at least one full partition pass in each of the two ticked selects (about
+    // 145,000) — over 460,000 looks before any optional comparisons.
+    assert!(n >= 400_000, "{n} looks");
     drop(engine);
     std::fs::remove_dir_all(&dir).unwrap();
 }
