@@ -6584,6 +6584,104 @@ fn cjk_mixed_prefix_tail_resolves_direct_synonyms_in_positional_slot() {
 }
 
 #[test]
+fn cjk_compound_prefix_tail_synonyms_survive_compound_suppression() {
+    use talonsearch_core::{DefaultOperator, SeveralIndexes};
+
+    let schema: IndexSchema = serde_json::from_value(serde_json::json!({
+        "synonyms": [["東京tower", "tower"], ["tower", "spire"]],
+        "fields": { "title": "title", "body": "text" }
+    }))
+    .unwrap();
+
+    let dir = temp_dir("cjk_compound_prefix_tail_syn_collision");
+    let engine = TalonEngine::create_empty(&dir.0, schema.clone()).unwrap();
+    let docs = serde_json::json!([
+        { "id": 1, "title": "東京spire", "body": "notes" },
+        { "id": 2, "title": "東京tower", "body": "notes" },
+        { "id": 3, "title": "spire", "body": "notes" },
+        { "id": 4, "title": "tower", "body": "notes" },
+        { "id": 5, "title": "東京 spire", "body": "notes" },
+        { "id": 6, "title": "spire 東京", "body": "notes" },
+    ]);
+    let parsed = engine.mapper().parse_docs(&serde_json::to_vec(&docs).unwrap()).unwrap();
+    engine.upsert_batch_live(parsed).unwrap();
+
+    let text_req = ParsedSearchRequest {
+        query: "東京tower".into(),
+        default_operator: DefaultOperator::And,
+        prefix_last_term: true,
+        limit: 10,
+        ..ParsedSearchRequest::default()
+    }
+    .into_search_request(engine.mapper())
+    .unwrap();
+    let struct_req = SearchRequest {
+        query: QueryKind::Prefix {
+            prefix: "東京tower".into(),
+            field_mask: FieldMask::All,
+            highlight: false,
+            prefer_exact: true,
+        },
+        limit: 10,
+        ..SearchRequest::default()
+    };
+
+    for flush in [false, true] {
+        if flush {
+            engine.flush_l0(1).unwrap();
+        }
+        for (label, req) in [("text", &text_req), ("structured", &struct_req)] {
+            let mut ids: Vec<u64> =
+                engine.search(req).unwrap().hits.into_iter().map(|h| h.id).collect();
+            ids.sort_unstable();
+            assert_eq!(ids, [1, 2, 4], "{label} ranked flush={flush}");
+
+            let mut from_ids = Vec::new();
+            let mut reader = engine.search_ids(req, None).unwrap();
+            while reader.left() > 0 {
+                reader.read_numbers(&mut from_ids);
+            }
+            from_ids.sort_unstable();
+            assert_eq!(from_ids, [1, 2, 4], "{label} ids flush={flush}");
+        }
+    }
+
+    // Multi-index (`SeveralIndexes`): `東京spire` and `spire`-alone in A, `東京tower` and `tower` in B.
+    let dir_a = temp_dir("cjk_compound_prefix_tail_syn_collision_a");
+    let dir_b = temp_dir("cjk_compound_prefix_tail_syn_collision_b");
+    let a = TalonEngine::create_empty(&dir_a.0, schema.clone()).unwrap();
+    let b = TalonEngine::create_empty(&dir_b.0, schema).unwrap();
+    let docs_a = serde_json::json!([
+        { "id": 1, "title": "東京spire", "body": "notes" },
+        { "id": 3, "title": "spire", "body": "notes" },
+        { "id": 5, "title": "東京 spire", "body": "notes" },
+    ]);
+    let docs_b = serde_json::json!([
+        { "id": 2, "title": "東京tower", "body": "notes" },
+        { "id": 4, "title": "tower", "body": "notes" },
+        { "id": 6, "title": "spire 東京", "body": "notes" },
+    ]);
+    a.upsert_batch_live(a.mapper().parse_docs(&serde_json::to_vec(&docs_a).unwrap()).unwrap())
+        .unwrap();
+    b.upsert_batch_live(b.mapper().parse_docs(&serde_json::to_vec(&docs_b).unwrap()).unwrap())
+        .unwrap();
+
+    for flush in [false, true] {
+        if flush {
+            a.flush_l0(1).unwrap();
+            b.flush_l0(1).unwrap();
+        }
+        let multi = SeveralIndexes::new(vec![("a", &a), ("b", &b)]).unwrap();
+        for (label, req) in [("text", &text_req), ("structured", &struct_req)] {
+            let mut ids: Vec<u64> =
+                multi.search(req).unwrap().hits.into_iter().map(|h| h.id).collect();
+            ids.sort_unstable();
+            assert_eq!(ids, [1, 2, 4], "multi {label} flush={flush}");
+        }
+    }
+}
+
+#[test]
 fn cjk_bigram_ending_prefer_exact_prefix_ranks_complete_compound_ahead_of_extension() {
     use talonsearch_core::{DefaultOperator, SeveralIndexes};
 

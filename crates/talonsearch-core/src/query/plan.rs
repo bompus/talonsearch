@@ -806,7 +806,7 @@ pub(super) fn stems_of_words(query: &QueryKind, schema: &IndexSchema, out: &mut 
                 let toks: Vec<(&str, bool)> = words_with_cont(&lower).collect();
                 for (i, &(tok, _)) in toks.iter().enumerate() {
                     if i + 1 == toks.len() && !is_cjk_bigram(tok) {
-                        out.extend(schema.synonyms.stems(tok, analyzer));
+                        out.extend(schema.synonyms.stems_unsuppressed(tok, analyzer));
                     } else {
                         out.push(analyzer.stem_lower(tok).into_owned());
                     }
@@ -1018,14 +1018,18 @@ impl Planner<'_> {
         lower: &str,
         fields: FieldMask,
         scored: bool,
-        include_synonyms: bool,
+        unsuppressed_synonyms: bool,
         patterns: &Patterns,
     ) -> Meant {
         /// Leaves so little on prefix-only stems that exact/stemmed matches rank ahead of them.
         const PREFIX_FALLBACK: f32 = 0.01;
         let meant = patterns.get(&(Asked::Start(lower.to_owned()), fields));
-        let mut exact_stems: Vec<String> = if scored && include_synonyms {
-            self.schema.synonyms.stems(lower, self.analyzer)
+        let mut exact_stems: Vec<String> = if scored {
+            if unsuppressed_synonyms {
+                self.schema.synonyms.stems_unsuppressed(lower, self.analyzer)
+            } else {
+                self.schema.synonyms.stems(lower, self.analyzer)
+            }
         } else {
             vec![self.analyzer.stem_lower(lower).into_owned()]
         };
@@ -1241,7 +1245,7 @@ impl Planner<'_> {
         if is_cjk_compound(&lower) || is_cjk_bigram(&lower) {
             return self.prefer_exact_cjk_compound_prefix(&lower, query, scored, patterns, out);
         }
-        let meant = self.prefer_exact_slot(&lower, fields, scored, true, patterns);
+        let meant = self.prefer_exact_slot(&lower, fields, scored, false, patterns);
         if self.keep && scored {
             out.push(Shown {
                 text: text_of(query),

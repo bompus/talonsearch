@@ -166,7 +166,12 @@ impl Synonyms {
     /// The words of each group that has `word`, which is in lowercase and is one of them.
     fn groups_with<'a>(&'a self, word: &'a str) -> impl Iterator<Item = &'a str> {
         let suppressed = self.skip.as_deref().is_some_and(|s| s.contains(word));
-        self.table.iter().filter(move |_| !suppressed).flat_map(move |table| {
+        self.groups_with_raw(word, !suppressed)
+    }
+
+    #[inline]
+    fn groups_with_raw<'a>(&'a self, word: &'a str, active: bool) -> impl Iterator<Item = &'a str> {
+        self.table.iter().filter(move |_| active).flat_map(move |table| {
             let hash = hash_of(&WORDS, word.as_bytes());
             let start = table.lookup.partition_point(|&(h, _)| h < hash);
             table.lookup[start..]
@@ -217,6 +222,16 @@ impl Synonyms {
     pub(crate) fn stems(&self, word: &str, analyzer: Analyzer) -> Vec<String> {
         let others =
             self.groups_with(word).filter(|other| *other != word && !is_cjk_compound(other));
+        each_once(std::iter::once(word).chain(others).map(|w| analyzer.stem_lower(w).into_owned()))
+    }
+
+    /// Like `stems`, ignoring `skip` suppression. Used only for the user-typed tail token of a
+    /// compound `Prefix { prefer_exact: true }` node, which normalization never expands on its own
+    /// even when the same spelling was emitted by a whole-compound synonym elsewhere in the query.
+    pub(crate) fn stems_unsuppressed(&self, word: &str, analyzer: Analyzer) -> Vec<String> {
+        let others = self
+            .groups_with_raw(word, true)
+            .filter(|other| *other != word && !is_cjk_compound(other));
         each_once(std::iter::once(word).chain(others).map(|w| analyzer.stem_lower(w).into_owned()))
     }
 }
