@@ -252,6 +252,12 @@ impl FilterSpec {
 
     /// Whether this node itself has no built-in conditions besides `tenant_id` (ignoring `any`).
     pub(crate) const fn has_only_customer_and_own_local(&self) -> bool {
+        self.id_filter.is_none() && self.has_only_customer_ids_and_own_local()
+    }
+
+    /// Whether this node itself has no built-in conditions besides `tenant_id` and `id_filter`
+    /// (ignoring `any`).
+    pub(crate) const fn has_only_customer_ids_and_own_local(&self) -> bool {
         self.tenant_ids.is_none()
             && self.status.is_none()
             && self.statuses.is_none()
@@ -261,7 +267,36 @@ impl FilterSpec {
             && self.exclude_categories.is_none()
             && self.year_min.is_none()
             && self.year_max.is_none()
-            && self.id_filter.is_none()
+    }
+
+    /// Total number of primary-ID filter entries across this filter and nested `any` branches.
+    #[inline]
+    pub(crate) fn id_filter_len(&self) -> usize {
+        let local = self.id_filter.as_deref().map_or(0, |idf| {
+            let inc =
+                idf.ids.as_ref().map_or(0, Vec::len).max(idf.id_keys.as_ref().map_or(0, Vec::len));
+            let exc = idf
+                .exclude_ids
+                .as_ref()
+                .map_or(0, Vec::len)
+                .max(idf.exclude_id_keys.as_ref().map_or(0, Vec::len));
+            inc.saturating_add(exc)
+        });
+        if self.any.is_none() {
+            return local;
+        }
+        local.saturating_add(id_filter_len_in_any(self.any_groups()))
+    }
+
+    /// Whether every `ids` and `exclude_ids` slice in this filter (and nested `any` branches)
+    /// is sorted in non-decreasing order.
+    #[inline]
+    pub(crate) fn ids_are_sorted(&self) -> bool {
+        let local = self.id_filter.as_deref().is_none_or(|idf| {
+            idf.ids.as_deref().is_none_or(<[u64]>::is_sorted)
+                && idf.exclude_ids.as_deref().is_none_or(<[u64]>::is_sorted)
+        });
+        local && (self.any.is_none() || any_ids_are_sorted(self.any_groups()))
     }
 
     /// Returns a mutable reference to the boxed [`IdFilter`], allocating it if needed.
@@ -402,10 +437,7 @@ impl FilterSpec {
         let texts =
             [&self.statuses, &self.exclude_statuses, &self.categories, &self.exclude_categories];
         let texts = texts.into_iter().flatten().map(Vec::len).sum::<usize>();
-        let id_values = self.id_filter.as_deref().map_or(0, |idf| {
-            idf.ids.as_ref().map_or(0, Vec::len) + idf.exclude_ids.as_ref().map_or(0, Vec::len)
-        });
-        let values = texts + self.tenant_ids.as_ref().map_or(0, Vec::len) + id_values;
+        let values = texts + self.tenant_ids.as_ref().map_or(0, Vec::len);
         let any_steps = if self.any.is_some() { steps_in_any(self.any_groups()) } else { 0 };
         1 + (values / 256) as u32 + self.own.iter().map(OwnFilter::steps).sum::<u32>() + any_steps
     }
@@ -428,6 +460,12 @@ impl FilterSpec {
                 return false;
             }
         }
+        self.matches_built_in_without_ids(doc)
+    }
+
+    /// Built-in conditions excluding `id_filter` (used by `TableFilter` after pre-resolving IDs).
+    #[inline]
+    pub(crate) fn matches_built_in_without_ids(&self, doc: &DocInput) -> bool {
         if let Some(t) = self.tenant_id {
             if doc.tenant_id != t {
                 return false;
@@ -495,6 +533,19 @@ fn matches_id_filter(idf: &IdFilter, id: u64) -> bool {
         }
     }
     true
+}
+
+#[inline(never)]
+fn id_filter_len_in_any(groups: &[Vec<FilterSpec>]) -> usize {
+    groups
+        .iter()
+        .flat_map(|g| g.iter())
+        .fold(0usize, |acc, b| acc.saturating_add(b.id_filter_len()))
+}
+
+#[inline(never)]
+fn any_ids_are_sorted(groups: &[Vec<FilterSpec>]) -> bool {
+    groups.iter().flat_map(|g| g.iter()).all(FilterSpec::ids_are_sorted)
 }
 
 #[inline(never)]

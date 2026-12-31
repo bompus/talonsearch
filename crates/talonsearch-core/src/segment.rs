@@ -4540,6 +4540,161 @@ impl StoredSegment {
         }
     }
 
+    /// Returns the sub-slice of sorted `ids` falling within `[self.min_ext_id, self.max_ext_id]`.
+    #[inline]
+    pub(crate) fn clip_sorted_ids<'a>(&self, ids: &'a [u64]) -> &'a [u64] {
+        if self.meta.doc_count == 0 || ids.is_empty() {
+            return &[];
+        }
+        let from = ids.partition_point(|&id| id < self.min_ext_id);
+        let to = from + ids[from..].partition_point(|&id| id <= self.max_ext_id);
+        &ids[from..to]
+    }
+
+    /// Visits the internal doc ordinal of every external ID in `clipped` present in this segment.
+    /// Precondition: `clipped` is sorted ascending, non-empty, and every entry lies in
+    /// `[self.min_ext_id, self.max_ext_id]`, with `self.meta.doc_count > 0`.
+    pub(crate) fn for_each_sorted_in_range(
+        &self,
+        clipped: &[u64],
+        ticks: &Ticks<'_>,
+        mut found: impl FnMut(u32),
+    ) {
+        let n = self.meta.doc_count as usize;
+        if n == 0 || clipped.is_empty() {
+            return;
+        }
+        if self.docids_mode == DOCID_MODE_CONSECUTIVE {
+            let mut prev = None;
+            for &ext_id in clipped {
+                ticks.tick(1);
+                if prev == Some(ext_id) {
+                    continue;
+                }
+                prev = Some(ext_id);
+                if let Some(off) = ext_id.checked_sub(self.min_ext_id) {
+                    if off < u64::from(self.meta.doc_count) {
+                        found(off as u32);
+                    }
+                }
+            }
+            return;
+        }
+        let at = |rank: usize| {
+            let internal =
+                if self.docids_monotonic { rank as u32 } else { self.doc_at_id_rank(rank) };
+            (self.external_id(internal), internal)
+        };
+        let first = clipped[0];
+        ticks.tick(1);
+        let (mut lo, mut hi) = (0usize, n);
+        while lo < hi {
+            let mid = lo + ((hi - lo) >> 1);
+            let (m_ext, m_doc) = at(mid);
+            match m_ext.cmp(&first) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => {
+                    found(m_doc);
+                    lo = mid + 1;
+                    break;
+                }
+            }
+        }
+        let mut prev = first;
+        for &ext_id in &clipped[1..] {
+            ticks.tick(1);
+            if ext_id == prev {
+                continue;
+            }
+            prev = ext_id;
+            if lo >= n {
+                break;
+            }
+            let (lo_ext, lo_doc) = at(lo);
+            match lo_ext.cmp(&ext_id) {
+                std::cmp::Ordering::Equal => {
+                    found(lo_doc);
+                    lo += 1;
+                    continue;
+                }
+                std::cmp::Ordering::Greater => continue,
+                std::cmp::Ordering::Less => {}
+            }
+            // Gallop exponentially from `lo` to bracket `ext_id` in `(lo, bound)`.
+            let mut step = 1usize;
+            let mut probe = lo + 1;
+            let mut bound = n;
+            let mut matched = false;
+            while probe < n {
+                let (p_ext, p_doc) = at(probe);
+                match p_ext.cmp(&ext_id) {
+                    std::cmp::Ordering::Less => {
+                        lo = probe;
+                        step = step.saturating_mul(2);
+                        probe = lo.saturating_add(step);
+                    }
+                    std::cmp::Ordering::Equal => {
+                        found(p_doc);
+                        lo = probe + 1;
+                        matched = true;
+                        break;
+                    }
+                    std::cmp::Ordering::Greater => {
+                        bound = probe;
+                        break;
+                    }
+                }
+            }
+            if matched {
+                continue;
+            }
+            let (mut left, mut right) = (lo + 1, bound);
+            while left < right {
+                let mid = left + ((right - left) >> 1);
+                let (m_ext, m_doc) = at(mid);
+                match m_ext.cmp(&ext_id) {
+                    std::cmp::Ordering::Less => left = mid + 1,
+                    std::cmp::Ordering::Greater => right = mid,
+                    std::cmp::Ordering::Equal => {
+                        found(m_doc);
+                        left = mid + 1;
+                        break;
+                    }
+                }
+            }
+            lo = left;
+        }
+    }
+
+    /// Visits the internal doc ordinal of every external ID in `ids` present in this segment.
+    /// When `ids_sorted` is true, clips to `[self.min_ext_id, self.max_ext_id]` in O(log |ids|)
+    /// and uses monotonic galloping search without rescanning `ids.is_sorted()`.
+    pub(crate) fn for_each_internal_id(
+        &self,
+        ids: &[u64],
+        ids_sorted: bool,
+        ticks: &Ticks<'_>,
+        mut found: impl FnMut(u32),
+    ) {
+        if self.meta.doc_count == 0 || ids.is_empty() {
+            return;
+        }
+        if ids_sorted {
+            let clipped = self.clip_sorted_ids(ids);
+            if !clipped.is_empty() {
+                self.for_each_sorted_in_range(clipped, ticks, found);
+            }
+            return;
+        }
+        for &ext_id in ids {
+            ticks.tick(1);
+            if let Some(doc) = self.find_internal_id_by_ext_id(ext_id) {
+                found(doc);
+            }
+        }
+    }
+
     /// Resolves an external `u64` ID to its L1 internal doc ordinal in O(1) when consecutive or
     /// O(log N) with a binary search.
     pub fn find_internal_id_by_ext_id(&self, ext_id: u64) -> Option<u32> {

@@ -40,7 +40,10 @@ use self::cursor::{
     just_below, Cutoff, InternalHit, PostingCursor, ScoredDoc, ScoredMeta, SharedBest,
 };
 use self::expand::{expand_everywhere, expand_weighed, Expanded, Lookup, Pattern, Searched};
-use self::filter::{build_excluded_bitmap, compute_facets, merge_facets, resolve_filter_cached};
+use self::filter::{
+    build_excluded_bitmap, compute_facets, merge_facets, resolve_filter_cached,
+    resolve_prepared_filter_cached, PreparedFilter,
+};
 use self::many::Weights;
 use self::marks::{with_stem, Marks};
 use self::phrase::search_l1_phrase_scored;
@@ -210,6 +213,7 @@ fn run_segments_scored(
     score_one: &ScoreOne<'_>,
 ) {
     let allows_all = filter.is_empty();
+    let prepared_filter = (!allows_all).then(|| PreparedFilter::new(filter));
     let (built_in, matched) = (merged_facets.built_in.is_some(), merged_facets.matched.is_some());
     let only = merged_facets.only;
     let search_one = |seg_idx: usize,
@@ -224,7 +228,7 @@ fn run_segments_scored(
         }
         let resolved = match only.map(|only| &only.segments[seg_idx]) {
             None if allows_all => None,
-            None => resolve_filter_cached(seg, filter, start.ticks),
+            None => resolve_prepared_filter_cached(seg, prepared_filter.unwrap(), start.ticks),
             Some(only) if only.is_empty() => Some(CachedFilter::Empty),
             Some(only) => Some(CachedFilter::Bitmap(Arc::new(only.clone()))),
         };

@@ -43,14 +43,37 @@ pub(super) fn doc_range(docs: std::ops::Range<u32>) -> RoaringBitmap {
     all
 }
 
+/// Borrowed `FilterSpec` with once-per-query sortedness and cacheability flags for `id_filter`
+/// slices so multi-segment L1 queries never rescan `ids.is_sorted()` on every disjoint segment.
+#[derive(Clone, Copy)]
+pub(super) struct PreparedFilter<'a> {
+    filter: &'a FilterSpec,
+    ids_sorted: bool,
+    cacheable: bool,
+}
+
+impl<'a> PreparedFilter<'a> {
+    pub(super) fn new(filter: &'a FilterSpec) -> Self {
+        if !filter.has_ids() {
+            return Self { filter, ids_sorted: true, cacheable: true };
+        }
+        Self {
+            filter,
+            ids_sorted: filter.ids_are_sorted(),
+            cacheable: filter.id_filter_len() <= FILTER_CACHE_MAX_ID_ENTRIES,
+        }
+    }
+}
+
 /// The documents that a filter allows, or `None` for all (cached per segment in
 /// `resolve_filter_cached`).
 fn build_filter_bitmap<'a>(
     seg: &'a MmapSegment,
     filter: &FilterSpec,
+    ids_sorted: bool,
     ticks: &Ticks<'_>,
 ) -> Option<Cow<'a, RoaringBitmap>> {
-    build_filter_bitmap_within(seg, filter, None, ticks)
+    build_filter_bitmap_within(seg, filter, None, ids_sorted, ticks)
 }
 
 /// Evaluates `filter` restricted to `scope` (or the whole segment when `scope` is `None`).
@@ -61,12 +84,13 @@ fn build_filter_bitmap_within<'a>(
     seg: &'a MmapSegment,
     filter: &FilterSpec,
     scope: Option<&RoaringBitmap>,
+    ids_sorted: bool,
     ticks: &Ticks<'_>,
 ) -> Option<Cow<'a, RoaringBitmap>> {
     if scope.is_some_and(RoaringBitmap::is_empty) {
         return Some(Cow::Owned(RoaringBitmap::new()));
     }
-    let built_in = build_built_in_bitmap_within(seg, filter, scope, ticks);
+    let built_in = build_built_in_bitmap_within(seg, filter, scope, ids_sorted, ticks);
     if built_in.as_ref().is_some_and(|bm| bm.is_empty()) {
         return built_in;
     }
@@ -81,7 +105,7 @@ fn build_filter_bitmap_within<'a>(
     }
     if let Some(ref groups) = filter.any {
         if !groups.is_empty() {
-            return narrow_any_groups(seg, acc, scope, groups, ticks);
+            return narrow_any_groups(seg, acc, scope, groups, ids_sorted, ticks);
         }
     }
     acc
@@ -90,7 +114,11 @@ fn build_filter_bitmap_within<'a>(
 /// Reuses an already-cached flat branch resolution on unscoped OR queries without polluting the
 /// segment's bounded filter cache or holding any lock across evaluation.
 fn cached_unscoped_branch(seg: &MmapSegment, branch: &FilterSpec) -> Option<CachedFilter> {
-    if branch.is_empty() || branch.has_any() || branch.steps() > 16 {
+    if branch.is_empty()
+        || branch.has_any()
+        || branch.steps() > 16
+        || branch.id_filter_len() > FILTER_CACHE_MAX_ID_ENTRIES
+    {
         return None;
     }
     seg.get_cached_filter(branch)
@@ -108,6 +136,7 @@ fn narrow_any_groups<'a>(
     mut acc: Option<Cow<'a, RoaringBitmap>>,
     outer_scope: Option<&RoaringBitmap>,
     groups: &[Vec<FilterSpec>],
+    ids_sorted: bool,
     ticks: &Ticks<'_>,
 ) -> Option<Cow<'a, RoaringBitmap>> {
     if acc.as_ref().is_some_and(|bm| bm.is_empty())
@@ -125,7 +154,13 @@ fn narrow_any_groups<'a>(
                 ticks.tick(1);
                 #[cfg(test)]
                 BRANCH_EVALS.set(BRANCH_EVALS.get() + 1);
-                match build_filter_bitmap_within(seg, branch, Some(remaining.as_ref()), ticks) {
+                match build_filter_bitmap_within(
+                    seg,
+                    branch,
+                    Some(remaining.as_ref()),
+                    ids_sorted,
+                    ticks,
+                ) {
                     None => {
                         matches_all = true;
                         break;
@@ -182,7 +217,7 @@ fn narrow_any_groups<'a>(
                     }
                     continue;
                 }
-                match build_filter_bitmap_within(seg, branch, None, ticks) {
+                match build_filter_bitmap_within(seg, branch, None, ids_sorted, ticks) {
                     None => {
                         matches_all = true;
                         break;
@@ -208,59 +243,76 @@ fn narrow_any_groups<'a>(
     acc
 }
 
+/// Filters with more primary-ID entries than this (across root and nested `any` branches) bypass
+/// the per-segment FIFO `filter_cache` so large ephemeral ID lists (e.g. hybrid reranking) neither
+/// clone large keys nor evict hot tenant/status filters.
+const FILTER_CACHE_MAX_ID_ENTRIES: usize = 64;
+
 #[inline(never)]
 fn id_inclusion_bitmap(
     seg: &MmapSegment,
     ids: &[u64],
     scope: Option<&RoaringBitmap>,
+    ids_sorted: bool,
     ticks: &Ticks<'_>,
 ) -> RoaringBitmap {
-    let mut u = RoaringBitmap::new();
+    if seg.meta.doc_count == 0 || ids.is_empty() || scope.is_some_and(RoaringBitmap::is_empty) {
+        return RoaringBitmap::new();
+    }
+    if ids_sorted {
+        let clipped = seg.clip_sorted_ids(ids);
+        if clipped.is_empty() {
+            return RoaringBitmap::new();
+        }
+        let expected = scope.map_or(clipped.len() as u64, |s| s.len().min(clipped.len() as u64));
+        let mut docs = DocCollector::new(seg, expected);
+        seg.for_each_sorted_in_range(clipped, ticks, |doc| {
+            if scope.is_none_or(|s| s.contains(doc)) {
+                docs.insert(doc);
+            }
+        });
+        return docs.into_bitmap();
+    }
+    let expected = scope.map_or(ids.len() as u64, |s| s.len().min(ids.len() as u64));
+    let mut docs = DocCollector::new(seg, expected);
     for &ext_id in ids {
         ticks.tick(1);
         if let Some(doc) = seg.find_internal_id_by_ext_id(ext_id) {
             if scope.is_none_or(|s| s.contains(doc)) {
-                u.insert(doc);
+                docs.insert(doc);
             }
         }
     }
-    u
+    docs.into_bitmap()
 }
 
 #[inline(never)]
 fn remove_excluded_ids(
     seg: &MmapSegment,
     ex_ids: &[u64],
+    ids_sorted: bool,
     acc: &mut RoaringBitmap,
     ticks: &Ticks<'_>,
 ) {
     if acc.is_empty() {
         return;
     }
-    for &ext_id in ex_ids {
-        ticks.tick(1);
-        if let Some(doc) = seg.find_internal_id_by_ext_id(ext_id) {
-            acc.remove(doc);
-            if acc.is_empty() {
-                return;
-            }
-        }
-    }
+    seg.for_each_internal_id(ex_ids, ids_sorted, ticks, |doc| {
+        acc.remove(doc);
+    });
 }
 
 #[inline(never)]
 fn insert_excluded_ids(
     seg: &MmapSegment,
     ex_ids: &[u64],
+    ids_sorted: bool,
     excl: &mut RoaringBitmap,
     ticks: &Ticks<'_>,
 ) {
-    for &ext_id in ex_ids {
-        ticks.tick(1);
-        if let Some(doc) = seg.find_internal_id_by_ext_id(ext_id) {
-            excl.insert(doc);
-        }
-    }
+    seg.for_each_internal_id(ex_ids, ids_sorted, ticks, |doc| {
+        excl.insert(doc);
+    });
 }
 
 fn union_in_scope<K: Eq + std::hash::Hash>(
@@ -343,6 +395,7 @@ fn build_built_in_bitmap_within<'a>(
     seg: &'a MmapSegment,
     filter: &FilterSpec,
     scope: Option<&RoaringBitmap>,
+    ids_sorted: bool,
     ticks: &Ticks<'_>,
 ) -> Option<Cow<'a, RoaringBitmap>> {
     if filter.has_only_own_local() {
@@ -351,7 +404,7 @@ fn build_built_in_bitmap_within<'a>(
     let mut borrowed: Vec<&'a RoaringBitmap> = Vec::with_capacity(4);
     let mut owned_conjuncts: Vec<RoaringBitmap> = Vec::new();
     if let Some(ids) = filter.id_filter.as_deref().and_then(|idf| idf.ids.as_ref()) {
-        let u = id_inclusion_bitmap(seg, ids, scope, ticks);
+        let u = id_inclusion_bitmap(seg, ids, scope, ids_sorted, ticks);
         if u.is_empty() {
             return Some(Cow::Owned(u));
         }
@@ -534,7 +587,7 @@ fn build_built_in_bitmap_within<'a>(
         }
     }
     if let Some(ex_ids) = filter.id_filter.as_deref().and_then(|idf| idf.exclude_ids.as_ref()) {
-        remove_excluded_ids(seg, ex_ids, &mut acc, ticks);
+        remove_excluded_ids(seg, ex_ids, ids_sorted, &mut acc, ticks);
     }
     Some(Cow::Owned(acc))
 }
@@ -954,6 +1007,7 @@ pub(super) fn build_excluded_bitmap(
 fn build_pure_exclusion_bitmap(
     seg: &MmapSegment,
     filter: &FilterSpec,
+    ids_sorted: bool,
     ticks: &Ticks<'_>,
 ) -> Option<RoaringBitmap> {
     if filter.has_any() {
@@ -1007,7 +1061,7 @@ fn build_pure_exclusion_bitmap(
         }
     }
     if let Some(ex_ids) = filter.id_filter.as_deref().and_then(|idf| idf.exclude_ids.as_ref()) {
-        insert_excluded_ids(seg, ex_ids, &mut excl, ticks);
+        insert_excluded_ids(seg, ex_ids, ids_sorted, &mut excl, ticks);
     }
     Some(excl)
 }
@@ -1023,10 +1077,25 @@ pub(super) fn resolve_filter_cached(
     if filter.is_empty() {
         return None;
     }
-    if let Some(hit) = seg.get_cached_filter(filter) {
-        return Some(hit);
+    resolve_prepared_filter_cached(seg, PreparedFilter::new(filter), ticks)
+}
+
+/// Same as [`resolve_filter_cached`] using a once-per-query [`PreparedFilter`].
+pub(super) fn resolve_prepared_filter_cached(
+    seg: &MmapSegment,
+    prepared: PreparedFilter<'_>,
+    ticks: &Ticks<'_>,
+) -> Option<CachedFilter> {
+    let filter = prepared.filter;
+    if filter.is_empty() {
+        return None;
     }
-    if let Some(excl) = build_pure_exclusion_bitmap(seg, filter, ticks) {
+    if prepared.cacheable {
+        if let Some(hit) = seg.get_cached_filter(filter) {
+            return Some(hit);
+        }
+    }
+    if let Some(excl) = build_pure_exclusion_bitmap(seg, filter, prepared.ids_sorted, ticks) {
         if excl.is_empty() {
             return None;
         }
@@ -1035,10 +1104,12 @@ pub(super) fn resolve_filter_cached(
         } else {
             CachedFilter::Exclude(Arc::new(excl))
         };
-        seg.put_cached_filter(filter.clone(), entry.clone());
+        if prepared.cacheable {
+            seg.put_cached_filter(filter.clone(), entry.clone());
+        }
         return Some(entry);
     }
-    let entry = match build_filter_bitmap(seg, filter, ticks) {
+    let entry = match build_filter_bitmap(seg, filter, prepared.ids_sorted, ticks) {
         None => {
             let last = seg.meta.doc_count.checked_sub(1)?;
             CachedFilter::Range(0, last)
@@ -1052,7 +1123,9 @@ pub(super) fn resolve_filter_cached(
             _ => CachedFilter::Empty,
         },
     };
-    seg.put_cached_filter(filter.clone(), entry.clone());
+    if prepared.cacheable {
+        seg.put_cached_filter(filter.clone(), entry.clone());
+    }
     Some(entry)
 }
 
@@ -1460,10 +1533,13 @@ mod tests {
     ) {
         let clock = Clock::new(Some(0), None);
         let ticks = Ticks::new(&clock);
-        let unscoped = materialize_bitmap(seg, build_filter_bitmap(seg, filter, &ticks), None);
+        let ids_sorted = filter.ids_are_sorted();
+        let unscoped =
+            materialize_bitmap(seg, build_filter_bitmap(seg, filter, ids_sorted, &ticks), None);
         assert_eq!(bitmap_ext_ids(seg, &unscoped), expected_ids(docs, filter), "unscoped {label}");
         for (i, scope) in scopes.iter().enumerate() {
-            let scoped_res = build_filter_bitmap_within(seg, filter, Some(scope), &ticks);
+            let scoped_res =
+                build_filter_bitmap_within(seg, filter, Some(scope), ids_sorted, &ticks);
             if let Some(ref bm) = scoped_res {
                 assert!(bm.is_subset(scope), "scoped result not subset of scope[{i}] for {label}");
             }
@@ -1840,6 +1916,137 @@ mod tests {
     }
 
     #[test]
+    fn l1_id_filter_sorted_and_unsorted_across_disjoint_and_overlapping_segments() {
+        use crate::segment::build_segment_from_docs;
+        use crate::{DocInput, IndexSchema};
+        use std::collections::BTreeSet;
+
+        let dir = std::env::temp_dir().join(format!("talon_l1_id_clip_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let schema = IndexSchema::default();
+
+        // Seg A: consecutive IDs 100..=199 (`DOCID_MODE_CONSECUTIVE`).
+        let docs_a: Vec<DocInput> = (100..=199u64)
+            .map(|id| DocInput { id, title: format!("a {id}"), ..Default::default() })
+            .collect();
+        // Seg B: strided IDs 150..=348 step 2 (`DOCID_MODE_U32_OFFSET`, non-monotonic clustered by
+        // tenant/status/year) — overlaps Seg A on 150..=198.
+        let docs_b: Vec<DocInput> = (0..100u64)
+            .map(|k| {
+                let id = 150 + k * 2;
+                DocInput {
+                    id,
+                    tenant_id: ((k % 4) + 1) as u32,
+                    status: if k % 3 == 0 { "active".into() } else { "draft".into() },
+                    year: 2020 + (k % 5) as u32,
+                    title: format!("b {id}"),
+                    ..Default::default()
+                }
+            })
+            .collect();
+        // Seg C: wide 64-bit IDs (`DOCID_MODE_RAW_U64`, non-monotonic) — disjoint from A & B.
+        let wide_base = u64::from(u32::MAX) + 10_000;
+        let docs_c: Vec<DocInput> = (0..90u64)
+            .map(|k| {
+                let id = if k == 89 { 1_000_000_000_000 } else { wide_base + k * 7 };
+                DocInput {
+                    id,
+                    tenant_id: ((k % 3) + 1) as u32,
+                    status: if k % 2 == 0 { "open".into() } else { "closed".into() },
+                    year: 2018 + (k % 7) as u32,
+                    title: format!("c {id}"),
+                    ..Default::default()
+                }
+            })
+            .collect();
+
+        let segs: Vec<(MmapSegment, BTreeSet<u64>)> =
+            [("a", &docs_a), ("b", &docs_b), ("c", &docs_c)]
+                .into_iter()
+                .map(|(name, docs)| {
+                    let p = dir.join(name);
+                    build_segment_from_docs(docs, &p, &schema, 1).unwrap();
+                    let seg = MmapSegment::open(&p).unwrap();
+                    let set: BTreeSet<u64> = docs.iter().map(|d| d.id).collect();
+                    (seg, set)
+                })
+                .collect();
+        assert!(segs[0].0.docids_monotonic());
+        assert!(!segs[1].0.docids_monotonic());
+        assert!(!segs[2].0.docids_monotonic());
+
+        let clock = Clock::new(Some(0), None);
+        let ticks = Ticks::new(&clock);
+
+        let mut large_sorted: Vec<u64> = (95..=355).step_by(2).collect();
+        large_sorted.push(100);
+        large_sorted.push(199);
+        large_sorted.push(wide_base - 1);
+        large_sorted.push(wide_base);
+        large_sorted.push(wide_base + 7 * 40);
+        large_sorted.push(wide_base + 7 * 40); // duplicate in sorted slice
+        large_sorted.push(1_000_000_000_000);
+        large_sorted.push(1_000_000_000_001);
+        large_sorted.sort_unstable();
+
+        let cases: Vec<(&str, Vec<u64>)> = vec![
+            ("empty", vec![]),
+            ("below_all", vec![0, 1, 50, 99]),
+            ("above_all", vec![1_000_000_000_001, u64::MAX]),
+            ("straddle_gap", vec![1, 99, 349, 350, wide_base - 1, 1_000_000_000_001]),
+            (
+                "exact_boundaries",
+                vec![
+                    99,
+                    100,
+                    150,
+                    199,
+                    200,
+                    348,
+                    349,
+                    wide_base - 1,
+                    wide_base,
+                    1_000_000_000_000,
+                    1_000_000_000_001,
+                ],
+            ),
+            ("sorted_with_dups", vec![100, 100, 150, 150, 151, 198, 198, 348, 348]),
+            ("large_sorted", large_sorted),
+            (
+                "unsorted_direct_api",
+                vec![1_000_000_000_000, 199, 150, 100, 348, 150, 99, wide_base, 200, 151],
+            ),
+        ];
+
+        for (label, ids) in &cases {
+            let asked: BTreeSet<u64> = ids.iter().copied().collect();
+            let is_sorted = ids.is_sorted();
+            for (seg_idx, (seg, present)) in segs.iter().enumerate() {
+                let expected: BTreeSet<u64> = present.intersection(&asked).copied().collect();
+
+                let inc = id_inclusion_bitmap(seg, ids, None, is_sorted, &ticks);
+                let got_inc: BTreeSet<u64> = inc.iter().map(|d| seg.external_id(d)).collect();
+                assert_eq!(got_inc, expected, "include case={label} seg={seg_idx}");
+
+                let mut excl = RoaringBitmap::new();
+                insert_excluded_ids(seg, ids, is_sorted, &mut excl, &ticks);
+                let got_excl: BTreeSet<u64> = excl.iter().map(|d| seg.external_id(d)).collect();
+                assert_eq!(got_excl, expected, "insert_excl case={label} seg={seg_idx}");
+
+                let mut acc = doc_range(0..seg.meta.doc_count);
+                remove_excluded_ids(seg, ids, is_sorted, &mut acc, &ticks);
+                let got_rem: BTreeSet<u64> = acc.iter().map(|d| seg.external_id(d)).collect();
+                let expected_rem: BTreeSet<u64> = present.difference(&asked).copied().collect();
+                assert_eq!(got_rem, expected_rem, "remove_excl case={label} seg={seg_idx}");
+            }
+        }
+
+        drop(segs);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn scoped_or_short_circuits_and_avoids_full_own_scans() {
         let dir =
             std::env::temp_dir().join(format!("talon_or_shortcircuit_{}", std::process::id()));
@@ -1889,7 +2096,7 @@ mod tests {
             .unwrap();
         BRANCH_EVALS.set(0);
         own::segment::reset_looks();
-        let bm = materialize_bitmap(seg, build_filter_bitmap(seg, &cover_one, &ticks), None);
+        let bm = materialize_bitmap(seg, build_filter_bitmap(seg, &cover_one, true, &ticks), None);
         assert_eq!(bitmap_ext_ids(seg, &bm), expected_ids(&docs, &cover_one));
         assert_eq!(BRANCH_EVALS.get(), 1, "should short-circuit after branch 1 covers 100%");
         assert_eq!(own::segment::looks(), 0, "should not scan whole own column on 20-doc scope");
@@ -1908,7 +2115,7 @@ mod tests {
             .unwrap();
         BRANCH_EVALS.set(0);
         own::segment::reset_looks();
-        let bm = materialize_bitmap(seg, build_filter_bitmap(seg, &cover_two, &ticks), None);
+        let bm = materialize_bitmap(seg, build_filter_bitmap(seg, &cover_two, true, &ticks), None);
         assert_eq!(bitmap_ext_ids(seg, &bm), expected_ids(&docs, &cover_two));
         assert_eq!(BRANCH_EVALS.get(), 2, "should short-circuit after branch 2 finishes remaining");
         assert_eq!(own::segment::looks(), 0, "should not scan whole own column on 20-doc scope");
@@ -1923,7 +2130,8 @@ mod tests {
             .unwrap();
         BRANCH_EVALS.set(0);
         own::segment::reset_looks();
-        let bm = materialize_bitmap(seg, build_filter_bitmap(seg, &empty_outer, &ticks), None);
+        let bm =
+            materialize_bitmap(seg, build_filter_bitmap(seg, &empty_outer, true, &ticks), None);
         assert!(bm.is_empty());
         assert_eq!(BRANCH_EVALS.get(), 0, "should skip all branches when outer acc is empty");
         assert_eq!(own::segment::looks(), 0);
@@ -1935,7 +2143,11 @@ mod tests {
             engine.mapper().read_filter(serde_json::json!({ "n": { "min": 10 } })).unwrap(),
         ]);
         BRANCH_EVALS.set(0);
-        let bm = materialize_bitmap(seg, build_filter_bitmap(seg, &match_all_branch, &ticks), None);
+        let bm = materialize_bitmap(
+            seg,
+            build_filter_bitmap(seg, &match_all_branch, true, &ticks),
+            None,
+        );
         assert_eq!(bitmap_ext_ids(seg, &bm), expected_ids(&docs, &match_all_branch));
         assert_eq!(BRANCH_EVALS.get(), 1);
 
@@ -2008,7 +2220,7 @@ mod tests {
         let mut or_cached = FilterSpec::default();
         or_cached.push_any_group(vec![b_empty.clone(), b_range.clone(), b_bitmap.clone(), b_excl]);
         own::segment::reset_looks();
-        let bm = materialize_bitmap(seg, build_filter_bitmap(seg, &or_cached, &ticks), None);
+        let bm = materialize_bitmap(seg, build_filter_bitmap(seg, &or_cached, true, &ticks), None);
         assert_eq!(bitmap_ext_ids(seg, &bm), expected_ids(&docs, &or_cached));
         assert_eq!(own::segment::looks(), 0, "cached branches should not rescan own columns");
 
@@ -2017,7 +2229,7 @@ mod tests {
         or_full.push_any_group(vec![b_all.clone(), b_bitmap]);
         BRANCH_EVALS.set(0);
         own::segment::reset_looks();
-        let res = build_filter_bitmap(seg, &or_full, &ticks);
+        let res = build_filter_bitmap(seg, &or_full, true, &ticks);
         assert!(res.is_none(), "full-segment cached Range should resolve as match-all");
         assert_eq!(BRANCH_EVALS.get(), 1);
         assert_eq!(own::segment::looks(), 0);
@@ -2088,6 +2300,77 @@ mod tests {
         assert!(crate::is_search_timeout(&err), "expected timeout, got: {err}");
 
         drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn l1_filter_cache_keeps_hot_filter_across_ephemeral_large_id_queries() {
+        use crate::segment::build_segment_from_docs;
+        use crate::{DocInput, IndexSchema};
+
+        let dir = std::env::temp_dir().join(format!("talon_l1_cache_prot_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let docs: Vec<DocInput> = (1..=400u64)
+            .map(|id| DocInput {
+                id,
+                tenant_id: ((id % 4) + 1) as u32,
+                status: if id % 2 == 0 { "active".into() } else { "archived".into() },
+                category: if id % 3 == 0 { "a".into() } else { "b".into() },
+                year: 2020 + (id % 5) as u32,
+                title: format!("doc {id}"),
+                ..Default::default()
+            })
+            .collect();
+        build_segment_from_docs(&docs, &dir, &IndexSchema::default(), 1).unwrap();
+        let seg = MmapSegment::open(&dir).unwrap();
+        let clock = Clock::new(Some(0), None);
+        let ticks = Ticks::new(&clock);
+
+        // Prime a hot tenant + status filter and a small static ID filter (<= 64 IDs).
+        let hot_filter =
+            FilterSpec { tenant_id: Some(1), status: Some("active".into()), ..Default::default() };
+        assert!(resolve_filter_cached(&seg, &hot_filter, &ticks).is_some());
+        assert!(seg.get_cached_filter(&hot_filter).is_some());
+
+        let mut small_id_filter = FilterSpec::default();
+        small_id_filter.id_filter_mut().ids = Some(vec![2, 4, 6, 8, 10]);
+        assert!(resolve_filter_cached(&seg, &small_id_filter, &ticks).is_some());
+        assert!(seg.get_cached_filter(&small_id_filter).is_some());
+
+        // Issue > 256 distinct large positive-ID, large exclude-ID, and nested `any` ID queries.
+        for q in 0..300u64 {
+            let ids: Vec<u64> = (1..=80u64).map(|k| ((k + q) % 400) + 1).collect();
+            let mut f_inc = FilterSpec::default();
+            f_inc.id_filter_mut().ids = Some(ids.clone());
+            assert!(resolve_filter_cached(&seg, &f_inc, &ticks).is_some());
+            assert!(seg.get_cached_filter(&f_inc).is_none());
+
+            let mut f_exc = FilterSpec::default();
+            f_exc.id_filter_mut().exclude_ids = Some(ids);
+            assert!(resolve_filter_cached(&seg, &f_exc, &ticks).is_some());
+            assert!(seg.get_cached_filter(&f_exc).is_none());
+
+            let mut br1 = FilterSpec::default();
+            br1.id_filter_mut().ids = Some((1..=40u64).map(|k| ((k + q) % 400) + 1).collect());
+            let mut br2 = FilterSpec::default();
+            br2.id_filter_mut().ids = Some((41..=80u64).map(|k| ((k + q) % 400) + 1).collect());
+            let mut f_any = FilterSpec::default();
+            f_any.push_any_group(vec![br1, br2]);
+            assert!(resolve_filter_cached(&seg, &f_any, &ticks).is_some());
+            assert!(seg.get_cached_filter(&f_any).is_none());
+        }
+
+        // Both the hot tenant/status filter and small static ID filter remain cached.
+        assert!(
+            seg.get_cached_filter(&hot_filter).is_some(),
+            "hot tenant/status filter was evicted by ephemeral large-ids queries"
+        );
+        assert!(
+            seg.get_cached_filter(&small_id_filter).is_some(),
+            "small static id_filter was evicted by ephemeral large-ids queries"
+        );
+
+        drop(seg);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

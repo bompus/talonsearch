@@ -273,12 +273,187 @@ impl L0Inner {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many times L0 `resolve_ids` ran on this thread (used by lazy/reuse regression tests).
+    pub(crate) static ID_FILTER_RESOLVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Dense offset bitset of local table slots covering
+/// `[base_word * 64, (base_word + bits.len()) * 64)`.
+struct PlaceBits {
+    base_word: u32,
+    bits: Vec<u64>,
+}
+
+impl PlaceBits {
+    /// Builds a bitset from a non-empty sorted unique slice of local slots when dense enough
+    /// to beat binary search without wasting memory on huge sparse slot spans.
+    fn from_sorted(places: &[u32], ticks: &Ticks<'_>) -> Option<Self> {
+        const SMALL_LINEAR_OR_BSEARCH: usize = 16;
+        if places.len() <= SMALL_LINEAR_OR_BSEARCH {
+            return None;
+        }
+        let base_word = places[0] >> 6;
+        let end_word = *places.last()? >> 6;
+        let words = (end_word - base_word) as usize + 1;
+        // Allow up to 8 KiB unconditionally once `places.len() > 16`, or up to ~32 B/slot for
+        // larger dense sets; fall back to `binary_search` on extreme sparse spans.
+        if words > 1024 && words > places.len() * 4 {
+            return None;
+        }
+        let mut bits = vec![0u64; words];
+        for (i, &p) in places.iter().enumerate() {
+            ticks.turn(i);
+            let w = ((p >> 6) - base_word) as usize;
+            bits[w] |= 1u64 << (p & 63);
+        }
+        Some(Self { base_word, bits })
+    }
+
+    #[inline]
+    fn contains(&self, place: u32) -> bool {
+        let word = place >> 6;
+        let Some(idx) = word.checked_sub(self.base_word) else {
+            return false;
+        };
+        self.bits.get(idx as usize).is_some_and(|&w| (w & (1u64 << (place & 63))) != 0)
+    }
+}
+
+/// Membership set of resolved local table slots (`O(1)` bitset or small/sparse sorted `Vec<u32>`).
+enum PlaceSet {
+    Sorted(Vec<u32>),
+    Bits(PlaceBits),
+}
+
+impl PlaceSet {
+    fn from_sorted(places: Vec<u32>, ticks: &Ticks<'_>) -> Self {
+        match PlaceBits::from_sorted(&places, ticks) {
+            Some(bits) => Self::Bits(bits),
+            None => Self::Sorted(places),
+        }
+    }
+
+    #[inline]
+    fn contains(&self, place: u32) -> bool {
+        match self {
+            Self::Sorted(v) => contains_sorted(v, place),
+            Self::Bits(b) => b.contains(place),
+        }
+    }
+}
+
+/// Pre-resolved local slots for a `FilterSpec::id_filter` against one `L0Part`.
+enum ResolvedIds {
+    /// Positive `ids` matched zero live slots in this table.
+    Empty,
+    /// Positive `ids` matched these sorted unique live slots (non-empty).
+    Include { places: Vec<u32>, lookup: Option<PlaceBits> },
+    /// Exclusion-only (`exclude_ids` without `ids`).
+    Exclude(PlaceSet),
+}
+
+impl ResolvedIds {
+    #[inline]
+    fn allows(&self, place: u32) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::Include { places, lookup } => match lookup {
+                Some(bits) => bits.contains(place),
+                None => contains_sorted(places, place),
+            },
+            Self::Exclude(excl) => !excl.contains(place),
+        }
+    }
+
+    #[inline]
+    fn included_places(&self) -> Option<&[u32]> {
+        match self {
+            Self::Empty => Some(&[]),
+            Self::Include { places, .. } => Some(places),
+            Self::Exclude(_) => None,
+        }
+    }
+}
+
+#[inline(never)]
+fn resolve_id_places(part: &L0Part<'_>, ids: &[u64], ticks: &Ticks<'_>) -> Vec<u32> {
+    let mut places = Vec::with_capacity(ids.len().min(part.seen_live));
+    for (i, &id) in ids.iter().enumerate() {
+        ticks.turn(i);
+        if let Some(place) = part.find(id) {
+            places.push(place);
+        }
+    }
+    if places.len() > 1 {
+        ticks.sort(&mut places, u32::cmp);
+        if places.len() > TURNS {
+            ticks.tick((places.len() / 256) as u32);
+        }
+        places.dedup();
+    }
+    places
+}
+
+#[inline(never)]
+fn resolve_ids(
+    part: &L0Part<'_>,
+    idf: &crate::doc::IdFilter,
+    ticks: &Ticks<'_>,
+) -> Option<Box<ResolvedIds>> {
+    #[cfg(test)]
+    ID_FILTER_RESOLVES.with(|c| c.set(c.get() + 1));
+    if let Some(ref ids) = idf.ids {
+        if ids.is_empty() || part.seen_live == 0 {
+            return Some(Box::new(ResolvedIds::Empty));
+        }
+        let mut places = resolve_id_places(part, ids, ticks);
+        if places.is_empty() {
+            return Some(Box::new(ResolvedIds::Empty));
+        }
+        if let Some(ref ex_ids) = idf.exclude_ids {
+            if !ex_ids.is_empty() {
+                let ex_places = resolve_id_places(part, ex_ids, ticks);
+                if !ex_places.is_empty() {
+                    let excl = PlaceSet::from_sorted(ex_places, ticks);
+                    let mut i = 0usize;
+                    places.retain(|&p| {
+                        ticks.turn(i);
+                        i += 1;
+                        !excl.contains(p)
+                    });
+                    if places.is_empty() {
+                        return Some(Box::new(ResolvedIds::Empty));
+                    }
+                }
+            }
+        }
+        let lookup = PlaceBits::from_sorted(&places, ticks);
+        return Some(Box::new(ResolvedIds::Include { places, lookup }));
+    }
+    if let Some(ref ex_ids) = idf.exclude_ids {
+        if !ex_ids.is_empty() && part.seen_live > 0 {
+            let ex_places = resolve_id_places(part, ex_ids, ticks);
+            if !ex_places.is_empty() {
+                return Some(Box::new(ResolvedIds::Exclude(PlaceSet::from_sorted(
+                    ex_places, ticks,
+                ))));
+            }
+        }
+    }
+    None
+}
+
 /// A filter as one table reads it.
 pub(crate) struct TableFilter<'a> {
     /// `None` when it allows every document.
     filter: Option<&'a FilterSpec>,
-    /// Whether it has conditions that neither `allows` nor `own` has.
+    /// Whether it has conditions that neither `allows`, `ids`, nor `own` has.
     has_more: bool,
+    /// Pre-resolved `filter.id_filter` for this `L0Part`, populated lazily on first use so
+    /// searches with no matching posting candidates perform zero ID lookups.
+    ids: std::cell::OnceCell<Option<Box<ResolvedIds>>>,
     own: Vec<(usize, Check)>,
     #[expect(
         clippy::box_collection,
@@ -291,70 +466,113 @@ pub(crate) struct TableFilter<'a> {
 }
 
 impl<'a> TableFilter<'a> {
-    pub(crate) fn new(table: &L0Inner, filter: &'a FilterSpec, ticks: &'a Ticks<'a>) -> Self {
+    pub(crate) fn new(part: &L0Part<'_>, filter: &'a FilterSpec, ticks: &'a Ticks<'a>) -> Self {
         if filter.is_empty() {
             return Self {
                 filter: None,
                 has_more: false,
+                ids: std::cell::OnceCell::new(),
                 own: Vec::new(),
                 any: None,
                 steps: 1,
                 ticks,
             };
         }
-        let own = if filter.own.is_empty() { Vec::new() } else { table.own.checks(filter, ticks) };
+        let own = if filter.own.is_empty() { Vec::new() } else { part.own.checks(filter, ticks) };
         let any = if filter.has_any() {
-            Some(Box::new(build_any_table_filters(table, filter.any_groups(), ticks)))
+            Some(Box::new(build_any_table_filters(part, filter.any_groups(), ticks)))
         } else {
             None
         };
-        let has_more = !filter.has_only_customer_and_own_local();
+        let has_more = !filter.has_only_customer_ids_and_own_local();
         let steps = filter.steps();
-        Self { filter: Some(filter), has_more, own, any, steps, ticks }
+        Self {
+            filter: Some(filter),
+            has_more,
+            ids: std::cell::OnceCell::new(),
+            own,
+            any,
+            steps,
+            ticks,
+        }
+    }
+
+    /// Resolves and returns sorted unique live local slots allowed by a top-level positive `ids`
+    /// filter, if any.
+    #[inline]
+    pub(crate) fn included_places(&self, part: &L0Part<'_>) -> Option<&[u32]> {
+        let idf = self.filter?.id_filter.as_deref()?;
+        self.ids
+            .get_or_init(|| resolve_ids(part, idf, self.ticks))
+            .as_deref()
+            .and_then(ResolvedIds::included_places)
+    }
+
+    /// Whether a top-level positive `ids` filter already resolved to zero live slots in this table.
+    #[inline]
+    fn is_resolved_empty(&self) -> bool {
+        matches!(self.ids.get(), Some(Some(resolved)) if matches!(**resolved, ResolvedIds::Empty))
     }
 
     /// Whether it allows the document at a place in the table it was made for.
     #[inline]
-    pub(crate) fn allows(&self, table: &L0Inner, place: u32) -> bool {
+    pub(crate) fn allows(&self, part: &L0Part<'_>, place: u32) -> bool {
         self.filter.is_none_or(|filter| {
             // Most searches are for one customer, and this leaves out most documents of others.
-            let customer = table.docs[place as usize].doc.tenant_id;
+            let customer = part.docs[place as usize].doc.tenant_id;
             filter.tenant_id.is_none_or(|wanted| wanted == customer)
-                && self.passes(filter, table, place)
+                && self.passes(filter, part, place)
         })
     }
 
     /// A call of its own, or `allows` gets too large to be inlined into the loops over documents.
     #[inline(never)]
-    fn passes(&self, filter: &FilterSpec, table: &L0Inner, place: u32) -> bool {
+    fn passes(&self, filter: &FilterSpec, part: &L0Part<'_>, place: u32) -> bool {
         // The list of the word had a look, unless there is much to compare for each document.
         if self.steps > 1 {
             self.ticks.tick(self.steps);
         }
-        (!self.has_more || filter.matches_built_in(&table.docs[place as usize].doc))
-            && table.own.passes(place, &self.own)
+        if let Some(idf) = filter.id_filter.as_deref() {
+            if !self.allows_id(part, idf, place) {
+                return false;
+            }
+        }
+        (!self.has_more || filter.matches_built_in_without_ids(&part.docs[place as usize].doc))
+            && part.own.passes(place, &self.own)
             && self
                 .any
                 .as_deref()
-                .is_none_or(|groups| passes_any_table_filters(groups, table, place))
+                .is_none_or(|groups| passes_any_table_filters(groups, part, place))
+    }
+
+    #[inline(never)]
+    fn allows_id(&self, part: &L0Part<'_>, idf: &crate::doc::IdFilter, place: u32) -> bool {
+        self.ids
+            .get_or_init(|| resolve_ids(part, idf, self.ticks))
+            .as_deref()
+            .is_none_or(|ids| ids.allows(place))
     }
 }
 
 #[inline(never)]
 fn build_any_table_filters<'a>(
-    table: &L0Inner,
+    part: &L0Part<'_>,
     groups: &'a [Vec<FilterSpec>],
     ticks: &'a Ticks<'a>,
 ) -> Vec<Vec<TableFilter<'a>>> {
     groups
         .iter()
-        .map(|group| group.iter().map(|branch| TableFilter::new(table, branch, ticks)).collect())
+        .map(|group| group.iter().map(|branch| TableFilter::new(part, branch, ticks)).collect())
         .collect()
 }
 
 #[inline(never)]
-fn passes_any_table_filters(groups: &[Vec<TableFilter<'_>>], table: &L0Inner, place: u32) -> bool {
-    groups.iter().all(|group| group.iter().any(|branch| branch.allows(table, place)))
+fn passes_any_table_filters(
+    groups: &[Vec<TableFilter<'_>>],
+    part: &L0Part<'_>,
+    place: u32,
+) -> bool {
+    groups.iter().all(|group| group.iter().any(|branch| branch.allows(part, place)))
 }
 
 /// The different words of a table, each with its stem.
@@ -614,20 +832,25 @@ impl<'a> L0Parts<'a> {
         self.iter().map(|p| p.postings.get(stem).map_or(0, |list| p.live_df(list))).sum()
     }
 
-    /// Whether any live document allowed by `filter` has `stem` in `field_mask`.
-    fn has_live_in_field(
+    /// Whether any live document allowed by `filter` has `stem` in `field_mask`, reusing one
+    /// lazily prepared `TableFilter` per L0 part across probes.
+    fn has_live_in_field_with<'f>(
         &self,
         stem: &str,
         field_mask: FieldMask,
-        filter: &FilterSpec,
-        ticks: &Ticks<'_>,
+        filter: &'f FilterSpec,
+        filtered: bool,
+        filters: &mut [Option<TableFilter<'f>>; 2],
+        ticks: &'f Ticks<'f>,
     ) -> bool {
-        let filtered = !filter.is_empty();
-        for part in self.iter() {
+        for (slot, part) in self.0.iter().enumerate() {
+            let Some(part) = part.as_ref() else { continue };
             let Some(plist) = part.postings.get(stem) else { continue };
+            if filtered && filters[slot].as_ref().is_some_and(TableFilter::is_resolved_empty) {
+                continue;
+            }
             let all_live = part.len() == part.docs.len();
             let live = (!all_live).then(|| part.live());
-            let table_filter = filtered.then(|| TableFilter::new(part, filter, ticks));
             for (i, p) in plist.iter().enumerate() {
                 ticks.turn(i);
                 let place = p.local_idx();
@@ -636,8 +859,13 @@ impl<'a> L0Parts<'a> {
                         continue;
                     }
                 }
-                if let Some(ref tf_filter) = table_filter {
-                    if !tf_filter.allows(part, place) {
+                if filtered {
+                    let tf =
+                        filters[slot].get_or_insert_with(|| TableFilter::new(part, filter, ticks));
+                    if !tf.allows(part, place) {
+                        if tf.is_resolved_empty() {
+                            break;
+                        }
                         continue;
                     }
                 }
@@ -1726,8 +1954,20 @@ impl L0Memtable {
         let ticks = Ticks::new(&clock);
         for part in self.read().iter() {
             let filter = TableFilter::new(part, filter, &ticks);
-            let allowed = (0..).zip(&part.docs).filter(|&(place, _)| part.allows(place, &filter));
-            ids.extend(allowed.map(|(_, d)| d.doc.id));
+            if let Some(places) = filter.included_places(part).filter(|p| p.len() < part.docs.len())
+            {
+                ids.extend(
+                    places
+                        .iter()
+                        .copied()
+                        .filter(|&place| part.allows(place, &filter))
+                        .map(|place| part.docs[place as usize].doc.id),
+                );
+            } else {
+                let allowed =
+                    (0..).zip(&part.docs).filter(|&(place, _)| part.allows(place, &filter));
+                ids.extend(allowed.map(|(_, d)| d.doc.id));
+            }
         }
         ids
     }
@@ -1936,7 +2176,6 @@ impl L0Memtable {
             if CAPPED && total > max_matches {
                 break;
             }
-            let wanted = Wanted::new(part, &ticks, filter, exclude, field_mask, field_weights);
             let list = |(i, stem): (usize, &String)| {
                 let list = part.postings.get(stem)?;
                 let known = term_idfs.and_then(|idfs| idfs.get(i).copied());
@@ -1948,6 +2187,7 @@ impl L0Memtable {
             if lists.is_empty() || (require_all && lists.len() < stems.len()) {
                 continue;
             }
+            let wanted = Wanted::new(part, &ticks, filter, exclude, field_mask, field_weights);
             // Where each word is in what `found` gives, and the most that all words as typed add.
             let typed = typed.map(|typed| {
                 let has_list = |stem: &&String| part.postings.contains_key(*stem);
@@ -2091,7 +2331,6 @@ impl L0Memtable {
         let (mut page, mut total) = (Page::new(sort_by, limit, &ticks), 0u64);
         let mut facets = facets_out.as_deref().map(FacetCounter::new);
         for part in parts.iter() {
-            let wanted = Wanted::new(part, &ticks, filter, exclude, field_mask, field_weights);
             let list = |&i: &usize| {
                 let list = part.postings.get(&flat_stems[i])?;
                 let known = term_idfs.and_then(|idfs| idfs.get(i).copied());
@@ -2104,6 +2343,7 @@ impl L0Memtable {
             if lists.iter().any(Vec::is_empty) {
                 continue;
             }
+            let wanted = Wanted::new(part, &ticks, filter, exclude, field_mask, field_weights);
             // For each group its lists, with where each word is in what `found` gives, and the most that all
             // words as typed add.
             let typed = typed.map(|typed| {
@@ -2216,7 +2456,6 @@ impl L0Memtable {
                 }
                 None => bm25f_score_from_qtf(idf, p.packed_tf()),
             };
-            let wanted = Wanted::new(guard, &ticks, filter, exclude, field_mask, field_weights);
             let mut lists: Vec<&[L0Posting]> = Vec::with_capacity(stems.len());
             let mut idfs: Vec<f32> = Vec::with_capacity(stems.len());
             let n_docs = total_corpus_docs.max(1);
@@ -2231,6 +2470,7 @@ impl L0Memtable {
                     .unwrap_or_else(|| idf(n_docs, parts.live_df(st)));
                 idfs.push(tidf);
             }
+            let wanted = Wanted::new(guard, &ticks, filter, exclude, field_mask, field_weights);
             let mut cursors = vec![0usize; lists.len()];
             let mut term_pos: Vec<&[u32]> = Vec::with_capacity(stems.len());
             let steps = 1 + lists.len() as u32 / 8;
@@ -2320,6 +2560,24 @@ impl L0Memtable {
         let mut facets = facets_out.as_deref().map(FacetCounter::new);
         for part in parts.iter() {
             let wanted = Wanted::new(part, &ticks, filter, exclude, FieldMask::All, None);
+            if let Some(places) =
+                wanted.filter.included_places(part).filter(|p| p.len() < part.docs.len())
+            {
+                for (i, &place) in places.iter().enumerate() {
+                    ticks.turn(i);
+                    if wanted.allows(place) {
+                        total += 1;
+                        if total > max_matches {
+                            return (Vec::new(), total);
+                        }
+                        if let Some(facets) = &mut facets {
+                            facets.add(&part.docs[place as usize].doc, part.base + place);
+                        }
+                        page.offer(part, place, 1.0, None);
+                    }
+                }
+                continue;
+            }
             for (place, entry) in (0..).zip(&part.docs) {
                 ticks.turn(place as usize);
                 if wanted.allows(place) {
@@ -2358,31 +2616,42 @@ impl L0Memtable {
         }
     }
 
-    /// Whether any live document in memory allowed by `filter` has `stem` in `field_mask`.
-    pub(crate) fn has_live_term(
+    /// Whether any live document in memory allowed by `filter` has one of `exact_stems` or a word
+    /// starting with `prefix` in `field_mask`. Reuses at most one prepared `TableFilter` per L0
+    /// part across all exact, synonym, and prefix probes.
+    pub(crate) fn has_live_terms_or_prefix(
         &self,
-        stem: &str,
-        field_mask: FieldMask,
-        filter: &FilterSpec,
-        ticks: &Ticks<'_>,
-    ) -> bool {
-        !self.is_empty() && self.read().has_live_in_field(stem, field_mask, filter, ticks)
-    }
-
-    /// Whether any live document in memory allowed by `filter` has a word starting with `prefix`
-    /// in `field_mask`.
-    pub(crate) fn has_prefix(
-        &self,
+        exact_stems: &[String],
         prefix: &str,
         field_mask: FieldMask,
         filter: &FilterSpec,
         ticks: &Ticks<'_>,
     ) -> bool {
-        if self.is_empty() || prefix.is_empty() || prefix.contains('\0') {
+        if self.is_empty() {
+            return false;
+        }
+        let tables = self.read();
+        let filtered = !filter.is_empty();
+        let mut filters: [Option<TableFilter<'_>>; 2] = [None, None];
+        let mut checked_stems: KeyedSet<&str> = KeyedSet::default();
+        for stem in exact_stems {
+            if checked_stems.insert(stem.as_str())
+                && tables.has_live_in_field_with(
+                    stem,
+                    field_mask,
+                    filter,
+                    filtered,
+                    &mut filters,
+                    ticks,
+                )
+            {
+                return true;
+            }
+        }
+        if prefix.is_empty() || prefix.contains('\0') {
             return false;
         }
         let start = format!("\0{prefix}");
-        let tables = self.read();
         for part in tables.iter() {
             for n in ticks.each(part.surfaces.with(&start, part.seen_words)) {
                 let in_field = match field_mask {
@@ -2392,10 +2661,20 @@ impl L0Memtable {
                     }
                     _ => true,
                 };
-                if in_field
-                    && tables.has_live_in_field(part.surfaces.stem(n), field_mask, filter, ticks)
-                {
-                    return true;
+                if in_field {
+                    let stem = part.surfaces.stem(n);
+                    if checked_stems.insert(stem)
+                        && tables.has_live_in_field_with(
+                            stem,
+                            field_mask,
+                            filter,
+                            filtered,
+                            &mut filters,
+                            ticks,
+                        )
+                    {
+                        return true;
+                    }
                 }
             }
         }
@@ -4069,5 +4348,342 @@ mod tests {
         assert!(!mem.fresh.inner.read().postings.contains_key("overflowword"));
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn table_filter_id_resolution_respects_dual_table_mvcc_and_snapshots() {
+        let schema = IndexSchema::default();
+        let make = |id: u64, title: &str, tenant_id: u32| DocInput {
+            id,
+            tenant_id,
+            title: title.into(),
+            body: "common".into(),
+            ..Default::default()
+        };
+        let mem = L0Memtable::empty([1.0; 4]);
+        let initial: Vec<DocInput> =
+            (1..=40u64).map(|id| make(id, "v1", ((id % 3) + 1) as u32)).collect();
+        mem.insert_batch(initial, &[], &schema, || Ok(())).unwrap();
+        let mem = mem.newest();
+
+        // Split into `older` + `fresh`, then update some IDs and delete others in `fresh`.
+        let mem = mem.split(0, [1.0; 4]);
+        let updates = vec![
+            make(5, "v2", 1),
+            make(15, "v2", 2),
+            make(25, "v2", 3),
+            make(41, "fresh_only", 1),
+            make(42, "fresh_only", 2),
+        ];
+        mem.insert_batch(updates, &[10, 20], &schema, || Ok(())).unwrap();
+        let snap_before = mem.newest();
+
+        // Land another write on the same `fresh` table AFTER `snap_before` was captured:
+        // `snap_before` must still see the v2/v1 versions and NOT doc 43 or the delete of 5.
+        mem.insert_batch(vec![make(43, "v3", 1)], &[5], &schema, || Ok(())).unwrap();
+        let snap_after = mem.newest();
+
+        let clock = Clock::new(Some(0), None);
+        let all_ids: Vec<u64> = vec![43, 41, 5, 10, 15, 20, 25, 30, 5, 999]; // unsorted + dup + missing
+        let mut filter = FilterSpec::default();
+        filter.id_filter_mut().ids = Some(all_ids);
+        filter.id_filter_mut().exclude_ids = Some(vec![25, 30]);
+
+        let (hits_before, total_before) = snap_before.search_match_all(
+            &clock,
+            &filter,
+            L0Exclude::Stems(&[]),
+            SortBy::IdAsc,
+            100,
+            u64::MAX,
+            None,
+        );
+        let ids_before: Vec<u64> = hits_before.iter().map(|h| h.id).collect();
+        assert_eq!(ids_before, vec![5, 15, 41]);
+        assert_eq!(total_before, 3);
+        assert_eq!(snap_before.doc_at(hits_before[0].slot).unwrap().title, "v2");
+
+        let (hits_after, total_after) = snap_after.search_match_all(
+            &clock,
+            &filter,
+            L0Exclude::Stems(&[]),
+            SortBy::IdAsc,
+            100,
+            u64::MAX,
+            None,
+        );
+        let ids_after: Vec<u64> = hits_after.iter().map(|h| h.id).collect();
+        assert_eq!(ids_after, vec![15, 41, 43]);
+        assert_eq!(total_after, 3);
+
+        // Term search with the same filter must match identical IDs in both snapshots.
+        let stems = vec!["common".to_owned()];
+        let (term_before, term_total_before) = snap_before.search_terms(
+            &clock,
+            &stems,
+            None,
+            false,
+            FieldMask::All,
+            &filter,
+            L0Exclude::Stems(&[]),
+            None,
+            false,
+            50,
+            SortBy::IdAsc,
+            100,
+            u64::MAX,
+            None,
+            None,
+        );
+        assert_eq!(term_before.iter().map(|h| h.id).collect::<Vec<_>>(), vec![5, 15, 41]);
+        assert_eq!(term_total_before, 3);
+    }
+
+    #[test]
+    fn filtered_prefix_probe_resolves_l0_id_filter_at_most_once_per_part() {
+        let schema = IndexSchema::default();
+        let mem = L0Memtable::empty([1.0; 4]);
+        // 120 distinct surfaces sharing prefix "pre", plus one unrelated doc (id = 999) so we
+        // test both empty-resolved and non-empty-resolved ID filters.
+        let mut docs: Vec<DocInput> = (1..=120u64)
+            .map(|id| DocInput {
+                id,
+                title: format!("preword{id}"),
+                body: format!("prebody{id}"),
+                ..Default::default()
+            })
+            .collect();
+        docs.push(DocInput {
+            id: 999,
+            title: "unrelated".into(),
+            body: "other".into(),
+            ..Default::default()
+        });
+        mem.insert_batch(docs, &[], &schema, || Ok(())).unwrap();
+        let single_part = mem.newest();
+
+        // Also build a two-part L0 (`older` + `fresh`) with distinct "pre*" surfaces in `fresh`.
+        let split_mem = single_part.split(0, [1.0; 4]);
+        let fresh_docs: Vec<DocInput> = (121..=200u64)
+            .map(|id| DocInput {
+                id,
+                title: format!("preword{id}"),
+                body: format!("prebody{id}"),
+                ..Default::default()
+            })
+            .collect();
+        split_mem.insert_batch(fresh_docs, &[], &schema, || Ok(())).unwrap();
+        let two_parts = split_mem.newest();
+
+        let clock = Clock::new(Some(0), None);
+        let ticks = Ticks::new(&clock);
+        let exact_stems = vec!["pre".to_owned(), "preword1".to_owned(), "preword2".to_owned()];
+
+        // Filter 1: 500 IDs matching zero live docs in L0.
+        let mut no_match_filter = FilterSpec::default();
+        no_match_filter.id_filter_mut().ids = Some((10_000..10_500).collect());
+
+        // Filter 2: 500 IDs including live doc 999 (which lacks any "pre*" surface), so the
+        // resolved ID set is non-empty and every surface still probes `TableFilter::allows`.
+        let mut non_empty_filter = FilterSpec::default();
+        let mut ids: Vec<u64> = (10_000..10_499).collect();
+        ids.push(999);
+        non_empty_filter.id_filter_mut().ids = Some(ids);
+
+        for (label, filter) in
+            [("empty_ids", &no_match_filter), ("non_empty_ids", &non_empty_filter)]
+        {
+            ID_FILTER_RESOLVES.with(|c| c.set(0));
+            assert!(!single_part.has_live_terms_or_prefix(
+                &exact_stems,
+                "pre",
+                FieldMask::All,
+                filter,
+                &ticks,
+            ));
+            let single_resolves = ID_FILTER_RESOLVES.with(std::cell::Cell::get);
+            assert!(
+                single_resolves <= 1,
+                "single-part {label}: expected <= 1 ID resolution across 120 surfaces, got {single_resolves}"
+            );
+
+            ID_FILTER_RESOLVES.with(|c| c.set(0));
+            assert!(!two_parts.has_live_terms_or_prefix(
+                &exact_stems,
+                "pre",
+                FieldMask::All,
+                filter,
+                &ticks,
+            ));
+            let two_resolves = ID_FILTER_RESOLVES.with(std::cell::Cell::get);
+            assert!(
+                two_resolves <= 2,
+                "two-part {label}: expected <= 2 ID resolutions across 200 surfaces, got {two_resolves}"
+            );
+        }
+    }
+
+    #[test]
+    fn absent_term_or_missing_required_word_runs_zero_l0_id_resolutions() {
+        let dir = std::env::temp_dir().join(format!("talon_l0_lazy_ids_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let engine = crate::TalonEngine::create_empty(&dir, IndexSchema::default()).unwrap();
+        let docs: Vec<DocInput> = (1..=50u64)
+            .map(|id| DocInput {
+                id,
+                title: format!("alpha item {id}"),
+                body: "beta common".into(),
+                ..Default::default()
+            })
+            .collect();
+        engine.upsert_batch_live(docs).unwrap();
+        assert_eq!(engine.stats().unwrap().1.memory_documents, 50);
+
+        let mut filter = FilterSpec::default();
+        filter.id_filter_mut().ids = Some((1..=2_000u64).step_by(2).collect());
+
+        let snap = engine.snap.load_full();
+        let clock = Clock::new(Some(0), None);
+
+        // 1. `search_terms`: single absent term.
+        ID_FILTER_RESOLVES.with(|c| c.set(0));
+        let (hits, total) = snap.l0.search_terms(
+            &clock,
+            &["absentword".to_owned()],
+            None,
+            false,
+            FieldMask::All,
+            &filter,
+            L0Exclude::Stems(&[]),
+            None,
+            false,
+            50,
+            SortBy::Relevance,
+            10,
+            u64::MAX,
+            None,
+            None,
+        );
+        assert!(hits.is_empty() && total == 0);
+        assert_eq!(ID_FILTER_RESOLVES.with(std::cell::Cell::get), 0);
+
+        // 2. `search_terms`: `require_all = true` with one present and one absent term.
+        ID_FILTER_RESOLVES.with(|c| c.set(0));
+        let (hits, total) = snap.l0.search_terms(
+            &clock,
+            &["alpha".to_owned(), "absentword".to_owned()],
+            None,
+            true,
+            FieldMask::All,
+            &filter,
+            L0Exclude::Stems(&[]),
+            None,
+            false,
+            50,
+            SortBy::Relevance,
+            10,
+            u64::MAX,
+            None,
+            None,
+        );
+        assert!(hits.is_empty() && total == 0);
+        assert_eq!(ID_FILTER_RESOLVES.with(std::cell::Cell::get), 0);
+
+        // 3. `search_synonym_and`: one group missing from L0.
+        ID_FILTER_RESOLVES.with(|c| c.set(0));
+        let (hits, total) = snap.l0.search_synonym_and(
+            &clock,
+            &[vec![0], vec![1]],
+            &["alpha".to_owned(), "absentword".to_owned()],
+            None,
+            FieldMask::All,
+            &filter,
+            L0Exclude::Stems(&[]),
+            None,
+            50,
+            SortBy::Relevance,
+            10,
+            u64::MAX,
+            None,
+            None,
+        );
+        assert!(hits.is_empty() && total == 0);
+        assert_eq!(ID_FILTER_RESOLVES.with(std::cell::Cell::get), 0);
+
+        // 4. `search_phrase`: phrase containing an absent word.
+        ID_FILTER_RESOLVES.with(|c| c.set(0));
+        let (hits, total) = snap.l0.search_phrase(
+            &clock,
+            &["alpha".to_owned(), "absentword".to_owned()],
+            0,
+            FieldMask::All,
+            None,
+            None,
+            &filter,
+            L0Exclude::Stems(&[]),
+            50,
+            SortBy::Relevance,
+            10,
+            u64::MAX,
+            None,
+        );
+        assert!(hits.is_empty() && total == 0);
+        assert_eq!(ID_FILTER_RESOLVES.with(std::cell::Cell::get), 0);
+
+        // 5. `QueryKind::Combined`: required sub-clause absent from L0 (`combined::search_memory`).
+        let combined_req = crate::SearchRequest {
+            query: crate::QueryKind::Combined {
+                all: vec![
+                    crate::QueryKind::Terms {
+                        terms: vec!["alpha".into()],
+                        require_all: true,
+                        field_mask: FieldMask::All,
+                        highlight: false,
+                    },
+                    crate::QueryKind::Terms {
+                        terms: vec!["absentword".into()],
+                        require_all: true,
+                        field_mask: FieldMask::All,
+                        highlight: false,
+                    },
+                ],
+                any: Vec::new(),
+                none: Vec::new(),
+                prefer: Vec::new(),
+                highlight: false,
+            },
+            filter: filter.clone(),
+            limit: 10,
+            ..Default::default()
+        };
+        ID_FILTER_RESOLVES.with(|c| c.set(0));
+        let res = engine.search(&combined_req).unwrap();
+        assert!(res.hits.is_empty() && res.total_hits == 0);
+        assert_eq!(ID_FILTER_RESOLVES.with(std::cell::Cell::get), 0);
+
+        // Sanity check: a matching query resolves the ID filter once and returns all 25 odd docs.
+        ID_FILTER_RESOLVES.with(|c| c.set(0));
+        let (_, total) = snap.l0.search_terms(
+            &clock,
+            &["alpha".to_owned()],
+            None,
+            false,
+            FieldMask::All,
+            &filter,
+            L0Exclude::Stems(&[]),
+            None,
+            false,
+            50,
+            SortBy::IdAsc,
+            50,
+            u64::MAX,
+            None,
+            None,
+        );
+        assert_eq!(total, 25);
+        assert_eq!(ID_FILTER_RESOLVES.with(std::cell::Cell::get), 1);
+
+        drop((snap, engine));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

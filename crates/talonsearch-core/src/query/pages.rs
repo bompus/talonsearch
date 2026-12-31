@@ -2,7 +2,7 @@
 //! each page.
 
 use super::cursor::InternalHit;
-use super::filter::{resolve_filter_cached, top_k_by_ext_id};
+use super::filter::{resolve_prepared_filter_cached, top_k_by_ext_id, PreparedFilter};
 use super::near::{self, Found};
 use super::plan::has_score;
 use super::sorted::{read_scores, scored, unsorted};
@@ -461,8 +461,9 @@ impl ById {
                 sources.push((seg_idx, first, source));
             }
         };
+        let prepared_filter = PreparedFilter::new(&req.filter);
         for (i, (seg, dead)) in snap.segments.iter().zip(&snap.tombstones).enumerate() {
-            let filter = resolve_filter_cached(seg, &req.filter, ticks);
+            let filter = resolve_prepared_filter_cached(seg, prepared_filter, ticks);
             let few = seg.meta.doc_count / 8;
             let live = |d: &u32| !dead.contains(*d) && is_after(seg.external_id(*d));
             let sorted = |docs: &mut dyn Iterator<Item = u32>, most: usize| {
@@ -485,12 +486,23 @@ impl ById {
         let mut in_memory: Vec<IdAndDoc> = Vec::new();
         for part in snap.l0.read().iter() {
             let filter = TableFilter::new(part, &req.filter, ticks);
-            let ids = (0..).zip(&part.docs).map(|(place, d)| (d.doc.id, place));
-            let wanted = ids.filter(|&(id, place)| {
-                ticks.tick(1);
-                is_after(id) && part.allows(place, &filter)
-            });
-            in_memory.extend(wanted.map(|(id, place)| (id, part.base + place)));
+            if let Some(places) = filter.included_places(part).filter(|p| p.len() < part.docs.len())
+            {
+                for &place in places {
+                    ticks.tick(1);
+                    let id = part.docs[place as usize].doc.id;
+                    if is_after(id) && part.allows(place, &filter) {
+                        in_memory.push((id, part.base + place));
+                    }
+                }
+            } else {
+                let ids = (0..).zip(&part.docs).map(|(place, d)| (d.doc.id, place));
+                let wanted = ids.filter(|&(id, place)| {
+                    ticks.tick(1);
+                    is_after(id) && part.allows(place, &filter)
+                });
+                in_memory.extend(wanted.map(|(id, place)| (id, part.base + place)));
+            }
         }
         crate::sort::unstable(&mut in_memory);
         if descending {

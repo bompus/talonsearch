@@ -2934,6 +2934,219 @@ fn primary_id_filter_works_for_numeric_text_and_several_indexes() {
 }
 
 #[test]
+fn l0_and_l1_id_filter_matrix_sorted_unsorted_any_and_text_id() {
+    use talonsearch_core::{FieldMask, FilterSpec, IndexSchema, QueryKind, SearchBody, SortBy};
+
+    // 1. L0 numeric engine with updates, deletes, and varied ID-set sizes (linear, bsearch, bitset).
+    let l0_dir = temp_dir("l0_id_filter_matrix");
+    let l0_eng = TalonEngine::open_or_create(&l0_dir.0, IndexSchema::default()).unwrap();
+    let make_doc = |id: u64, title_suffix: &str| DocInput {
+        id,
+        tenant_id: ((id % 4) + 1) as u32,
+        status: if id % 3 == 0 { "active".into() } else { "draft".into() },
+        category: if id % 5 == 0 { "news".into() } else { "docs".into() },
+        year: 2020 + (id % 6) as u32,
+        title: format!("shared item {id} {title_suffix}"),
+        body: format!("shared body content {}", id % 11),
+        ..Default::default()
+    };
+    let mut live_map: std::collections::BTreeMap<u64, DocInput> =
+        (1..=200u64).map(|id| (id, make_doc(id, "v1"))).collect();
+    l0_eng.upsert_batch_live(live_map.values().cloned().collect()).unwrap();
+
+    // Overwrite 20 docs and delete 15 docs in L0 so retired slots exist alongside live slots.
+    let updated: Vec<DocInput> = (1..=200u64).step_by(10).map(|id| make_doc(id, "v2")).collect();
+    for d in &updated {
+        live_map.insert(d.id, d.clone());
+    }
+    let deleted: Vec<u64> = (3..=198u64).step_by(13).filter(|id| id % 10 != 1).collect();
+    for &id in &deleted {
+        live_map.remove(&id);
+    }
+    l0_eng.write_batch_live(updated, &deleted).unwrap();
+    assert_eq!(l0_eng.stats().unwrap().1.memory_documents, live_map.len());
+
+    let check_filter = |eng: &TalonEngine,
+                        live: &std::collections::BTreeMap<u64, DocInput>,
+                        label: &str,
+                        filter: FilterSpec| {
+        let mut expected: Vec<u64> =
+            live.values().filter(|d| filter.matches_doc(d)).map(|d| d.id).collect();
+        expected.sort_unstable();
+
+        for (qname, query) in [
+            ("match_all", QueryKind::MatchAll),
+            (
+                "terms",
+                QueryKind::Terms {
+                    terms: vec!["shared".into()],
+                    require_all: false,
+                    field_mask: FieldMask::All,
+                    highlight: false,
+                },
+            ),
+        ] {
+            let req = SearchRequest {
+                query,
+                filter: filter.clone(),
+                sort_by: SortBy::IdAsc,
+                limit: 500,
+                need_exact_total: true,
+                need_facets: true,
+                ..Default::default()
+            };
+            let res = eng.search(&req).unwrap();
+            let got: Vec<u64> = res.hits.iter().map(|h| h.id).collect();
+            assert_eq!(got, expected, "label={label} query={qname}");
+            assert_eq!(res.total_hits as usize, expected.len(), "total label={label} q={qname}");
+        }
+    };
+
+    // Small (<= 8), medium (12), large (100 -> dense PlaceBits), empty, unsorted + duplicates.
+    let mut f_small = FilterSpec::default();
+    f_small.id_filter_mut().ids = Some(vec![1, 3, 11, 200, 999]);
+    check_filter(&l0_eng, &live_map, "l0_small_sorted", f_small);
+
+    let mut f_med = FilterSpec::default();
+    f_med.id_filter_mut().ids = Some((1..=120u64).step_by(10).collect());
+    check_filter(&l0_eng, &live_map, "l0_med_bsearch", f_med);
+
+    let mut f_large = FilterSpec::default();
+    f_large.id_filter_mut().ids = Some((1..=200u64).step_by(2).collect());
+    check_filter(&l0_eng, &live_map, "l0_large_bitset", f_large);
+
+    let mut f_empty = FilterSpec::default();
+    f_empty.id_filter_mut().ids = Some(vec![]);
+    check_filter(&l0_eng, &live_map, "l0_empty_ids", f_empty);
+
+    let mut f_unsorted = FilterSpec::default();
+    f_unsorted.id_filter_mut().ids = Some(vec![191, 1, 51, 191, 11, 9999, 2, 100, 2]);
+    f_unsorted.id_filter_mut().exclude_ids = Some(vec![100, 11, 555]);
+    check_filter(&l0_eng, &live_map, "l0_unsorted_with_exclude", f_unsorted);
+
+    let mut f_ex_large = FilterSpec::default();
+    f_ex_large.id_filter_mut().exclude_ids = Some((1..=200u64).rev().step_by(2).collect());
+    check_filter(&l0_eng, &live_map, "l0_large_unsorted_exclude", f_ex_large);
+
+    let mut f_combo =
+        FilterSpec { tenant_id: Some(2), status: Some("active".into()), ..Default::default() };
+    f_combo.id_filter_mut().ids = Some((1..=200u64).step_by(3).collect());
+    check_filter(&l0_eng, &live_map, "l0_ids_with_tenant_status", f_combo);
+
+    // Nested `any` groups combining large unsorted `ids` and `exclude_ids`.
+    let mut br1 = FilterSpec::default();
+    br1.id_filter_mut().ids = Some((2..=140u64).rev().step_by(2).collect());
+    let mut br2 = FilterSpec { status: Some("active".into()), ..Default::default() };
+    br2.id_filter_mut().exclude_ids = Some((1..=100u64).collect());
+    let mut f_any = FilterSpec::default();
+    f_any.push_any_group(vec![br1, br2]);
+    check_filter(&l0_eng, &live_map, "l0_nested_any_ids", f_any.clone());
+
+    // Top-level `ids` AND nested `any` with `id_filter`.
+    f_any.id_filter_mut().ids = Some((1..=200u64).step_by(3).collect());
+    check_filter(&l0_eng, &live_map, "l0_top_ids_and_nested_any", f_any);
+
+    // 2. L0 `text_id` engine with MatchAll, Terms, `exclude_ids`, and nested `any`.
+    let text_dir = temp_dir("l0_text_id_matrix");
+    let text_schema: IndexSchema = serde_json::from_value(serde_json::json!({
+        "fields": { "sku": "text_id", "title": "title", "body": "text", "tag": "filter" }
+    }))
+    .unwrap();
+    let text_eng = TalonEngine::open_or_create(&text_dir.0, text_schema).unwrap();
+    let text_docs: Vec<DocInput> = (1..=80u64)
+        .map(|i| {
+            text_eng
+                .mapper()
+                .read_doc(
+                    serde_json::json!({
+                        "sku": format!("sku-{i:03}"),
+                        "title": format!("widget {i}"),
+                        "body": "common text",
+                        "tag": if i % 2 == 0 { "even" } else { "odd" }
+                    })
+                    .as_object()
+                    .unwrap(),
+                )
+                .unwrap()
+        })
+        .collect();
+    text_eng.upsert_batch_live(text_docs).unwrap();
+    assert_eq!(text_eng.stats().unwrap().1.memory_documents, 80);
+
+    let want_skus: Vec<String> = (1..=80u64).step_by(3).map(|i| format!("sku-{i:03}")).collect();
+    for q in ["", "common"] {
+        let body: SearchBody = serde_json::from_value(serde_json::json!({
+            "q": q,
+            "filter": { "sku": want_skus },
+            "limit": 100
+        }))
+        .unwrap();
+        let req = body.into_search_request(text_eng.mapper()).unwrap();
+        let mut got: Vec<String> =
+            text_eng.search(&req).unwrap().hits.into_iter().map(|h| h.key.unwrap()).collect();
+        got.sort();
+        assert_eq!(got, want_skus, "text_id L0 q={q:?}");
+
+        let any_body: SearchBody = serde_json::from_value(serde_json::json!({
+            "q": q,
+            "filter": {
+                "any": [
+                    { "sku": ["sku-001", "sku-003", "sku-079"] },
+                    { "tag": "even", "sku": { "not": (2..=76u64).step_by(2).map(|i| format!("sku-{i:03}")).collect::<Vec<_>>() } }
+                ]
+            },
+            "limit": 100
+        }))
+        .unwrap();
+        let any_req = any_body.into_search_request(text_eng.mapper()).unwrap();
+        let mut got_any: Vec<String> =
+            text_eng.search(&any_req).unwrap().hits.into_iter().map(|h| h.key.unwrap()).collect();
+        got_any.sort();
+        assert_eq!(got_any, vec!["sku-001", "sku-003", "sku-078", "sku-079", "sku-080"]);
+    }
+
+    // 3. Multi-segment L1 engine (3 segments with disjoint & overlapping ranges + tombstones).
+    let l1_dir = temp_dir("l1_multiseg_id_matrix");
+    let l1_eng = TalonEngine::open_or_create(&l1_dir.0, IndexSchema::default()).unwrap();
+    let mut l1_live = std::collections::BTreeMap::new();
+    let seg_batches: [Vec<u64>; 3] = [
+        (1..=100u64).collect(),
+        (75..=175u64).map(|k| k * 2).collect(),
+        (500..=600u64).map(|k| k * 10).collect(),
+    ];
+    for (idx, ids) in seg_batches.into_iter().enumerate() {
+        let batch: Vec<DocInput> =
+            ids.into_iter().map(|id| make_doc(id, &format!("s{idx}"))).collect();
+        for d in &batch {
+            l1_live.insert(d.id, d.clone());
+        }
+        l1_eng.upsert_batch_live(batch).unwrap();
+        l1_eng.flush_l0(1).unwrap();
+    }
+    l1_eng.write_batch_live(vec![], &[1, 100, 150, 5000]).unwrap();
+    for dead in [1, 100, 150, 5000] {
+        l1_live.remove(&dead);
+    }
+    l1_eng.flush_l0(1).unwrap();
+    assert_eq!(l1_eng.stats().unwrap().1.memory_documents, 0);
+
+    let mut f_l1_sorted = FilterSpec::default();
+    f_l1_sorted.id_filter_mut().ids = Some(
+        (0..=105u64).chain((150..=350u64).step_by(2)).chain((5000..=6010u64).step_by(20)).collect(),
+    );
+    check_filter(&l1_eng, &l1_live, "l1_multiseg_large_sorted", f_l1_sorted);
+
+    let mut f_l1_unsorted = FilterSpec::default();
+    f_l1_unsorted.id_filter_mut().ids = Some(vec![6000, 2, 152, 5010, 99, 150, 1, 350, 152]);
+    check_filter(&l1_eng, &l1_live, "l1_multiseg_unsorted", f_l1_unsorted);
+
+    let mut f_l1_excl = FilterSpec::default();
+    f_l1_excl.id_filter_mut().exclude_ids =
+        Some((1..=100u64).chain((150..=250u64).step_by(2)).collect());
+    check_filter(&l1_eng, &l1_live, "l1_multiseg_large_exclude", f_l1_excl);
+}
+
+#[test]
 fn search_ids_include_scores_ranks_by_relevance_and_streams_json() {
     use talonsearch_core::{command, IdsRequest, IndexSchema};
 

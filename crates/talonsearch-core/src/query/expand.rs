@@ -822,25 +822,25 @@ pub(super) fn has_prefix_match(
     for part in parts {
         let ticks = Ticks::new(part.clock);
         let part_filter = part.filter_for(filter);
-        if exact_stems
-            .iter()
-            .any(|stem| part.l0.has_live_term(stem, field_mask, &part_filter, &ticks))
-            || part.l0.has_prefix(&lower, field_mask, &part_filter, &ticks)
+        if part.l0.has_live_terms_or_prefix(&exact_stems, &lower, field_mask, &part_filter, &ticks)
         {
             return true;
         }
+        let prepared_filter =
+            (!part_filter.is_empty()).then(|| super::filter::PreparedFilter::new(&part_filter));
         for (seg, ts) in part.segments.iter().zip(part.tombstones) {
             if u64::from(seg.meta.doc_count) <= ts.len() {
                 continue;
             }
-            let cf = if part_filter.is_empty() {
-                None
-            } else {
-                let resolved = super::filter::resolve_filter_cached(seg, &part_filter, &ticks);
-                if matches!(resolved, Some(CachedFilter::Empty)) {
-                    continue;
+            let cf = match prepared_filter {
+                None => None,
+                Some(pf) => {
+                    let resolved = super::filter::resolve_prepared_filter_cached(seg, pf, &ticks);
+                    if matches!(resolved, Some(CachedFilter::Empty)) {
+                        continue;
+                    }
+                    resolved
                 }
-                resolved
             };
             for stem in &exact_stems {
                 if seg.dict().lookup_term(stem).is_some_and(|(tid, meta)| {
