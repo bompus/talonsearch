@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::Duration;
-use talonsearch_cdc_common::followed::{inner_query, Dialect, Gate};
+use talonsearch_cdc_common::followed::{inner_query, Dialect, FollowedTable, Gate};
 use talonsearch_cdc_common::{
     write_atomic_file, Column, RowLayout, RowPredicate, RowReader, TableMapping,
 };
@@ -313,14 +313,17 @@ impl Database {
             }
             _ => false,
         };
-        if has_unique_ids && src.where_.is_some() {
-            // Enforce single-column document-ID uniqueness consistently across `check`, polled
-            // `every` syncs, manual `sync`, and live `serve` fills.
-            if let Some(problem) = self.non_unique_where_id(src, mapper.id_name(), false)? {
-                return Err(fail(problem));
+        if src.where_.is_some() {
+            if has_unique_ids {
+                // Enforce single-column document-ID uniqueness consistently across `check`, polled
+                // `every` syncs, manual `sync`, and live `serve` fills.
+                if let Some(problem) = self.non_unique_where_id(src, mapper.id_name(), false)? {
+                    return Err(fail(problem));
+                }
             }
-            // On MySQL/MariaDB, reject binary/blob/BIT/non-UTF-8 document IDs before sampling or
-            // publishing a copy so lossy UTF-8 decoding cannot collide distinct raw keys.
+            // On MySQL/MariaDB, reject binary/blob/BIT/non-UTF-8 document IDs on BOTH filtered
+            // tables and filtered views before sampling or publishing a copy so lossy UTF-8
+            // decoding cannot collide distinct raw keys.
             if let Some(problem) = self.unsupported_mysql_where_copy_id(src, mapper.id_name())? {
                 return Err(fail(problem));
             }
@@ -960,15 +963,17 @@ fn position(group: &str, l: &LiveIndex) -> String {
 
 /// Hashes PostgreSQL `pg_attribute` + `pg_enum` + `pg_attrdef` generation expression +
 /// `pg_class.relfilenode` + immediate single-column ownership unique index OIDs
-/// (`owner_index_oids`) for a table's `source.where` columns so dropping/re-adding a predicate
-/// column, rewriting its type/typmod/heap (`ALTER COLUMN ... TYPE ... USING ...`), changing a
-/// virtual/stored generated column expression, renaming an enum value, or dropping and recreating
-/// the unique ID index under the same table OID is detected on both live catalog polls and
-/// follower restarts.
+/// (`owner_index_oids`) + recursive replica-identity settings (`oid=relreplident:indisreplident_oid`)
+/// for a table's `source.where` columns so dropping/re-adding a predicate column, rewriting its
+/// type/typmod/heap (`ALTER COLUMN ... TYPE ... USING ...`), changing a virtual/stored generated
+/// column expression, renaming an enum value, dropping and recreating the unique ID index, or
+/// switching `REPLICA IDENTITY` under the same table OID is detected on both live catalog polls
+/// and follower restarts.
 pub(crate) fn pg_where_col_sig(
     cols: &[(String, i16, u32, i32, String, String)],
     relfilenodes: &str,
     owner_index_oids: &str,
+    repl_ident: &str,
 ) -> String {
     let mut sorted = cols.to_vec();
     sorted.sort_by(|a, b| {
@@ -988,6 +993,7 @@ pub(crate) fn pg_where_col_sig(
     }
     let _ = std::fmt::Write::write_fmt(&mut buf, format_args!("files:{relfilenodes}\n"));
     let _ = std::fmt::Write::write_fmt(&mut buf, format_args!("owner_idx:{owner_index_oids}\n"));
+    let _ = std::fmt::Write::write_fmt(&mut buf, format_args!("repl:{repl_ident}\n"));
     format!("{:016x}", xxh64(buf.as_bytes()))
 }
 
@@ -998,13 +1004,14 @@ pub(crate) fn pg_where_col_sig_checked(
     found: &[(String, i16, u32, i32, String, String)],
     relfilenodes: &str,
     owner_index_oids: &str,
+    repl_ident: &str,
 ) -> io::Result<String> {
     for col in requested {
         if !found.iter().any(|(name, ..)| name == col) {
             return Err(fail(format!("{table_label} has no `where` column `{col}`")));
         }
     }
-    Ok(pg_where_col_sig(found, relfilenodes, owner_index_oids))
+    Ok(pg_where_col_sig(found, relfilenodes, owner_index_oids, repl_ident))
 }
 
 /// Without the OID (and optional 16-hex `where` column signature), which follow after spaces.
@@ -1043,10 +1050,14 @@ fn needs_fill(
     oid: Option<u32>,
     where_sig: Option<&str>,
 ) -> bool {
-    // An empty one costs nothing to read again, and may be a copy from before the saved position.
-    l.engine().is_ok_and(|engine| is_empty(engine))
-        || !has_copy(l)
-        || !is_up_to_date(data_dir, group, l, oid, where_sig)
+    if !has_copy(l) || !is_up_to_date(data_dir, group, l, oid, where_sig) {
+        return true;
+    }
+    // An empty unfiltered index costs nothing to read again, and may be a copy from before the
+    // saved position. For a filtered index that already has a completed copy AND an up-to-date
+    // `.fill` marker matching the group, table OID, and `where` signature, an empty engine is a
+    // legitimate 0-row subset and must not invalidate the group checkpoint on every restart.
+    l.source.where_.is_none() && l.engine().is_ok_and(|engine| is_empty(engine))
 }
 
 /// Whether an index has a saved fill marker for the same group and table OID (ignoring any
@@ -1180,6 +1191,17 @@ fn check_pg_where_uniqueness_result(result: io::Result<Option<String>>) -> io::R
     match result {
         Ok(None) => Ok(()),
         Ok(Some(why)) => Err(fail(format!("{START_OVER} {why}"))),
+        Err(e) => Err(e),
+    }
+}
+
+/// Evaluates a live PostgreSQL `REPLICA IDENTITY` recheck during `set_look`: switching replica
+/// identity away from the document ID on the table or any partition triggers `START_OVER`, while
+/// transient DB errors propagate untouched so the healthy checkpoint is preserved.
+fn check_pg_where_identity_result(result: io::Result<Vec<String>>) -> io::Result<()> {
+    match result {
+        Ok(problems) if problems.is_empty() => Ok(()),
+        Ok(problems) => Err(fail(format!("{START_OVER} {}", problems.join("; ")))),
         Err(e) => Err(e),
     }
 }
@@ -1623,11 +1645,13 @@ fn follow(
             published.require_right()?;
             let oids = published.oids(&tables);
             let oid_of = |l: &LiveIndex| oid_of(l, &oids);
-            // Capture each filtered table's `pg_attribute` + `pg_enum` + `relfilenode` identity
-            // before filling so DROP+ADD, type/typmod/heap rewrites, enum renames, or dropped
-            // unique ID indexes under the same table OID establish a fresh replication boundary on
-            // both live catalog polls and restarts.
-            let mut where_specs: Vec<(usize, String, Source, String, Vec<String>, String)> =
+            // Capture each filtered table's `pg_attribute` + `pg_enum` + `relfilenode` +
+            // replica-identity signature before filling so DROP+ADD, type/typmod/heap rewrites,
+            // enum renames, dropped unique ID indexes, or replica-identity changes under the same
+            // table OID establish a fresh replication boundary on both live catalog polls and
+            // restarts. Also enforce `REPLICA IDENTITY` on the document ID column up front (across
+            // the table and all partitions) so ID-changing updates cannot leave old IDs searchable.
+            let mut where_specs: Vec<(usize, String, Source, FollowedTable, Vec<String>, String)> =
                 Vec::new();
             let mut where_sigs: Vec<Option<String>> = Vec::with_capacity(live.len());
             for l in live {
@@ -1636,13 +1660,27 @@ fn follow(
                         let cols: Vec<String> = pred.columns().map(str::to_owned).collect();
                         let label = l.source.describe();
                         let id_col = l.engine()?.mapper().id_name().to_owned();
+                        let (schema, table) = match &l.source.table {
+                            Some(t) => asked.table_parts(t)?,
+                            None => unreachable!("validated `where` requires `table`"),
+                        };
+                        let ident_target = FollowedTable { schema, table, column: id_col.clone() };
+                        let ident_problems =
+                            asked.without_identity(&ident_target, &cfg.publication)?;
+                        if !ident_problems.is_empty() {
+                            return Err(fail(format!(
+                                "index `{}`: {}",
+                                l.name,
+                                ident_problems.join("; ")
+                            )));
+                        }
                         let sig = asked.pg_where_signature(&label, oid, &id_col, &cols)?;
                         if let Some(ti) = oids.iter().position(|o| *o == Some(oid)) {
                             where_specs.push((
                                 ti,
                                 label,
                                 l.source.clone(),
-                                id_col,
+                                ident_target,
                                 cols,
                                 sig.clone(),
                             ));
@@ -1789,7 +1827,7 @@ fn follow(
                 if oids != filled {
                     return Err(fail(format!("{PG_READ_AGAIN} it was dropped or replaced")));
                 }
-                for (ti, label, src, id_col, cols, expected_sig) in &where_specs {
+                for (ti, label, src, ident_target, cols, expected_sig) in &where_specs {
                     let Some(oid) = oids[*ti] else {
                         return Err(fail(format!(
                             "{START_OVER} {label}: a `where` column was altered or replaced"
@@ -1798,9 +1836,16 @@ fn follow(
                     check_pg_where_sig_result(
                         label,
                         expected_sig,
-                        now.pg_where_signature(label, oid, id_col, cols),
+                        now.pg_where_signature(label, oid, &ident_target.column, cols),
                     )?;
-                    check_pg_where_uniqueness_result(now.non_unique_where_id(src, id_col, false))?;
+                    check_pg_where_uniqueness_result(now.non_unique_where_id(
+                        src,
+                        &ident_target.column,
+                        false,
+                    ))?;
+                    check_pg_where_identity_result(
+                        now.without_identity(ident_target, &publication),
+                    )?;
                 }
                 Ok(())
             }));
@@ -2408,6 +2453,7 @@ mod tests {
             ],
             "16384=50001",
             "16385",
+            "16384=d:",
         )
         .unwrap();
         let sig_after_drop_add = pg_where_col_sig_checked(
@@ -2419,6 +2465,7 @@ mod tests {
             ],
             "16384=50001",
             "16385",
+            "16384=d:",
         )
         .unwrap();
         let sig_after_type_change = pg_where_col_sig_checked(
@@ -2430,6 +2477,7 @@ mod tests {
             ],
             "16384=50001",
             "16385",
+            "16384=d:",
         )
         .unwrap();
         let sig_after_typmod_change = pg_where_col_sig_checked(
@@ -2441,6 +2489,7 @@ mod tests {
             ],
             "16384=50001",
             "16385",
+            "16384=d:",
         )
         .unwrap();
         let sig_after_rewrite = pg_where_col_sig_checked(
@@ -2452,6 +2501,7 @@ mod tests {
             ],
             "16384=50002",
             "16385",
+            "16384=d:",
         )
         .unwrap();
         let sig_after_owner_idx_change = pg_where_col_sig_checked(
@@ -2463,6 +2513,19 @@ mod tests {
             ],
             "16384=50001",
             "16399",
+            "16384=d:",
+        )
+        .unwrap();
+        let sig_after_repl_ident_change = pg_where_col_sig_checked(
+            "table items",
+            &req,
+            &[
+                ("published".into(), 3, 16, -1, String::new(), String::new()),
+                ("price".into(), 4, 1700, typmod_6_2, String::new(), "v:(price_cents > 0)".into()),
+            ],
+            "16384=50001",
+            "16385",
+            "16384=i:20002",
         )
         .unwrap();
         let sig_after_gen_expr_change = pg_where_col_sig_checked(
@@ -2481,6 +2544,7 @@ mod tests {
             ],
             "16384=50001",
             "16385",
+            "16384=d:",
         )
         .unwrap();
         let enum_req = vec!["status".to_owned()];
@@ -2490,6 +2554,7 @@ mod tests {
             &[("status".into(), 5, 20_001, -1, "100=active,101=pending".into(), String::new())],
             "16384=50001",
             "16385",
+            "16384=d:",
         )
         .unwrap();
         let sig_enum_renamed = pg_where_col_sig_checked(
@@ -2498,6 +2563,7 @@ mod tests {
             &[("status".into(), 5, 20_001, -1, "100=live,101=pending".into(), String::new())],
             "16384=50001",
             "16385",
+            "16384=d:",
         )
         .unwrap();
         assert_ne!(sig_before, sig_after_drop_add);
@@ -2505,8 +2571,27 @@ mod tests {
         assert_ne!(sig_before, sig_after_typmod_change);
         assert_ne!(sig_before, sig_after_rewrite);
         assert_ne!(sig_before, sig_after_owner_idx_change);
+        assert_ne!(sig_before, sig_after_repl_ident_change);
         assert_ne!(sig_before, sig_after_gen_expr_change);
         assert_ne!(sig_enum_before, sig_enum_renamed);
+
+        // Live replica-identity loss triggers START_OVER while transient DB errors preserve the
+        // healthy group checkpoint.
+        check_pg_where_identity_result(Ok(Vec::new())).unwrap();
+        let ri_err = check_pg_where_identity_result(Ok(vec![talonsearch_pg_cdc::no_identity(
+            "public", "items",
+        )]))
+        .unwrap_err()
+        .to_string();
+        assert!(ri_err.contains(START_OVER), "{ri_err}");
+        assert!(ri_err.contains("REPLICA IDENTITY"), "{ri_err}");
+        let ri_transient = check_pg_where_identity_result(Err(io::Error::new(
+            io::ErrorKind::ConnectionReset,
+            "connection reset",
+        )))
+        .unwrap_err();
+        assert_eq!(ri_transient.kind(), io::ErrorKind::ConnectionReset);
+        assert!(!ri_transient.to_string().contains(START_OVER));
 
         // Missing requested column fails `pg_where_col_sig_checked` rather than hashing a subset.
         let missing_err = pg_where_col_sig_checked(
@@ -2515,6 +2600,7 @@ mod tests {
             &[("published".into(), 3, 16, -1, String::new(), String::new())],
             "16384=50001",
             "16385",
+            "16384=d:",
         )
         .unwrap_err()
         .to_string();
@@ -3125,6 +3211,98 @@ mod tests {
             plan_mysql_start(false, true, &dir, group, &[rej_live], |_| Ok(false)).unwrap();
         assert_eq!(absent_after_rejected.absent_filtered, Vec::<usize>::new());
         assert_eq!(rej_eng.get_doc(99).unwrap().unwrap().title, "Keep Populated Doc");
+
+        // Case 7: Restarting a group that contains a legitimately empty, already-reconciled
+        // filtered subset alongside a populated sibling MUST resume the saved checkpoint without
+        // forcing a fresh boundary or recopying the sibling, while changing the predicate on that
+        // empty subset still forces a fresh boundary.
+        let empty_ok_eng = Arc::new(
+            TalonEngine::create_empty(&dir.join("empty_ok"), IndexSchema::default()).unwrap(),
+        );
+        let empty_ok_src: Source = serde_json::from_value(json!({
+            "url": "mysql://u@127.0.0.1:3306/app",
+            "table": "empty_ok",
+            "where": {"published": true},
+        }))
+        .unwrap();
+        let empty_ok_live = LiveIndex {
+            name: "empty_ok".into(),
+            rows_id: db.rows_id(&empty_ok_src),
+            source: empty_ok_src,
+            engine: Arc::new(OnceLock::from(Arc::clone(&empty_ok_eng))),
+            publication: String::new(),
+            stale: Arc::new(AtomicBool::new(false)),
+            stream_stale: Arc::new(AtomicBool::new(false)),
+            comparison_stale: Arc::new(AtomicBool::new(false)),
+        };
+        empty_ok_eng.mark_complete(&empty_ok_live.rows_id).unwrap();
+        save_position(&dir, group, &empty_ok_live, None, None).unwrap();
+        // Sibling `sib_ok` is also up-to-date and populated.
+        let sib_ok_eng = Arc::new(
+            TalonEngine::create_empty(&dir.join("sib_ok"), IndexSchema::default()).unwrap(),
+        );
+        sib_ok_eng
+            .upsert_batch_live(vec![DocInput {
+                id: 5,
+                title: "Sibling Doc".into(),
+                ..DocInput::default()
+            }])
+            .unwrap();
+        let sib_ok_src: Source = serde_json::from_value(json!({
+            "url": "mysql://u@127.0.0.1:3306/app",
+            "table": "sib_ok",
+        }))
+        .unwrap();
+        let sib_ok_live = LiveIndex {
+            name: "sib_ok".into(),
+            rows_id: db.rows_id(&sib_ok_src),
+            source: sib_ok_src,
+            engine: Arc::new(OnceLock::from(Arc::clone(&sib_ok_eng))),
+            publication: String::new(),
+            stale: Arc::new(AtomicBool::new(false)),
+            stream_stale: Arc::new(AtomicBool::new(false)),
+            comparison_stale: Arc::new(AtomicBool::new(false)),
+        };
+        sib_ok_eng.mark_complete(&sib_ok_live.rows_id).unwrap();
+        save_position(&dir, group, &sib_ok_live, None, None).unwrap();
+        assert!(!needs_fill(&dir, group, &empty_ok_live, None, None));
+        assert!(!needs_fresh_where_boundary(&dir, group, &empty_ok_live, None, None));
+        let empty_group = [empty_ok_live.clone(), sib_ok_live.clone()];
+        let resume_with_empty =
+            plan_mysql_start(true, true, &dir, group, &empty_group, |_| Ok(true)).unwrap();
+        assert!(
+            resume_with_empty.resume,
+            "reconciled empty filtered subset must resume checkpoint"
+        );
+        assert_eq!(resume_with_empty.absent_filtered, Vec::<usize>::new());
+        // PostgreSQL likewise resumes an unchanged reconciled empty filtered subset.
+        let pg_empty_sig = "0123456789abcdef";
+        save_position(&dir, pg_group, &empty_ok_live, Some(42_000), Some(pg_empty_sig)).unwrap();
+        assert!(!needs_fill(&dir, pg_group, &empty_ok_live, Some(42_000), Some(pg_empty_sig)));
+        assert!(!needs_fresh_where_boundary(
+            &dir,
+            pg_group,
+            &empty_ok_live,
+            Some(42_000),
+            Some(pg_empty_sig)
+        ));
+        // Changing the predicate on that empty subset still forces a fresh boundary!
+        let changed_empty_src: Source = serde_json::from_value(json!({
+            "url": "mysql://u@127.0.0.1:3306/app",
+            "table": "empty_ok",
+            "where": {"published": false},
+        }))
+        .unwrap();
+        let mut changed_empty_live = empty_ok_live;
+        changed_empty_live.rows_id = db.rows_id(&changed_empty_src);
+        changed_empty_live.source = changed_empty_src;
+        assert!(needs_fresh_where_boundary(&dir, group, &changed_empty_live, None, None));
+        let changed_empty_plan =
+            plan_mysql_start(true, true, &dir, group, &[changed_empty_live, sib_ok_live], |_| {
+                Ok(true)
+            })
+            .unwrap();
+        assert!(!changed_empty_plan.resume);
 
         let _ = fs::remove_dir_all(&dir);
     }

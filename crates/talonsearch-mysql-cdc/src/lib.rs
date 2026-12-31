@@ -84,14 +84,35 @@ pub fn is_supported_where_charset(charset: &str) -> bool {
 }
 
 /// Returns a reason string when a MySQL/MariaDB `COLUMN_TYPE` is unsupported for live
-/// `source.where` value predicates (`BINARY`/`VARBINARY`/`*BLOB`, `ZEROFILL`, `FLOAT`/`DOUBLE`/
-/// `REAL`, or `YEAR` columns whose SQL text formatting can differ from binlog decoding), or `None`
-/// when supported.
+/// `source.where` value predicates (`BINARY`/`VARBINARY`/`*BLOB`, `BIT`, `UUID`/`INET4`/`INET6`/
+/// `VECTOR`/spatial `GEOMETRY*`, `ZEROFILL`, `FLOAT`/`DOUBLE`/`REAL`, or `YEAR` columns whose SQL
+/// text formatting can differ from binlog decoding), or `None` when supported.
 pub fn unsupported_where_column_type(column_type: &str) -> Option<&'static str> {
     let low = column_type.to_ascii_lowercase();
-    let base = low.split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or_default();
+    let base = low.split(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or_default();
     if matches!(base, "binary" | "varbinary" | "tinyblob" | "blob" | "mediumblob" | "longblob") {
         return Some("binary/blob column type");
+    }
+    if base == "bit" {
+        return Some("BIT column type");
+    }
+    if matches!(
+        base,
+        "uuid"
+            | "inet4"
+            | "inet6"
+            | "vector"
+            | "geometry"
+            | "point"
+            | "linestring"
+            | "polygon"
+            | "multipoint"
+            | "multilinestring"
+            | "multipolygon"
+            | "geometrycollection"
+            | "geomcollection"
+    ) {
+        return Some("binary-encoded column type");
     }
     if matches!(base, "float" | "double" | "real") {
         return Some("floating-point column type");
@@ -133,12 +154,27 @@ pub fn unsupported_mysql_lossless_id_column(
     charset: Option<&str>,
 ) -> Option<&'static str> {
     let low = column_type.to_ascii_lowercase();
-    let base = low.split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or_default();
+    let base = low.split(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or_default();
     if matches!(base, "binary" | "varbinary" | "tinyblob" | "blob" | "mediumblob" | "longblob") {
         return Some("binary/blob column type");
     }
     if base == "bit" {
         return Some("BIT column type");
+    }
+    if matches!(
+        base,
+        "vector"
+            | "geometry"
+            | "point"
+            | "linestring"
+            | "polygon"
+            | "multipoint"
+            | "multilinestring"
+            | "multipolygon"
+            | "geometrycollection"
+            | "geomcollection"
+    ) {
+        return Some("binary-encoded column type");
     }
     if let Some(cs) = charset.filter(|cs| !cs.is_empty()) {
         if !is_supported_where_charset(cs) {
@@ -153,7 +189,8 @@ pub fn unsupported_mysql_lossless_id_column(
 /// Returns a reason string when a MySQL/MariaDB document-ID column cannot safely guarantee
 /// one-to-one document ownership on a live filtered table: includes all lossy binary/non-UTF-8
 /// types from [`unsupported_mysql_lossless_id_column`] PLUS types whose SQL text-protocol
-/// formatting can differ from binlog decoding (`ZEROFILL`, `FLOAT`/`DOUBLE`/`REAL`, `YEAR`).
+/// formatting can differ from binlog decoding (`UUID`/`INET4`/`INET6`, `ZEROFILL`,
+/// `FLOAT`/`DOUBLE`/`REAL`, `YEAR`).
 pub fn unsupported_where_id_column(
     column_type: &str,
     charset: Option<&str>,
@@ -162,7 +199,10 @@ pub fn unsupported_where_id_column(
         return Some(reason);
     }
     let low = column_type.to_ascii_lowercase();
-    let base = low.split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or_default();
+    let base = low.split(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or_default();
+    if matches!(base, "uuid" | "inet4" | "inet6") {
+        return Some("binary-encoded column type");
+    }
     if matches!(base, "float" | "double" | "real") {
         return Some("floating-point column type");
     }
@@ -2818,6 +2858,26 @@ mod tests {
             Vec::<String>::new()
         );
 
+        // MariaDB native `uuid` / `inet4` / `inet6`, `bit`, `vector`, and spatial geometry types
+        // encode packed binary bytes in binlog row images while SQL SELECT renders printable text
+        // or raw bytes, so reject them for value predicates and live filtered document IDs.
+        for bad_col in
+            ["uuid", "UUID", "inet4", "inet6", "bit(8)", "vector(3)", "geometry", "point"]
+        {
+            assert!(
+                unsupported_where_column_type(bad_col).is_some(),
+                "{bad_col} must be rejected for live value predicates"
+            );
+            assert!(
+                unsupported_where_id_column(bad_col, None).is_some(),
+                "{bad_col} must be rejected for live filtered document IDs"
+            );
+        }
+        // `uuid`/`inet4`/`inet6` are printable UTF-8 in SQL SELECT so polled copy stays allowed.
+        assert!(unsupported_mysql_lossless_id_column("uuid", None).is_none());
+        assert!(unsupported_mysql_lossless_id_column("inet6", None).is_none());
+        assert!(unsupported_mysql_lossless_id_column("geometry", None).is_some());
+
         // Missing-table error classifier accepts ONLY numeric 1146, never MariaDB 1932
         // ("doesn't exist in engine", which also uses SQLSTATE 42S02) or access-denied errors.
         assert!(is_mysql_no_such_table_error(&io::Error::other(
@@ -3066,7 +3126,9 @@ mod tests {
     #[test]
     fn binary_and_varbinary_doc_id_rejected_on_filtered_table() {
         for (i, id_type) in
-            ["varbinary(16)", "binary(16)", "int(5) unsigned zerofill"].into_iter().enumerate()
+            ["varbinary(16)", "binary(16)", "int(5) unsigned zerofill", "bit(8)", "uuid"]
+                .into_iter()
+                .enumerate()
         {
             let dir =
                 std::env::temp_dir().join(format!("talon_mysql_bin_id_{}_{i}", std::process::id()));

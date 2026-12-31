@@ -53,6 +53,20 @@ pub(crate) fn pg_where_id_uniqueness_sql(schema: &str, table: &str, id_col: &str
     )
 }
 
+pub(crate) fn mysql_where_id_uniqueness_sql(schema: &str, table: &str, id_col: &str) -> String {
+    format!(
+        "SELECT INDEX_NAME FROM INFORMATION_SCHEMA.STATISTICS \
+         WHERE TABLE_SCHEMA = {} AND TABLE_NAME = {} AND NON_UNIQUE = 0 \
+         GROUP BY INDEX_NAME \
+         HAVING COUNT(*) = 1 \
+           AND MAX(LOWER(COLUMN_NAME)) = LOWER({}) \
+         LIMIT 1",
+        db::quote_literal(schema),
+        db::quote_literal(table),
+        db::quote_literal(id_col),
+    )
+}
+
 pub(crate) fn mysql_where_column_problems_from_rows(
     label: &str,
     id_col: &str,
@@ -541,7 +555,11 @@ impl Database {
 
     /// The table, and each of its partitions, that lacks the column, omits it because it is a
     /// generated column not published by `publication`, or whose deleted rows do not carry it.
-    fn without_identity(&self, t: &FollowedTable, publication: &str) -> io::Result<Vec<String>> {
+    pub(crate) fn without_identity(
+        &self,
+        t: &FollowedTable,
+        publication: &str,
+    ) -> io::Result<Vec<String>> {
         let Self::Pg(_) = self else { return Ok(Vec::new()) };
         let gen_kind = "COALESCE(to_jsonb(a) ->> 'attgenerated', '')";
         let pub_stored = format!(
@@ -625,10 +643,11 @@ impl Database {
     }
 
     /// Queries `(attname, attnum, atttypid, atttypmod, enum_labels)` from `pg_attribute` /
-    /// `pg_enum`, recursive `pg_class.relfilenode` values (target table and all physical
-    /// partitions via `pg_inherits`), and the OID(s) of qualifying immediate single-column unique
-    /// ownership indexes on `id_col` for `table_oid`, verifying every requested column exists, and
-    /// returns their deterministic 16-hex signature.
+    /// `pg_enum`, recursive `pg_class.relfilenode` and replica-identity (`relreplident` +
+    /// `indisreplident` index OID) values across `table_oid` and all physical partitions via
+    /// `pg_inherits`, and the OID(s) of qualifying immediate single-column unique ownership
+    /// indexes on `id_col`, verifying every requested column exists, and returns their
+    /// deterministic 16-hex signature.
     pub(crate) fn pg_where_signature(
         &self,
         table_label: &str,
@@ -645,6 +664,14 @@ impl Database {
              ), \
              files AS (\
                 SELECT COALESCE(string_agg(c.oid::text || '=' || c.relfilenode::text, ',' ORDER BY c.oid), '') AS nodes \
+                FROM pg_class c JOIN tree t ON t.oid = c.oid\
+             ), \
+             repl AS (\
+                SELECT COALESCE(string_agg(\
+                    c.oid::text || '=' || c.relreplident::text || ':' || \
+                    COALESCE((SELECT i.indexrelid::text FROM pg_index i WHERE i.indrelid = c.oid AND i.indisreplident LIMIT 1), ''), \
+                    ',' ORDER BY c.oid\
+                ), '') AS ident \
                 FROM pg_class c JOIN tree t ON t.oid = c.oid\
              ), \
              owner_idx AS (\
@@ -665,10 +692,11 @@ impl Database {
              owner_idx.oids, \
              CASE WHEN COALESCE(to_jsonb(a) ->> 'attgenerated', '') <> '' \
                   THEN (to_jsonb(a) ->> 'attgenerated') || ':' || COALESCE(pg_get_expr(d.adbin, d.adrelid), '') \
-                  ELSE '' END \
+                  ELSE '' END, \
+             repl.ident \
              FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid \
              LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
-             CROSS JOIN files CROSS JOIN owner_idx \
+             CROSS JOIN files CROSS JOIN owner_idx CROSS JOIN repl \
              WHERE a.attrelid = {table_oid} AND a.attnum > 0 AND NOT a.attisdropped \
              AND a.attname IN ({}) ORDER BY a.attname",
             db::quote_literal(id_col),
@@ -677,6 +705,7 @@ impl Database {
         let mut cols = Vec::with_capacity(where_cols.len());
         let mut relfilenodes = String::new();
         let mut owner_index_oids = String::new();
+        let mut repl_ident = String::new();
         for row in self.rows(&sql)? {
             let (Some(name), Some(attnum), Some(typid), Some(typmod)) = (
                 row.first().and_then(|v| v.as_deref()),
@@ -700,6 +729,12 @@ impl Database {
                     .clone_into(&mut owner_index_oids);
             }
             let gen_expr = row.get(7).and_then(|v| v.as_deref()).unwrap_or_default().to_owned();
+            if repl_ident.is_empty() {
+                row.get(8)
+                    .and_then(|v| v.as_deref())
+                    .unwrap_or_default()
+                    .clone_into(&mut repl_ident);
+            }
             cols.push((name.to_owned(), attnum, typid, typmod, enum_labels, gen_expr));
         }
         db::pg_where_col_sig_checked(
@@ -708,6 +743,7 @@ impl Database {
             &cols,
             &relfilenodes,
             &owner_index_oids,
+            &repl_ident,
         )
     }
 
@@ -839,18 +875,7 @@ impl Database {
         }
         let sql = match self {
             Self::Pg(_) => pg_where_id_uniqueness_sql(&schema, &table, id_col),
-            Self::Mysql(_) => format!(
-                "SELECT INDEX_NAME FROM INFORMATION_SCHEMA.STATISTICS \
-                 WHERE TABLE_SCHEMA = {} AND TABLE_NAME = {} AND NON_UNIQUE = 0 \
-                 GROUP BY INDEX_NAME \
-                 HAVING COUNT(*) = 1 \
-                   AND MAX(LOWER(COLUMN_NAME)) = LOWER({}) \
-                   AND MAX(CASE WHEN SUB_PART IS NULL THEN 0 ELSE 1 END) = 0 \
-                 LIMIT 1",
-                db::quote_literal(&schema),
-                db::quote_literal(&table),
-                db::quote_literal(id_col),
-            ),
+            Self::Mysql(_) => mysql_where_id_uniqueness_sql(&schema, &table, id_col),
         };
         let has_unique = !self.rows(&sql)?.is_empty();
         Ok(where_id_uniqueness_problem_for_table(&label, id_col, true, has_unique, false))
@@ -1868,10 +1893,29 @@ mod tests {
             );
         }
 
+        // MySQL unique-ID ownership query accepts single-column unique prefix indexes such as
+        // `UNIQUE KEY (slug(64))` (no `SUB_PART IS NULL` rejection) while still rejecting
+        // non-unique indexes (`NON_UNIQUE = 0`) and composite unique keys (`COUNT(*) = 1`).
+        let mysql_uniq_sql = mysql_where_id_uniqueness_sql("app", "items", "slug");
+        assert!(mysql_uniq_sql.contains("AND NON_UNIQUE = 0"), "{mysql_uniq_sql}");
+        assert!(mysql_uniq_sql.contains("HAVING COUNT(*) = 1"), "{mysql_uniq_sql}");
+        assert!(
+            mysql_uniq_sql.contains("MAX(LOWER(COLUMN_NAME)) = LOWER('slug')"),
+            "{mysql_uniq_sql}"
+        );
+        assert!(!mysql_uniq_sql.contains("SUB_PART"), "{mysql_uniq_sql}");
+
         // Polled (`every`) `check` (`read_docs`) and manual `sync` (`sync_index`) reject a
-        // filtered MySQL table whose document ID is `VARBINARY` or `BINARY` BEFORE publishing any
-        // copy (verified against a mock MySQL text-protocol server).
-        for (idx_i, bad_id_type) in ["varbinary(16)", "binary(16)"].into_iter().enumerate() {
+        // filtered MySQL table OR view whose document ID is `VARBINARY` or `BINARY` BEFORE
+        // publishing any copy (verified against a mock MySQL text-protocol server).
+        for (idx_i, (table_type, bad_id_type)) in [
+            ("BASE TABLE", "varbinary(16)"),
+            ("BASE TABLE", "binary(16)"),
+            ("VIEW", "varbinary(16)"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
             fn write_mysql_pkt(s: &mut std::net::TcpStream, seq: u8, payload: &[u8]) {
                 let len = payload.len();
                 let hdr = [len as u8, (len >> 8) as u8, (len >> 16) as u8, seq];
@@ -1925,6 +1969,7 @@ mod tests {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let port = listener.local_addr().unwrap().port();
             let bad_type = bad_id_type.to_owned();
+            let tbl_type = table_type.to_owned();
             let server = std::thread::spawn(move || {
                 for mut s in listener.incoming().map(Result::unwrap) {
                     // Minimal HandshakeV10
@@ -1969,11 +2014,10 @@ mod tests {
                             } else if sql.contains("SET SESSION") {
                                 write_mysql_pkt(&mut s, 1, &[0x00, 0, 0, 2, 0, 0, 0]);
                             } else if sql.contains("INFORMATION_SCHEMA.TABLES") {
-                                // Base table (not a view)
                                 send_text_result(
                                     &mut s,
                                     &["TABLE_TYPE"],
-                                    &[vec![Some("BASE TABLE")]],
+                                    &[vec![Some(tbl_type.as_str())]],
                                 );
                             } else if sql.contains("INFORMATION_SCHEMA.STATISTICS") {
                                 // Single-column unique PK on `id`

@@ -605,6 +605,15 @@ impl CdcProcessor {
                         false,
                         self.table_columns.get(&key).map(Vec::as_slice),
                     )?;
+                    if has_where
+                        && replica_identity != b'f'
+                        && columns[layout.id_index()].flags & 1 == 0
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("{START_OVER} {}", no_identity(&namespace, &name)),
+                        ));
+                    }
                     self.relations.insert(
                         rel_id,
                         ResolvedRelation {
@@ -1808,7 +1817,7 @@ mod tests {
         let mut proc = CdcProcessor::new_multi(vec![(map, Arc::clone(&engine))], None).unwrap();
 
         let col = |name: &str, oid| pgoutput::ColumnDef {
-            flags: 0,
+            flags: u8::from(name == "id"),
             name: name.into(),
             type_oid: oid,
             type_mod: -1,
@@ -2187,7 +2196,7 @@ mod tests {
         };
         let mut proc = CdcProcessor::new_multi(vec![(map, Arc::clone(&engine))], None).unwrap();
         let col = |name: &str, oid| pgoutput::ColumnDef {
-            flags: 0,
+            flags: u8::from(name == "id"),
             name: name.into(),
             type_oid: oid,
             type_mod: -1,
@@ -2291,7 +2300,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("talon_pg_opt_gen_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let col = |name: &str, oid| pgoutput::ColumnDef {
-            flags: 0,
+            flags: u8::from(name == "id"),
             name: name.into(),
             type_oid: oid,
             type_mod: -1,
@@ -2410,7 +2419,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("talon_pg_fetch_cols_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let col = |name: &str, oid: u32| pgoutput::ColumnDef {
-            flags: 0,
+            flags: u8::from(name == "id"),
             name: name.into(),
             type_oid: oid,
             type_mod: -1,
@@ -2551,7 +2560,7 @@ mod tests {
         };
         let mut proc = CdcProcessor::new_multi(vec![(map, Arc::clone(&engine))], None).unwrap();
         let col = |name: &str, oid| pgoutput::ColumnDef {
-            flags: 0,
+            flags: u8::from(name == "id"),
             name: name.into(),
             type_oid: oid,
             type_mod: -1,
@@ -2656,7 +2665,7 @@ mod tests {
         };
         let mut proc = CdcProcessor::new_multi(vec![(map, Arc::clone(&engine))], None).unwrap();
         let col = |name: &str, oid, type_mod| pgoutput::ColumnDef {
-            flags: 0,
+            flags: u8::from(name == "id"),
             name: name.into(),
             type_oid: oid,
             type_mod,
@@ -2722,6 +2731,32 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(type_err.contains(START_OVER), "{type_err}");
+
+        // Switching REPLICA IDENTITY away from the document ID (e.g. `REPLICA IDENTITY USING
+        // INDEX other_unique_idx`, so `id` no longer carries key bit 1) immediately triggers
+        // START_OVER before an ID-changing Update can leave the old document searchable.
+        let bad_ri_err = proc
+            .apply_message(PgOutputMsg::Relation {
+                rel_id: 40,
+                namespace: "public".into(),
+                name: "articles".into(),
+                replica_identity: b'i',
+                columns: vec![
+                    pgoutput::ColumnDef { flags: 0, name: "id".into(), type_oid: 20, type_mod: -1 },
+                    pgoutput::ColumnDef {
+                        flags: 1,
+                        name: "title".into(),
+                        type_oid: 25,
+                        type_mod: -1,
+                    },
+                    col("published", 16, -1),
+                    col("price", 1700, typmod_6_2),
+                ],
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(bad_ri_err.contains(START_OVER), "{bad_ri_err}");
+        assert!(bad_ri_err.contains("REPLICA IDENTITY"), "{bad_ri_err}");
 
         drop((proc, engine));
         let _ = fs::remove_dir_all(&dir);
