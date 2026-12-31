@@ -2054,6 +2054,7 @@ impl L0Memtable {
         clock: &Clock,
         stems: &[String],
         slop: u32,
+        cjk_cont: &[bool],
         field_mask: FieldMask,
         field_weights: Option<FieldWeights>,
         term_idfs: Option<&[f32]>,
@@ -2133,7 +2134,7 @@ impl L0Memtable {
                 }
                 if matched {
                     let found = if field_mask == FieldMask::All && field_weights.is_none() {
-                        find_phrase(&term_pos, slop, &ticks)
+                        find_phrase(&term_pos, slop, cjk_cont, &ticks)
                     } else {
                         let has = |p| field_mask.has(p) && field_weights.is_none_or(|fw| fw.has(p));
                         // A word that the phrase repeats has one list, which is copied once.
@@ -2144,7 +2145,7 @@ impl L0Memtable {
                         }
                         let slices: Vec<&[u32]> =
                             term_pos.iter().map(|at| wanted[&at.as_ptr()].as_slice()).collect();
-                        find_phrase(&slices, slop, &ticks)
+                        find_phrase(&slices, slop, cjk_cont, &ticks)
                     };
                     if let Some((in_title, first_body_pos)) = found {
                         total += 1;
@@ -2875,7 +2876,7 @@ impl<'a> Group<'a> {
                 surface.marks |= marks;
                 found.push((surface.stem as u64) << 32 | u64::from((p << 2) | (field_idx as u32)));
             };
-            Analyzer::tokenize_raw_lower(field, |word, p, written| {
+            Analyzer::tokenize_raw_lower_packed(field, |word, p, written| {
                 let accented = written.is_some_and(|text| has_accents(text, word));
                 add(word, p, of_field | if accented { HAS_ACCENTS } else { 0 });
             });
@@ -3155,35 +3156,41 @@ pub fn bm25f_weighted_score(
 }
 
 /// Whether the words of a phrase stand together at these places, with at most `slop` words in between: whether
-/// they do so in the title, and the first such place in the body.
+/// they do so in the title, and the first such place in the body (logical token position).
 #[expect(clippy::inline_always, reason = "with several callers it is a call in each")]
 #[inline(always)]
 pub(crate) fn find_phrase(
     places: &[&[u32]],
     slop: u32,
+    cjk_cont: &[bool],
     ticks: &Ticks<'_>,
 ) -> Option<(bool, Option<u32>)> {
     if places[0].len() * places.len() <= TURNS {
         return if slop == 0 {
-            match_exact_phrase(places)
+            match_exact_phrase(places, cjk_cont)
         } else {
-            match_phrase_with_slop(places, slop)
+            match_phrase_with_slop(places, cjk_cont, slop)
         };
     }
-    find_in_long(places, slop, ticks)
+    find_in_long(places, slop, cjk_cont, ticks)
 }
 
 /// The same in a long document, a part of the places of one word at a time.
 #[cold]
 #[inline(never)]
-fn find_in_long(places: &[&[u32]], slop: u32, ticks: &Ticks<'_>) -> Option<(bool, Option<u32>)> {
+fn find_in_long(
+    places: &[&[u32]],
+    slop: u32,
+    cjk_cont: &[bool],
+    ticks: &Ticks<'_>,
+) -> Option<(bool, Option<u32>)> {
     let lead = if slop == 0 { shortest(places) } else { 0 };
     let mut found: Option<(bool, Option<u32>)> = None;
     let mut part = places.to_vec();
     for few in places[lead].chunks((TURNS / places.len()).max(1)) {
         ticks.look();
         part[lead] = few;
-        if let Some((in_title, first)) = match_phrase_with_slop(&part, slop) {
+        if let Some((in_title, first)) = match_phrase_with_slop(&part, cjk_cont, slop) {
             let before = found.unwrap_or_default();
             found = Some((before.0 || in_title, before.1.or(first)));
         }
@@ -3197,10 +3204,14 @@ fn find_in_long(places: &[&[u32]], slop: u32, ticks: &Ticks<'_>) -> Option<(bool
 /// Phrase matcher supporting optional ordered token slop (`max_slop == 0` delegates directly to
 /// `match_exact_phrase` with zero overhead). Returns `Some((matched_in_title, first_body_pos))`.
 #[inline]
-fn match_phrase_with_slop(term_positions: &[&[u32]], max_slop: u32) -> Option<(bool, Option<u32>)> {
+fn match_phrase_with_slop(
+    term_positions: &[&[u32]],
+    cjk_cont: &[bool],
+    max_slop: u32,
+) -> Option<(bool, Option<u32>)> {
     let max_slop = max_slop.min(32);
     if max_slop == 0 || term_positions.len() <= 1 {
-        return match_exact_phrase(term_positions);
+        return match_exact_phrase(term_positions, cjk_cont);
     }
     let n = term_positions.len() as u32;
     let mut matched = false;
@@ -3217,12 +3228,12 @@ fn match_phrase_with_slop(term_positions: &[&[u32]], max_slop: u32) -> Option<(b
         {
             continue;
         }
-        let start_pos = p0_enc >> 2;
+        let start_pos = p0_enc >> 3;
         let max_end_pos = start_pos.saturating_add(n - 1).saturating_add(max_slop);
         let mut prev_pos = start_pos;
         let mut ok = true;
         for &plist in &term_positions[1..] {
-            let min_target = ((prev_pos + 1) << 2) | field;
+            let min_target = ((prev_pos + 1) << 3) | field;
             let idx = plist.partition_point(|&v| v < min_target);
             if idx >= plist.len() {
                 ok = false;
@@ -3230,23 +3241,23 @@ fn match_phrase_with_slop(term_positions: &[&[u32]], max_slop: u32) -> Option<(b
             }
             let cand = plist[idx];
             if (cand & 3) == field {
-                let np = cand >> 2;
+                let np = cand >> 3;
                 if np > max_end_pos {
                     ok = false;
                     break;
                 }
                 prev_pos = np;
             } else {
-                // Other fields are interleaved in sorted `(pos << 2) | field` order; scan ahead
-                // within the tiny `[prev_pos + 1 ..= max_end_pos]` window for matching `field`.
+                // Other fields are interleaved in sorted `(pos << 3) | (cont << 2) | field` order;
+                // scan ahead within the tiny `[prev_pos + 1 ..= max_end_pos]` window for `field`.
                 let mut found = None;
-                let max_enc = (max_end_pos << 2) | 3;
+                let max_enc = (max_end_pos << 3) | 7;
                 for &v in &plist[idx..] {
                     if v > max_enc {
                         break;
                     }
-                    if (v & 3) == field && (v >> 2) > prev_pos {
-                        found = Some(v >> 2);
+                    if (v & 3) == field && (v >> 3) > prev_pos {
+                        found = Some(v >> 3);
                         break;
                     }
                 }
@@ -3274,10 +3285,13 @@ fn match_phrase_with_slop(term_positions: &[&[u32]], max_slop: u32) -> Option<(b
     matched.then_some((in_title, first_body))
 }
 
-/// Single-pass exact consecutive phrase matcher over `(pos << 2) | field_id` arrays.
-/// Returns `Some((matched_in_title, first_body_token_pos))` if an exact phrase occurs in any field.
+/// Single-pass exact consecutive phrase matcher over `(logical_pos << 3) | (cjk_cont << 2) | field_id`
+/// arrays. Term `0` matches regardless of its `cjk_cont` bit (so a phrase can match inside a longer
+/// CJK run), while every term `i > 0` must match `cjk_cont[i]` (default `false`) to distinguish
+/// contiguous overlapping CJK bigrams (`東京都`) from separated runs (`東京 京都`).
+/// Returns `Some((matched_in_title, first_body_logical_pos))` if an exact phrase occurs in any field.
 #[inline]
-fn match_exact_phrase(term_positions: &[&[u32]]) -> Option<(bool, Option<u32>)> {
+fn match_exact_phrase(term_positions: &[&[u32]], cjk_cont: &[bool]) -> Option<(bool, Option<u32>)> {
     if term_positions.is_empty() {
         return None;
     }
@@ -3289,7 +3303,7 @@ fn match_exact_phrase(term_positions: &[&[u32]]) -> Option<(bool, Option<u32>)> 
             any = true;
             match p0 & 3 {
                 0 => in_title = true,
-                2 if first_body.is_none() => first_body = Some(p0 >> 2),
+                2 if first_body.is_none() => first_body = Some(p0 >> 3),
                 _ => {}
             }
             if in_title && first_body.is_some() {
@@ -3309,7 +3323,14 @@ fn match_exact_phrase(term_positions: &[&[u32]]) -> Option<(bool, Option<u32>)> 
     let mut in_title = false;
     let mut first_body = None;
     let drive_off = drive_idx as u32;
+    let drive_want_cont =
+        (drive_idx > 0).then(|| cjk_cont.get(drive_idx).copied().unwrap_or(false));
     for &pd in term_positions[drive_idx] {
+        if let Some(want) = drive_want_cont {
+            if (((pd >> 2) & 1) != 0) != want {
+                continue;
+            }
+        }
         let field = pd & 3;
         if matched
             && ((field == 0 && in_title)
@@ -3319,7 +3340,7 @@ fn match_exact_phrase(term_positions: &[&[u32]]) -> Option<(bool, Option<u32>)> 
         {
             continue;
         }
-        let pos_d = pd >> 2;
+        let pos_d = pd >> 3;
         if pos_d < drive_off {
             continue;
         }
@@ -3329,8 +3350,15 @@ fn match_exact_phrase(term_positions: &[&[u32]]) -> Option<(bool, Option<u32>)> 
             if offset == drive_idx {
                 continue;
             }
-            let target = ((base_pos + offset as u32) << 2) | field;
-            if !contains_sorted(pos_list, target) {
+            let target_pos = base_pos + offset as u32;
+            let hit = if offset == 0 {
+                contains_sorted_any_cont(pos_list, target_pos, field)
+            } else {
+                let want = u32::from(cjk_cont.get(offset).copied().unwrap_or(false));
+                let target = (target_pos << 3) | (want << 2) | field;
+                contains_sorted(pos_list, target)
+            };
+            if !hit {
                 ok = false;
                 break;
             }
@@ -3378,17 +3406,51 @@ fn contains_sorted(slice: &[u32], target: u32) -> bool {
     }
 }
 
+/// Membership check for logical position `pos` and `field` with either `cjk_cont` bit (`0` or `1`).
+#[inline]
+fn contains_sorted_any_cont(slice: &[u32], pos: u32, field: u32) -> bool {
+    let t0 = (pos << 3) | field;
+    let t1 = t0 | 4;
+    if slice.len() <= 8 {
+        for &v in slice {
+            if v == t0 || v == t1 {
+                return true;
+            }
+            if v > t1 {
+                return false;
+            }
+        }
+        false
+    } else {
+        let idx = slice.partition_point(|&v| v < t0);
+        for &v in &slice[idx..] {
+            if v == t0 || v == t1 {
+                return true;
+            }
+            if v > t1 {
+                return false;
+            }
+        }
+        false
+    }
+}
+
 /// Fast pairwise adjacency check (`pos_a + delta == pos_b` in the same field) used to prune
 /// non-adjacent phrase candidates before decompressing remaining terms' position blocks. A long list
 /// is left to `find_phrase`, which looks at the clock.
 #[inline]
-pub(crate) fn has_pair_at_delta(pos_a: &[u32], pos_b: &[u32], delta: i32) -> bool {
+pub(crate) fn has_pair_at_delta(
+    pos_a: &[u32],
+    pos_b: &[u32],
+    delta: i32,
+    cont_b: Option<bool>,
+) -> bool {
     if pos_a.len() > TURNS {
         return true;
     }
     for &pa in pos_a {
         let field = pa & 3;
-        let p = pa >> 2;
+        let p = pa >> 3;
         let target_p = if delta >= 0 {
             p.saturating_add(delta as u32)
         } else {
@@ -3398,8 +3460,11 @@ pub(crate) fn has_pair_at_delta(pos_a: &[u32], pos_b: &[u32], delta: i32) -> boo
             }
             p - sub
         };
-        let target = (target_p << 2) | field;
-        if contains_sorted(pos_b, target) {
+        let found = match cont_b {
+            Some(want) => contains_sorted(pos_b, (target_p << 3) | (u32::from(want) << 2) | field),
+            None => contains_sorted_any_cont(pos_b, target_p, field),
+        };
+        if found {
             return true;
         }
     }
@@ -3431,8 +3496,8 @@ fn best_weighted_proximity_2(a: &[u32], b: &[u32], allowed_fields: u8) -> Option
         }
         let mut min_span = u32::MAX;
         loop {
-            let va = a[ia] >> 2;
-            let vb = b[ib] >> 2;
+            let va = a[ia] >> 3;
+            let vb = b[ib] >> 3;
             let span = va.abs_diff(vb) + 1;
             if span < min_span {
                 min_span = span;
@@ -3549,7 +3614,7 @@ pub(crate) fn best_weighted_proximity_masked(
             let mut max_val = 0u32;
             let mut min_i = 0usize;
             for (i, &pl) in term_positions.iter().enumerate() {
-                let val = pl[ptrs[i]] >> 2;
+                let val = pl[ptrs[i]] >> 3;
                 if val < min_val {
                     min_val = val;
                     min_i = i;
@@ -3678,8 +3743,8 @@ mod tests {
             .iter()
             .map(|(s, _, at)| (of(&p.stems[*s as usize]), table.positions_of(at)))
             .collect();
-        assert_eq!(positions[0].1, [title, code, body, (2 << 2) | body]);
-        assert_eq!(positions[1].1, [(1 << 2) | title, (3 << 2) | body]);
+        assert_eq!(positions[0].1, [title, code, body, (2 << 3) | body]);
+        assert_eq!(positions[1].1, [(1 << 3) | title, (3 << 3) | body]);
         assert_eq!(positions[3].0, "a");
         assert_eq!(positions[3].1.len(), 70_000);
         assert_eq!(count_field_tfs(positions[0].1), (1, 1, 2, 0));

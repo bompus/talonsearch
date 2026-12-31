@@ -3,10 +3,13 @@
 //! People type anything, so reading never fails: a sign that makes no sense is left out, and a note
 //! says which one and why. `strict_syntax` refuses a text with a note.
 
-use crate::analyzer::{as_typed, lowercase, possessive_tail_len, typed_words, words};
+use crate::analyzer::{
+    as_typed, cjk_cluster_len, is_cjk_compound, is_cjk_start, lowercase, possessive_tail_len,
+    typed_words, words, words_with_cont,
+};
 use crate::combined::{combine, too_deep, Lists};
 use crate::doc::{FieldMask, QueryKind, MAX_QUERY_BYTES, MAX_QUERY_WORDS};
-use crate::fold::{in_word, word_len};
+use crate::fold::{in_word, is_mark, word_len, word_len_non_cjk};
 use crate::keyed::KeyedSet;
 use crate::mapping::closest;
 use std::borrow::Cow;
@@ -136,7 +139,7 @@ struct Piece<'q> {
 }
 
 fn is_word(text: &str) -> bool {
-    !text.is_empty() && word_len(text) == text.len()
+    !text.is_empty() && word_len(text) == text.len() && words(text).nth(1).is_none()
 }
 
 const fn mask_of([title, code, body, heading]: [bool; 4]) -> FieldMask {
@@ -807,17 +810,52 @@ impl<'q> Reader<'q> {
             }
             Sign::Phrase { inner, slop, open: [mut open_start, mut open_end] } => {
                 // No word starts with a mark, but what is left of one after a cut can.
-                let (first, rest) = if open_start {
+                let mut terms: Vec<String> = Vec::new();
+                let mut conts: Vec<bool> = Vec::new();
+                let is_cut_mark = |c: char| is_mark(c) || matches!(c, '\u{FF9E}' | '\u{FF9F}');
+                let (rest, first_continues_cjk) = if open_start {
                     let cut = &inner.trim_start()[1..];
-                    let len = word_len(cut);
-                    let tail = if len > 0 { possessive_tail_len(&cut[len..]) } else { 0 };
-                    (&cut[..len], &cut[len + tail..])
+                    if cut.starts_with(char::is_alphanumeric) && !cut.starts_with(is_cut_mark) {
+                        (cut, false)
+                    } else {
+                        let marks_len = cut
+                            .char_indices()
+                            .find_map(|(i, c)| (!is_cut_mark(c)).then_some(i))
+                            .unwrap_or(cut.len());
+                        let after_marks = &cut[marks_len..];
+                        if after_marks.chars().next().is_some_and(is_cjk_start) {
+                            let c1 = cjk_cluster_len(after_marks);
+                            let first_end = marks_len + c1;
+                            if first_end > 0 {
+                                terms.push(as_typed(&cut[..first_end]));
+                                conts.push(false);
+                            }
+                            if after_marks[c1..].chars().next().is_some_and(is_cjk_start) {
+                                // The CJK run continues past the cut fragment (e.g. `*\u{309a}くせい`):
+                                // the next bigram starts at the CJK base inside `first` and overlaps it.
+                                (after_marks, true)
+                            } else {
+                                let tail = possessive_tail_len(&cut[first_end..]);
+                                (&cut[first_end + tail..], false)
+                            }
+                        } else {
+                            let len = marks_len + word_len_non_cjk(after_marks);
+                            let tail = if len > 0 { possessive_tail_len(&cut[len..]) } else { 0 };
+                            if len > 0 {
+                                terms.push(as_typed(&cut[..len]));
+                                conts.push(false);
+                            }
+                            (&cut[len + tail..], false)
+                        }
+                    }
                 } else {
-                    ("", inner)
+                    (inner, false)
                 };
-                let first = Some(first).filter(|first| !first.is_empty());
-                let mut terms: Vec<String> =
-                    first.into_iter().chain(words(rest)).map(as_typed).collect();
+                for (i, (w, cont)) in words_with_cont(rest).enumerate() {
+                    terms.push(as_typed(w));
+                    conts.push(cont || (first_continues_cjk && i == 0));
+                }
+                let cjk_cont = if conts.iter().any(|&c| c) { conts } else { Vec::new() };
                 if terms.len() == 1 && open_start && open_end && lowercase(&terms[0]).len() < 2 {
                     self.note(text, "a part of a word needs two letters or more");
                     (open_start, open_end) = (false, false);
@@ -846,6 +884,7 @@ impl<'q> Reader<'q> {
                     _ => QueryKind::Phrase {
                         terms,
                         slop,
+                        cjk_cont,
                         open_start,
                         open_end,
                         field_mask: fields,
@@ -986,8 +1025,14 @@ fn finish(mut list: List<'_>) -> Option<QueryKind> {
 
 /// The words of a text that has no signs.
 fn plain_words(text: &str) -> Option<Vec<&str>> {
+    if text.len() > MOST_PIECES {
+        return None;
+    }
+    if !text.is_empty() && text.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return (!matches!(text, "AND" | "OR" | "NOT")).then(|| vec![text]);
+    }
     let is_sign = |b: u8| matches!(b, b'|' | b'(' | b')' | b'-' | b'"' | b'@' | b'*' | b'~' | b':');
-    if text.len() > MOST_PIECES || text.bytes().any(is_sign) {
+    if text.bytes().any(is_sign) {
         return None;
     }
     let found: Vec<&str> = typed_words(text).collect();
@@ -996,9 +1041,12 @@ fn plain_words(text: &str) -> Option<Vec<&str>> {
 }
 
 /// Whether `word` touches the end of the search text (`text_end`) and has at least 2 folded
-/// characters, making it eligible for `prefix_last_term`.
+/// characters (and is not a multi-bigram CJK compound, which already matches longer CJK runs via
+/// overlapping bigrams), making it eligible for `prefix_last_term`.
 fn is_trailing_prefix(word: &str, text_end: usize) -> bool {
-    word.as_ptr().addr() + word.len() == text_end && lowercase(word).chars().nth(1).is_some()
+    word.as_ptr().addr() + word.len() == text_end
+        && !is_cjk_compound(word)
+        && lowercase(word).chars().nth(1).is_some()
 }
 
 pub(crate) fn read<'q>(text: &'q str, names: &dyn FieldNames) -> Read<'q> {
@@ -1993,6 +2041,7 @@ mod tests {
             QueryKind::Phrase {
                 terms: vec!["ildren".into(), "shoes".into()],
                 slop: 0,
+                cjk_cont: Vec::new(),
                 open_start: true,
                 open_end: false,
                 field_mask: FieldMask::All,
@@ -2008,6 +2057,7 @@ mod tests {
                 QueryKind::Phrase {
                     terms: vec![term.into()],
                     slop: 0,
+                    cjk_cont: Vec::new(),
                     open_start: false,
                     open_end: false,
                     field_mask: FieldMask::All,

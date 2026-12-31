@@ -150,6 +150,7 @@ pub(super) struct CutPhrase<'a, L> {
     /// For each slot itself, or the one with the same word that is read for both.
     same: Vec<usize>,
     slop: u32,
+    cjk_cont: &'a [bool],
     /// The first document of the stretch, `u32::MAX` before the first.
     start: u32,
     /// No match is between the end of the stretch and this document.
@@ -168,6 +169,7 @@ impl<'a, L: List> CutPhrase<'a, L> {
         order: Vec<usize>,
         same: Vec<usize>,
         slop: u32,
+        cjk_cont: &'a [bool],
     ) -> Self {
         Self {
             next: slots.iter().map(|s| vec![0; s.words]).collect(),
@@ -176,6 +178,7 @@ impl<'a, L: List> CutPhrase<'a, L> {
             order,
             same,
             slop,
+            cjk_cont,
             start: u32::MAX,
             later: 0,
             seen: Docs(vec![0; DOCS / 64]),
@@ -370,7 +373,7 @@ impl<'a, L: List> CutPhrase<'a, L> {
             let found = if slices.iter().any(|s| s.is_empty()) {
                 None
             } else {
-                find_phrase(&slices, self.slop, ticks)
+                find_phrase(&slices, self.slop, self.cjk_cont, ticks)
             };
             match found {
                 Some((in_title, _)) => {

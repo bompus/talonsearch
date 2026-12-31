@@ -484,7 +484,13 @@ mod tests {
 
     #[test]
     fn an_index_of_every_earlier_format_is_built_again_with_all_it_had() {
-        for format in formats() {
+        let all = formats();
+        let prev = (WORD_RULES - 1).to_string();
+        assert!(
+            all.iter().any(|p| p.file_name().is_some_and(|n| n == prev.as_str())),
+            "missing format fixture tests/formats/{prev} for WORD_RULES={WORD_RULES}"
+        );
+        for format in all {
             let dir = TempDir::of("up", "formats", true);
             let old = dir.0.join("old");
             copy(&format.join("index"), &old);

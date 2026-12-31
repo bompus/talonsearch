@@ -191,6 +191,7 @@ fn one_by_one(query: &QueryKind) -> (FieldMask, Vec<(String, QueryKind)>) {
                 let one = QueryKind::Phrase {
                     terms: vec![term.clone()],
                     slop: 0,
+                    cjk_cont: Vec::new(),
                     open_start,
                     open_end,
                     field_mask: *field_mask,

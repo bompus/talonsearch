@@ -152,6 +152,7 @@ impl Rng {
             4 | 5 => QueryKind::Phrase {
                 terms: (0..=self.below(2)).map(|_| self.word()).collect(),
                 slop: self.below(4) as u32 * 3,
+                cjk_cont: Vec::new(),
                 open_start: false,
                 open_end: false,
                 field_mask,
@@ -182,6 +183,7 @@ impl Rng {
                 QueryKind::Phrase {
                     terms,
                     slop: self.below(3) as u32 * 3,
+                    cjk_cont: Vec::new(),
                     open_start: true,
                     open_end: !self.one_in(4),
                     field_mask,

@@ -155,6 +155,10 @@ fn a_phrase_cut_before_a_mark_keeps_the_mark() {
         "கலலூரி மாணவர்",
         "か\u{309a}く 東京",
         "かく 東京",
+        "か\u{309a}くせい",
+        "かくせい",
+        "ﾊﾟﾝ",
+        "ﾊﾝ",
     ];
     everywhere("cut_marks", json!({ "language": "none" }), &titles, |engine| {
         for (cut, next, ids) in [
@@ -171,6 +175,7 @@ fn a_phrase_cut_before_a_mark_keeps_the_mark() {
             let query = QueryKind::Phrase {
                 terms: vec![cut.to_owned(), next.to_owned()],
                 slop: 0,
+                cjk_cont: Vec::new(),
                 open_start: true,
                 open_end: false,
                 field_mask: FieldMask::All,
@@ -191,7 +196,11 @@ fn a_phrase_cut_before_a_mark_keeps_the_mark() {
             ("\"*\u{94d}दी\"", &[1, 2, 4]),
             ("हिन\u{94d}*", &[1, 4]),
             ("*\u{bcd}லூ*", &[5]),
-            ("*\u{309a}*", &[7]),
+            ("*\u{309a}*", &[7, 9]),
+            ("\"*\u{309a}くせい\"", &[9]),
+            ("\"*くせい\"", &[9, 10]),
+            ("\"*ﾟﾝ\"", &[11]),
+            ("\"*ﾝ\"", &[11, 12]),
         ] {
             assert_eq!(found(engine, query), ids, "{query}");
         }
@@ -267,7 +276,6 @@ fn both_ways_to_write_an_accent_are_one_word_in_what_is_shown() {
         ("two", vec!["ma", "mậu", "ma\u{323}\u{302}u", "ma\u{302}\u{323}u"], "mậ", "mậu"),
         ("greek", vec!["καλημερα", "καλημε\u{301}ρα"], "καλημέ", "καλημέρα"),
         ("cyrillic", vec!["елка", "е\u{308}лка"], "ёл", "ёлка"),
-        ("korean", vec!["한국어", "\u{1112}\u{1161}\u{11ab}국어"], "한국", "한국어"),
         // With a vowel, which stands before or behind the other mark.
         (
             "arabic",
@@ -275,6 +283,7 @@ fn both_ways_to_write_an_accent_are_one_word_in_what_is_shown() {
             "أ\u{64e}م",
             "أ\u{64e}مان",
         ),
+        ("korean", vec!["한국어", "\u{1112}\u{1161}\u{11ab}국어"], "한국", "한국어"),
         // Unicode has no such letter in one character.
         ("none", vec!["xylo", "x\u{304}ylo"], "x\u{304}y", "x\u{304}ylo"),
     ] {
@@ -283,6 +292,17 @@ fn both_ways_to_write_an_accent_are_one_word_in_what_is_shown() {
             assert_eq!(complete(engine, typed), [want], "{name}");
         });
     }
+    // NFC and NFD Hangul syllables fold to the same CJK bigrams and find each other.
+    everywhere(
+        "korean_nfc_nfd",
+        json!({ "language": "none" }),
+        &["한국어", "\u{1112}\u{1161}\u{11ab}국어"],
+        |engine| {
+            assert_eq!(found(engine, "한국"), [1, 2]);
+            assert_eq!(found(engine, "\"한국어\""), [1, 2]);
+            assert_eq!(found(engine, "\"\u{1112}\u{1161}\u{11ab}국어\""), [1, 2]);
+        },
+    );
     let titles = ["fiancee fiancée fiance\u{301}e soup"];
     everywhere("spelled", json!({}), &titles, |engine| {
         let asked = SearchRequest { suggest_spelling: true, ..parse_query("fianceex soup", 10) };

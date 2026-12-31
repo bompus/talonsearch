@@ -2854,7 +2854,7 @@ fn process_chunk_docs(
                 continue;
             }
             let mut field_len = 0u16;
-            Analyzer::tokenize_raw_lower(text, |surf, p, written| {
+            Analyzer::tokenize_raw_lower_packed(text, |surf, p, written| {
                 field_len = field_len.saturating_add(1);
                 let list = if let Some(entry) = surface_cache.get_mut(surf) {
                     if of_field != 0 {

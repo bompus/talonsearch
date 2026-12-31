@@ -37,6 +37,7 @@ struct PhrasePassCtx<'a, 's> {
     same: &'a [usize],
     repeats: bool,
     slop: u32,
+    cjk_cont: &'a [bool],
     field_mask: FieldMask,
     field_weights: Option<FieldWeights>,
     custom_sort: bool,
@@ -73,6 +74,7 @@ fn run_phrase_pass<const TITLE_ONLY: bool, const SKIP_ALL_TITLE: bool>(
         same,
         repeats,
         slop,
+        cjk_cont,
         field_mask,
         field_weights,
         custom_sort,
@@ -97,6 +99,7 @@ fn run_phrase_pass<const TITLE_ONLY: bool, const SKIP_ALL_TITLE: bool>(
     let bp = *bp;
     let repeats = *repeats;
     let slop = *slop;
+    let cjk_cont = *cjk_cont;
     let field_mask = *field_mask;
     let field_weights = *field_weights;
     let custom_sort = *custom_sort;
@@ -390,7 +393,9 @@ fn run_phrase_pass<const TITLE_ONLY: bool, const SKIP_ALL_TITLE: bool>(
                         );
                         keep_wanted(&mut pos_scratch[b], field_mask, field_weights);
                         let delta = (b as i32) - (a as i32);
-                        pair_ok = has_pair_at_delta(&pos_scratch[a], &pos_scratch[b], delta);
+                        let cont_b = (b > 0).then(|| cjk_cont.get(b).copied().unwrap_or(false));
+                        pair_ok =
+                            has_pair_at_delta(&pos_scratch[a], &pos_scratch[b], delta, cont_b);
                         if pair_ok {
                             for &k in &to_read[2..] {
                                 cursors[k].current_positions(
@@ -420,17 +425,17 @@ fn run_phrase_pass<const TITLE_ONLY: bool, const SKIP_ALL_TITLE: bool>(
                         let matched = if repeats {
                             let slices: Vec<&[u32]> =
                                 same.iter().map(|&k| pos_scratch[k].as_slice()).collect();
-                            find_phrase(&slices, slop, start.ticks)
+                            find_phrase(&slices, slop, cjk_cont, start.ticks)
                         } else if stems.len() <= 16 {
                             let mut slices = [&[][..]; 16];
                             for i in 0..stems.len() {
                                 slices[i] = pos_scratch[i].as_slice();
                             }
-                            find_phrase(&slices[..stems.len()], slop, start.ticks)
+                            find_phrase(&slices[..stems.len()], slop, cjk_cont, start.ticks)
                         } else {
                             let slices: Vec<&[u32]> =
                                 pos_scratch[..stems.len()].iter().map(Vec::as_slice).collect();
-                            find_phrase(&slices, slop, start.ticks)
+                            find_phrase(&slices, slop, cjk_cont, start.ticks)
                         };
                         if let Some((in_title, first_body_pos)) = matched {
                             *total_hits += 1;
@@ -516,6 +521,7 @@ pub(super) fn search_l1_phrase_scored(
     stems: &[String],
     cached_metas: Option<&[Option<(u32, TermMeta)>]>,
     slop: u32,
+    cjk_cont: &[bool],
     field_mask: FieldMask,
     field_weights: Option<FieldWeights>,
     sort_by: SortBy,
@@ -604,6 +610,7 @@ pub(super) fn search_l1_phrase_scored(
         same: &same,
         repeats,
         slop,
+        cjk_cont,
         field_mask,
         field_weights,
         custom_sort,

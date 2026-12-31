@@ -8,10 +8,10 @@ use super::cursor::{PostingCursor, ScoredMeta};
 use super::filter::resolve_filter_cached;
 use super::{has_work_for_threads, Part};
 use crate::analyzer::{
-    for_each_token_span, irregular_singulars, is_irregular_plural, lowercase, with_lower, words,
-    Analyzer,
+    cjk_cluster_len, for_each_token_span, irregular_singulars, is_cjk, is_cjk_start,
+    is_irregular_plural, lowercase, with_lower, words, words_grouped_cjk, Analyzer,
 };
-use crate::clock::{Clock, Ticks};
+use crate::clock::{Clock, Ticks, LONG};
 use crate::dict::{TermMeta, TermStringCache};
 use crate::doc::{DocInput, FieldMask, FilterSpec, MAX_QUERY_BYTES};
 use crate::fold::{is_mark, shown, with_ending};
@@ -499,7 +499,7 @@ pub(crate) fn complete<'a>(
         return Ok(Vec::new());
     }
     // The last word, unless something follows it.
-    let written = words(q).last().filter(|word| q.ends_with(word)).unwrap_or("");
+    let written = words_grouped_cjk(q).last().filter(|word| q.ends_with(word)).unwrap_or("");
     let before = &q[..q.len() - written.len()];
     // A letter with its marks can take several times the bytes of the plain one.
     if written.len() > 16 * MAX_TYPED {
@@ -515,6 +515,12 @@ pub(crate) fn complete<'a>(
         return Ok(Vec::new());
     }
     let accents = Accents { plain: &typed, typed: shown(written) };
+    if !written.is_ascii()
+        && written.chars().next().is_some_and(is_cjk)
+        && cjk_cluster_len(written) < written.len()
+    {
+        return complete_cjk(parts, before, written, &typed, &accents, filter, limit, clock);
+    }
     let analyzer = Analyzer::new(schema.language);
     let english = schema.language == StemmerMode::English;
     // Only the word `men` itself has the stem of `man`, and not a longer one like `mental`.
@@ -757,6 +763,264 @@ pub(crate) fn complete<'a>(
             };
         }
     }
+}
+
+/// Extracts contiguous CJK completions starting with `typed` (strictly longer than `typed`)
+/// from a single text field.
+fn read_cjk_completions(
+    text: &str,
+    typed: &str,
+    typed_first_cluster: &str,
+    ticks: &Ticks<'_>,
+    seen_in_doc: &mut KeyedSet<String>,
+    found: &mut KeyedMap<String, (u32, KeyedMap<String, u32>)>,
+) {
+    if text.is_ascii() || text.len() <= typed.len() / 2 {
+        return;
+    }
+    let mut next_tick = LONG;
+    let mut idx = 0usize;
+    let bytes = text.as_bytes();
+    while idx < bytes.len() {
+        if idx >= next_tick {
+            next_tick = idx + LONG;
+            ticks.look();
+        }
+        if bytes[idx] < 0x80 {
+            idx += 1;
+            continue;
+        }
+        let c = text[idx..].chars().next().unwrap();
+        if !is_cjk_start(c) {
+            idx += c.len_utf8();
+            continue;
+        }
+        let run_start = idx;
+        let mut run_end = run_start + cjk_cluster_len(&text[run_start..]);
+        while run_end < text.len() && text[run_end..].chars().next().is_some_and(is_cjk_start) {
+            if run_end >= next_tick {
+                next_tick = run_end + LONG;
+                ticks.look();
+            }
+            run_end += cjk_cluster_len(&text[run_end..]);
+        }
+        idx = run_end;
+        let run = &text[run_start..run_end];
+        if run.len() > LONGEST {
+            continue;
+        }
+        let mut pos = 0usize;
+        while pos < run.len() {
+            let c1_len = cjk_cluster_len(&run[pos..]);
+            let first_matches = with_lower(&run[pos..pos + c1_len], |f| f == typed_first_cluster);
+            if first_matches {
+                let mut matched_raw = c1_len;
+                let mut matched_folded = typed_first_cluster.to_owned();
+                while matched_folded.len() < typed.len() && pos + matched_raw < run.len() {
+                    let clen = cjk_cluster_len(&run[pos + matched_raw..]);
+                    with_lower(&run[pos + matched_raw..pos + matched_raw + clen], |f| {
+                        matched_folded.push_str(f);
+                    });
+                    matched_raw += clen;
+                    if !typed.starts_with(&matched_folded) {
+                        break;
+                    }
+                }
+                if matched_folded == typed && pos + matched_raw < run.len() {
+                    let cand_raw = &run[pos..];
+                    let cand_folded = lowercase(cand_raw);
+                    if cand_folded.len() > typed.len() {
+                        let entry = found.entry(cand_folded.clone()).or_default();
+                        if seen_in_doc.insert(cand_folded) {
+                            entry.0 += 1;
+                        }
+                        *entry.1.entry(shown(cand_raw)).or_default() += 1;
+                    }
+                }
+            }
+            pos += c1_len;
+        }
+    }
+}
+
+/// Bigram-backed autocomplete for 2+ cluster CJK prefixes (e.g. `한국` -> `한국어`, `東京タ` ->
+/// `東京タワー`). Finds candidate documents matching all bigrams of `written` under `filter` and
+/// recovers the complete contiguous CJK spelling from those documents' fields.
+#[cold]
+#[inline(never)]
+#[expect(clippy::too_many_arguments, reason = "internal CJK completion helper")]
+fn complete_cjk(
+    parts: &[Part<'_>],
+    before: &str,
+    written: &str,
+    typed: &str,
+    accents: &Accents<'_>,
+    filter: &FilterSpec,
+    limit: usize,
+    clock: &Clock,
+) -> io::Result<Vec<String>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let bigrams: Vec<String> = words(written).map(lowercase).collect();
+    if bigrams.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ticks = Ticks::new(clock);
+    let mut places: Vec<Place> = Vec::new();
+
+    for (p_idx, part) in parts.iter().enumerate() {
+        if places.len() >= STEPS {
+            break;
+        }
+        for l0_part in part.l0.read().iter() {
+            if places.len() >= STEPS {
+                break;
+            }
+            let mut lists: Vec<&[crate::memtable::L0Posting]> = Vec::with_capacity(bigrams.len());
+            let mut all_present = true;
+            for bg in &bigrams {
+                if let Some(postings) = l0_part.postings.get(bg.as_str()) {
+                    lists.push(postings.as_slice());
+                } else {
+                    all_present = false;
+                    break;
+                }
+            }
+            if !all_present {
+                continue;
+            }
+            lists.sort_unstable_by_key(|l| l.len());
+            let table_filter = TableFilter::new(l0_part, filter, &ticks);
+            for posting in lists[0] {
+                ticks.tick(1);
+                let d = posting.local_idx();
+                if !l0_part.allows(d, &table_filter) {
+                    continue;
+                }
+                if lists[1..].iter().all(|l| l.binary_search_by_key(&d, |p| p.local_idx()).is_ok())
+                {
+                    places.push((p_idx, MEMORY, l0_part.base + d));
+                    if places.len() >= STEPS {
+                        break;
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_family = "wasm"))]
+        for (s_idx, (seg, deleted)) in part.segments.iter().zip(part.tombstones).enumerate() {
+            if places.len() >= STEPS {
+                break;
+            }
+            let mut metas: Vec<TermMeta> = Vec::with_capacity(bigrams.len());
+            let mut all_present = true;
+            for bg in &bigrams {
+                if let Some((_, m)) = seg.dict().lookup_term(bg) {
+                    metas.push(m);
+                } else {
+                    all_present = false;
+                    break;
+                }
+            }
+            if !all_present {
+                continue;
+            }
+            let allowed_docs = allowed(seg, filter, deleted, &ticks);
+            if allowed_docs.is_empty() {
+                continue;
+            }
+            metas.sort_unstable_by_key(|m| m.df);
+            let bp = BitPacker4x::new();
+            let mut cursors: Vec<PostingCursor<'_>> = metas
+                .into_iter()
+                .map(|m| PostingCursor::new(&seg.postings, ScoredMeta::with_global_idf(0, m, 1.0)))
+                .collect();
+            let mut next_doc = 0u32;
+            'docs: while places.len() < STEPS {
+                ticks.tick(1);
+                let doc = cursors[0].advance_to(bp, next_doc);
+                if doc == u32::MAX {
+                    break;
+                }
+                if !allowed_docs.contains(doc) {
+                    let Some(next_allowed) = allowed_docs.range(doc..).next() else {
+                        break;
+                    };
+                    next_doc = next_allowed;
+                    continue;
+                }
+                for c in &mut cursors[1..] {
+                    let d = c.advance_to(bp, doc);
+                    if d == u32::MAX {
+                        break 'docs;
+                    }
+                    if d > doc {
+                        next_doc = d;
+                        continue 'docs;
+                    }
+                }
+                places.push((p_idx, s_idx, doc));
+                next_doc = doc.saturating_add(1);
+            }
+        }
+    }
+
+    if places.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let typed_first_cluster = &typed[..cjk_cluster_len(typed)];
+    let mut found: KeyedMap<String, (u32, KeyedMap<String, u32>)> = KeyedMap::default();
+    let mut seen_in_doc: KeyedSet<String> = KeyedSet::default();
+    for (p_idx, seg_idx, doc_id) in places {
+        ticks.look();
+        #[cfg(target_family = "wasm")]
+        let doc = {
+            let _ = seg_idx;
+            parts[p_idx].l0.doc_at(doc_id)
+        };
+        #[cfg(not(target_family = "wasm"))]
+        let doc = match parts[p_idx].segments.get(seg_idx) {
+            Some(seg) => Some(seg.get_doc_by_internal_id(doc_id)?),
+            None => parts[p_idx].l0.doc_at(doc_id),
+        };
+        let Some(doc) = doc else { continue };
+        seen_in_doc.clear();
+        for text in [&doc.title, &doc.heading, &doc.code, &doc.body] {
+            read_cjk_completions(
+                text,
+                typed,
+                typed_first_cluster,
+                &ticks,
+                &mut seen_in_doc,
+                &mut found,
+            );
+        }
+    }
+
+    let mut ranked: Vec<(u32, u8, u32, String)> = found
+        .into_values()
+        .filter_map(|(doc_count, forms)| {
+            let (word, form_count) = forms.into_iter().min_by(|(wa, na), (wb, nb)| {
+                accents
+                    .fit(wa)
+                    .cmp(&accents.fit(wb))
+                    .then_with(|| nb.cmp(na))
+                    .then_with(|| wa.len().cmp(&wb.len()))
+                    .then_with(|| wa.cmp(wb))
+            })?;
+            Some((doc_count, accents.fit(&word), form_count, word))
+        })
+        .collect();
+    crate::sort::unstable_by(&mut ranked, |a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.3.len().cmp(&b.3.len()))
+            .then_with(|| a.3.cmp(&b.3))
+    });
+    ranked.truncate(limit);
+    Ok(ranked.into_iter().map(|(_, _, _, word)| format!("{before}{word}")).collect())
 }
 
 #[cfg(test)]

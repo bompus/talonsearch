@@ -1,7 +1,7 @@
 //! The synonyms of an index, with a table from each word to its groups that is made when the settings are
 //! read. A search looks its words up there, however many groups there are.
 
-use crate::analyzer::{lowercase, Analyzer};
+use crate::analyzer::{is_cjk_compound, lowercase, Analyzer};
 use crate::keyed::{hash_of, KeyedMap, KeyedSet, KeyedState};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::borrow::Cow;
@@ -29,6 +29,8 @@ struct Table {
     original: Vec<(usize, String)>,
     /// Sorted by the hash of a word, then by group. Check the word itself before using a group.
     lookup: Vec<(u64, usize)>,
+    /// Whether any synonym group contains a multi-bigram CJK compound (such as `"한국어"`).
+    has_cjk_compound: bool,
 }
 
 impl Table {
@@ -76,6 +78,7 @@ impl Synonyms {
             groups: Vec::with_capacity(groups.len() + 1),
             original: Vec::new(),
             lookup: Vec::with_capacity(count),
+            has_cjk_compound: false,
         };
         for (n, group) in groups.into_iter().enumerate() {
             table.groups.push(table.words.len());
@@ -85,7 +88,11 @@ impl Synonyms {
                 if word.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
                     table.text.push_str(word);
                 } else {
-                    table.text.push_str(&lowercase(word));
+                    let folded = lowercase(word);
+                    if !table.has_cjk_compound && is_cjk_compound(&folded) {
+                        table.has_cjk_compound = true;
+                    }
+                    table.text.push_str(&folded);
                     if &table.text[start..] != word {
                         table.original.push((table.words.len(), word.to_owned()));
                     }
@@ -144,14 +151,36 @@ impl Synonyms {
         })
     }
 
+    /// Whether any configured synonym group contains a multi-bigram CJK compound.
+    #[inline]
+    pub(crate) fn has_cjk_compounds(&self) -> bool {
+        self.0.as_deref().is_some_and(|t| t.has_cjk_compound)
+    }
+
     /// Whether `word`, which is in lowercase, has another word beside it in a group.
     pub(crate) fn has(&self, word: &str) -> bool {
         self.groups_with(word).any(|other| other != word)
     }
 
-    /// The stems of `word`, which is in lowercase, and of its synonyms, each once and its own first.
-    pub(crate) fn stems(&self, word: &str, analyzer: Analyzer) -> Vec<String> {
+    /// Whether `word`, which is in lowercase, shares a synonym group with a multi-bigram CJK
+    /// compound.
+    pub(crate) fn has_cjk_compound_synonym(&self, word: &str) -> bool {
+        self.has_cjk_compounds()
+            && self.groups_with(word).any(|other| other != word && is_cjk_compound(other))
+    }
+
+    /// `word`, which is in lowercase, followed by its distinct synonyms in search form.
+    pub(crate) fn words(&self, word: &str) -> Vec<String> {
         let others = self.groups_with(word).filter(|other| *other != word);
+        each_once(std::iter::once(word).chain(others).map(str::to_owned))
+    }
+
+    /// The stems of `word`, which is in lowercase, and of its single-token synonyms, each once and
+    /// its own first. Multi-bigram CJK compounds are expanded into contiguous phrases by query
+    /// normalization rather than looked up as unindexed whole-run stems.
+    pub(crate) fn stems(&self, word: &str, analyzer: Analyzer) -> Vec<String> {
+        let others =
+            self.groups_with(word).filter(|other| *other != word && !is_cjk_compound(other));
         each_once(std::iter::once(word).chain(others).map(|w| analyzer.stem_lower(w).into_owned()))
     }
 }
