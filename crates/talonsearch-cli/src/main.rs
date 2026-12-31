@@ -187,7 +187,6 @@ struct Args {
     words: Vec<String>,
     config: Option<PathBuf>,
     url: Option<String>,
-    out: Option<PathBuf>,
     base_url: Option<String>,
     exclude: Vec<String>,
     language: Option<String>,
@@ -233,7 +232,6 @@ fn parse_args() -> io::Result<Args> {
         match flag.as_str() {
             "--config" => out.config = Some(PathBuf::from(value()?)),
             "--url" => out.url = Some(value()?),
-            "--out" => out.out = Some(PathBuf::from(value()?)),
             "--base-url" => out.base_url = Some(value()?),
             "--exclude" => out.exclude.push(value()?),
             "--language" => out.language = Some(value()?),
@@ -672,7 +670,7 @@ fn cmd_index_site(args: &Args, words: &[String]) -> io::Result<()> {
     };
     let opts = site::SiteOptions {
         site_dir: PathBuf::from(site_dir),
-        out_dir: args.out.clone(),
+        out_dir: args.out.as_deref().map(PathBuf::from),
         base_url: args.base_url.clone(),
         exclude: args.exclude.clone(),
         language,
@@ -2479,12 +2477,12 @@ mod tests {
         let err = cmd_index_site(&Args::default(), std::slice::from_ref(&dir)).unwrap_err();
         assert!(err.to_string().contains("--out"));
 
-        let both = Args { out: Some(PathBuf::from("out")), json: true, ..Args::default() };
+        let both = Args { out: Some("out".to_owned()), json: true, ..Args::default() };
         let err = cmd_index_site(&both, std::slice::from_ref(&dir)).unwrap_err();
         assert!(err.to_string().contains("--json"));
 
         let bad_lang = Args {
-            out: Some(PathBuf::from("out")),
+            out: Some("out".to_owned()),
             language: Some("klingon".to_owned()),
             ..Args::default()
         };
