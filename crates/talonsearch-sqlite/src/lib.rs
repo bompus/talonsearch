@@ -356,7 +356,7 @@ fn merge_filter_spec(dst: &mut FilterSpec, src: FilterSpec) -> bool {
             non_empty &= intersect_sorted(&mut dst_ids.id_keys, keys.clone());
         }
     }
-    dst.extend_any_groups(src.any_groups().iter().cloned().collect::<Vec<_>>());
+    dst.extend_any_groups(src.any_groups().to_vec());
     dst.own.extend(src.own);
     let customer = src.tenant_id.map(|customer| vec![customer]);
     if let Some(only) = src.tenant_ids.or(customer) {
