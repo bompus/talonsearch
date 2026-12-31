@@ -1210,11 +1210,15 @@ pub(super) fn non_cjk_stems_of_len_everywhere(
             for block in 0..infix.block_count() {
                 ticks.tick(4);
                 infix.for_each_in_block(block, len..len + 1, |w, s| {
-                    if (s.marks() & need) == need
-                        && std::str::from_utf8(w).is_ok_and(|ws| {
+                    // An ASCII first byte cannot start a CJK character (every CJK range is
+                    // above U+1100), so UTF-8 validity is all that remains to check.
+                    let non_cjk_start = match w.first() {
+                        Some(b) if b.is_ascii() => std::str::from_utf8(w).is_ok(),
+                        _ => std::str::from_utf8(w).is_ok_and(|ws| {
                             !ws.chars().next().is_some_and(crate::analyzer::is_cjk_start)
-                        })
-                    {
+                        }),
+                    };
+                    if (s.marks() & need) == need && non_cjk_start {
                         let stem = seg.dict().get_term_cached(s.term(), &mut cache);
                         add(stem);
                     }
