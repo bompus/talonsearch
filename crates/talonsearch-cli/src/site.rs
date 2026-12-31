@@ -1064,6 +1064,7 @@ struct HtmlCursor<'a> {
     pos: usize,
     trust_quotes: bool,
     no_more_comments: bool,
+    no_cdata_close: bool,
 }
 
 enum HtmlToken<'a> {
@@ -1073,7 +1074,7 @@ enum HtmlToken<'a> {
 
 impl<'a> HtmlCursor<'a> {
     const fn new(html: &'a str) -> Self {
-        Self { html, pos: 0, trust_quotes: true, no_more_comments: false }
+        Self { html, pos: 0, trust_quotes: true, no_more_comments: false, no_cdata_close: false }
     }
 
     fn next_token(&mut self) -> Option<HtmlToken<'a>> {
@@ -1100,9 +1101,12 @@ impl<'a> HtmlCursor<'a> {
             // CDATA: `<![CDATA[ ... ]]>`
             if rest.starts_with(b"<![CDATA[") {
                 let inside = start + 9;
-                if let Some(end) = find_bytes(&bytes[inside..], b"]]>") {
-                    self.pos = inside + end + 3;
-                    return Some(HtmlToken::Text(&self.html[inside..inside + end]));
+                if !self.no_cdata_close {
+                    if let Some(end) = find_bytes(&bytes[inside..], b"]]>") {
+                        self.pos = inside + end + 3;
+                        return Some(HtmlToken::Text(&self.html[inside..inside + end]));
+                    }
+                    self.no_cdata_close = true;
                 }
                 self.pos = inside;
                 continue;
@@ -2431,11 +2435,100 @@ fn is_valid_md_tag_name(name: &str) -> bool {
         && (is_known_html_tag(name) || (name.contains('-') && !name.ends_with('-')))
 }
 
+/// Precomputed O(N) index enabling O(1) bare-destination and title boundary lookups in
+/// [`parse_inline_link_tail`] so pathological inputs like `[a]([b](((x))` repeated 100k times
+/// never degrade to O(N^2).
+struct InlineTailIndex {
+    /// For each byte offset `k` inside a whitespace/control-free run, stores the byte offset where
+    /// a valid CommonMark bare link destination starting at `k` ends (either the first unmatched
+    /// `)` or the whitespace ending the run when parentheses are balanced), or `usize::MAX` if no
+    /// valid bare destination can start at `k`.
+    bare_dest_end: Vec<usize>,
+    last_rparen: Option<usize>,
+    last_gt: Option<usize>,
+    last_dquote: Option<usize>,
+    last_squote: Option<usize>,
+}
+
+impl InlineTailIndex {
+    fn build(bytes: &[u8]) -> Self {
+        let mut bare_dest_end = vec![usize::MAX; bytes.len()];
+        let mut last_rparen = None;
+        let mut last_gt = None;
+        let mut last_dquote = None;
+        let mut last_squote = None;
+
+        for (idx, &b) in bytes.iter().enumerate() {
+            match b {
+                b')' => last_rparen = Some(idx),
+                b'>' => last_gt = Some(idx),
+                b'"' => last_dquote = Some(idx),
+                b'\'' => last_squote = Some(idx),
+                _ => {}
+            }
+        }
+
+        // Split `bytes` into whitespace/control-free runs (honoring backslash escapes) and compute
+        // each byte's exact bare-destination end in one forward + backward pass per run.
+        let mut tokens: Vec<(usize, i32, u8)> = Vec::new();
+        let mut nearest_rparen: HashMap<i32, usize> = HashMap::new();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if matches!(b, b' ' | b'\t' | 0..=0x1f | 0x7f) {
+                i += 1;
+                continue;
+            }
+            tokens.clear();
+            let mut depth = 0i32;
+            while i < bytes.len() {
+                let c = bytes[i];
+                if matches!(c, b' ' | b'\t' | 0..=0x1f | 0x7f) {
+                    break;
+                }
+                if c == b'\\' && i + 1 < bytes.len() {
+                    tokens.push((i, depth, 0));
+                    i += 2;
+                    continue;
+                }
+                tokens.push((i, depth, c));
+                if c == b'(' {
+                    depth += 1;
+                } else if c == b')' {
+                    depth -= 1;
+                }
+                i += 1;
+            }
+            let run_end = i;
+            let ends_on_ws = bytes.get(run_end).is_some_and(|&c| c == b' ' || c == b'\t');
+            nearest_rparen.clear();
+            for &(pos, d, c) in tokens.iter().rev() {
+                if c == b')' {
+                    nearest_rparen.insert(d, pos);
+                } else if let Some(&rp) = nearest_rparen.get(&d) {
+                    bare_dest_end[pos] = rp;
+                } else if ends_on_ws && d == depth {
+                    bare_dest_end[pos] = run_end;
+                }
+            }
+        }
+
+        Self { bare_dest_end, last_rparen, last_gt, last_dquote, last_squote }
+    }
+}
+
 /// Parses a valid CommonMark inline link tail `( [ws] dest [ws title] [ws] )` starting at
 /// `open_paren` (`bytes[open_paren] == b'('`), returning the byte index immediately after the
-/// closing `)` if valid. Used by [`MdHtmlFilter`] so HTML-like text inside link destinations or
-/// titles (such as `[guide](/guide "The <script> element")`) stays opaque to HTML filtering.
-fn parse_inline_link_tail(bytes: &[u8], open_paren: usize) -> Option<usize> {
+/// closing `)` if valid. Uses [`InlineTailIndex`] for O(1) bare-destination resolution so both
+/// [`MdHtmlFilter`] and [`precompute_inline_pairs`] stay strictly O(N).
+fn parse_inline_link_tail(
+    bytes: &[u8],
+    open_paren: usize,
+    index: &InlineTailIndex,
+) -> Option<usize> {
+    if index.last_rparen.is_none_or(|rp| open_paren >= rp) {
+        return None;
+    }
     let mut i = open_paren + 1;
     while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
         i += 1;
@@ -2445,8 +2538,10 @@ fn parse_inline_link_tail(bytes: &[u8], open_paren: usize) -> Option<usize> {
     }
 
     // Destination: either `<...>` or bare non-whitespace with balanced parentheses.
-    let dest_start = i;
     if bytes.get(i) == Some(&b'<') {
+        if index.last_gt.is_none_or(|gt| i >= gt) {
+            return None;
+        }
         i += 1;
         let mut closed = false;
         while i < bytes.len() {
@@ -2465,32 +2560,11 @@ fn parse_inline_link_tail(bytes: &[u8], open_paren: usize) -> Option<usize> {
             return None;
         }
     } else {
-        let mut parens = 0usize;
-        while i < bytes.len() {
-            match bytes[i] {
-                b' ' | b'\t' => break,
-                0..=0x1f | 0x7f => return None,
-                b'\\' if i + 1 < bytes.len() => i += 2,
-                b'(' => {
-                    parens += 1;
-                    if parens > 32 {
-                        return None;
-                    }
-                    i += 1;
-                }
-                b')' => {
-                    if parens == 0 {
-                        break;
-                    }
-                    parens -= 1;
-                    i += 1;
-                }
-                _ => i += 1,
-            }
-        }
-        if i == dest_start || parens != 0 {
+        let end = *index.bare_dest_end.get(i)?;
+        if end == usize::MAX || end <= i {
             return None;
         }
+        i = end;
     }
 
     let ws_start = i;
@@ -2506,12 +2580,15 @@ fn parse_inline_link_tail(bytes: &[u8], open_paren: usize) -> Option<usize> {
 
     // Optional link title: `"..."`, `'...'`, or `(...)`.
     let open_title = *bytes.get(i)?;
-    let close_title = match open_title {
-        b'"' => b'"',
-        b'\'' => b'\'',
-        b'(' => b')',
+    let (close_title, has_later_close) = match open_title {
+        b'"' => (b'"', index.last_dquote.is_some_and(|p| i < p)),
+        b'\'' => (b'\'', index.last_squote.is_some_and(|p| i < p)),
+        b'(' => (b')', index.last_rparen.is_some_and(|p| i < p)),
         _ => return None,
     };
+    if !has_later_close {
+        return None;
+    }
     i += 1;
     let mut title_closed = false;
     while i < bytes.len() {
@@ -2580,11 +2657,12 @@ fn precompute_protected_link_tails(
 ) -> HashMap<usize, usize> {
     let bytes = line.as_bytes();
     let mut tails = HashMap::new();
-    let last_rparen = bytes.iter().rposition(|&b| b == b')');
+    let has_parens = bytes.contains(&b'(') && bytes.contains(&b')');
     let need_refs = !link_defs.is_empty() && bytes.contains(&b']');
-    if last_rparen.is_none() && !need_refs {
+    if !has_parens && !need_refs {
         return tails;
     }
+    let tail_index = has_parens.then(|| InlineTailIndex::build(bytes));
     let mut bracket_stack: Vec<BracketFrame> = Vec::new();
     let mut close_bracket: HashMap<usize, (usize, bool)> = HashMap::new();
     let mut i = 0usize;
@@ -2614,11 +2692,13 @@ fn precompute_protected_link_tails(
                     if need_refs {
                         close_bracket.insert(frame.open, (i, frame.has_inner_bracket));
                     }
-                    if last_rparen.is_some_and(|rp| i + 1 < rp) && bytes.get(i + 1) == Some(&b'(') {
-                        if let Some(tail_end) = parse_inline_link_tail(bytes, i + 1) {
-                            tails.insert(i + 1, tail_end);
-                            i = tail_end;
-                            continue;
+                    if bytes.get(i + 1) == Some(&b'(') {
+                        if let Some(ref idx) = tail_index {
+                            if let Some(tail_end) = parse_inline_link_tail(bytes, i + 1, idx) {
+                                tails.insert(i + 1, tail_end);
+                                i = tail_end;
+                                continue;
+                            }
                         }
                     }
                 }
@@ -2860,6 +2940,7 @@ impl MdHtmlFilter {
         };
         let mut trust_quotes = true;
         let mut no_inline_comment_close = false;
+        let mut no_cdata_close = false;
         let mut out = MdHtmlOutput::default();
         let mut i = 0usize;
 
@@ -3039,10 +3120,13 @@ impl MdHtmlFilter {
             }
             if rest.starts_with(b"<![CDATA[") {
                 let inside = i + 9;
-                if let Some(end) = find_bytes(&bytes[inside..], b"]]>") {
-                    self.push_visible(&line[inside..inside + end], block_html, &mut out);
-                    i = inside + end + 3;
-                    continue;
+                if !no_cdata_close {
+                    if let Some(end) = find_bytes(&bytes[inside..], b"]]>") {
+                        self.push_visible(&line[inside..inside + end], block_html, &mut out);
+                        i = inside + end + 3;
+                        continue;
+                    }
+                    no_cdata_close = true;
                 }
             }
             if matches!(rest.get(1), Some(b'!' | b'?')) {
@@ -3342,7 +3426,7 @@ enum MdLeaf {
 enum RawMdBlock {
     Heading { level: u8, text: String },
     Code(String),
-    HtmlBlock { lines: Vec<String>, blank_terminated: bool },
+    HtmlBlock(Vec<String>),
     Paragraph(String),
 }
 
@@ -3701,10 +3785,28 @@ const fn is_commonmark_type6_tag(name: &str) -> bool {
     )
 }
 
-fn contains_ascii_icase(haystack: &[u8], needle: &[u8]) -> bool {
-    !needle.is_empty()
-        && haystack.len() >= needle.len()
-        && haystack.windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
+fn contains_close_tag(bytes: &[u8], name: &[u8]) -> bool {
+    let mut at = 0usize;
+    while let Some(off) = bytes[at..].iter().position(|&b| b == b'<') {
+        let pos = at + off + 1;
+        at = pos;
+        let Some(after_slash) = bytes[pos..].strip_prefix(b"/") else {
+            continue;
+        };
+        let Some((found, rest)) = after_slash.split_at_checked(name.len()) else {
+            break;
+        };
+        if found.eq_ignore_ascii_case(name) {
+            let mut j = 0usize;
+            while j < rest.len() && b" \t\n\r\x0c".contains(&rest[j]) {
+                j += 1;
+            }
+            if rest.get(j) == Some(&b'>') {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Classifies whether `rest` (after container prefixes and up to 3 leading spaces) begins a
@@ -3744,10 +3846,10 @@ fn parse_html_block_start(rest: &str, allow_type7: bool) -> Option<HtmlBlockKind
     // Type 1: `<pre>`, `<script>`, `<style>`, `<textarea>` opening tags followed by ws, `>`, or EOL.
     if !is_end && (after.is_empty() || matches!(after[0], b' ' | b'\t' | b'>')) {
         match name.as_str() {
-            "pre" => return Some(HtmlBlockKind::Type1(b"</pre>")),
-            "script" => return Some(HtmlBlockKind::Type1(b"</script>")),
-            "style" => return Some(HtmlBlockKind::Type1(b"</style>")),
-            "textarea" => return Some(HtmlBlockKind::Type1(b"</textarea>")),
+            "pre" => return Some(HtmlBlockKind::Type1(b"pre")),
+            "script" => return Some(HtmlBlockKind::Type1(b"script")),
+            "style" => return Some(HtmlBlockKind::Type1(b"style")),
+            "textarea" => return Some(HtmlBlockKind::Type1(b"textarea")),
             _ => {}
         }
     }
@@ -3777,7 +3879,7 @@ fn parse_html_block_start(rest: &str, allow_type7: bool) -> Option<HtmlBlockKind
 fn html_block_ends_on_line(kind: HtmlBlockKind, line: &str) -> bool {
     let bytes = line.as_bytes();
     match kind {
-        HtmlBlockKind::Type1(close) => contains_ascii_icase(bytes, close),
+        HtmlBlockKind::Type1(tag_name) => contains_close_tag(bytes, tag_name),
         HtmlBlockKind::Type2 => find_bytes(bytes, b"-->").is_some(),
         HtmlBlockKind::Type3 => find_bytes(bytes, b"?>").is_some(),
         HtmlBlockKind::Type4 => bytes.contains(&b'>'),
@@ -3800,7 +3902,7 @@ fn emit_md_html_output(out: MdHtmlOutput, html_plain: bool, blocks: &mut Vec<MdB
     }
 }
 
-fn flush_raw_leaf(leaf: &mut Option<MdLeaf>, raw_blocks: &mut Vec<RawMdBlock>, blank: bool) {
+fn flush_raw_leaf(leaf: &mut Option<MdLeaf>, raw_blocks: &mut Vec<RawMdBlock>, _blank: bool) {
     let Some(active) = leaf.take() else {
         return;
     };
@@ -3810,12 +3912,9 @@ fn flush_raw_leaf(leaf: &mut Option<MdLeaf>, raw_blocks: &mut Vec<RawMdBlock>, b
                 raw_blocks.push(RawMdBlock::Code(code));
             }
         }
-        MdLeaf::HtmlBlock { kind, lines, .. } => {
+        MdLeaf::HtmlBlock { lines, .. } => {
             if !lines.is_empty() {
-                raw_blocks.push(RawMdBlock::HtmlBlock {
-                    lines,
-                    blank_terminated: blank && kind.ends_on_blank_line(),
-                });
+                raw_blocks.push(RawMdBlock::HtmlBlock(lines));
             }
         }
         MdLeaf::Paragraph { lines, .. } => {
@@ -4121,14 +4220,12 @@ fn parse_markdown_blocks(body_md: &str) -> ParsedMarkdown {
                     blocks.push(MdBlock::Code(code));
                 }
             }
-            RawMdBlock::HtmlBlock { lines: html_lines, blank_terminated } => {
+            RawMdBlock::HtmlBlock(html_lines) => {
                 for hline in html_lines {
                     let out = md_html.process_line_parts(&hline, true, &link_defs);
                     emit_md_html_output(out, true, &mut blocks);
                 }
-                if blank_terminated {
-                    md_html.abort_pending_tag(&mut blocks);
-                }
+                md_html.abort_pending_tag(&mut blocks);
             }
             RawMdBlock::Heading { level, text } => {
                 if md_html.is_active() {
@@ -4348,35 +4445,60 @@ fn read_yaml_block_scalar(input: &str, mut pos: usize) -> (String, usize) {
     (collapse_ws(&combined), pos)
 }
 
-/// Returns `true` if a quoted YAML flow scalar starting with `"` or `'` already closes on `v`.
-fn yaml_quoted_scalar_is_closed(v: &str) -> bool {
-    if let Some(rest) = v.strip_prefix('"') {
-        let mut chars = rest.char_indices();
-        while let Some((idx, c)) = chars.next() {
-            if c == '\\' {
-                let _ = chars.next();
-            } else if c == '"' {
-                let tail = rest[idx + 1..].trim_start();
-                return tail.is_empty() || tail.starts_with('#');
-            }
-        }
-        return false;
+/// Incremental O(N) tracker for whether a single- or double-quoted YAML flow scalar has closed,
+/// avoiding quadratic rescanning of earlier continuation lines on long wrapped frontmatter values.
+struct YamlQuoteTracker {
+    quote: u8,
+    in_escape: bool,
+    closed: bool,
+    malformed: bool,
+}
+
+impl YamlQuoteTracker {
+    fn new(quote: u8) -> Self {
+        Self { quote, in_escape: false, closed: false, malformed: false }
     }
-    if let Some(rest) = v.strip_prefix('\'') {
-        let mut chars = rest.char_indices().peekable();
-        while let Some((idx, c)) = chars.next() {
-            if c == '\'' {
-                if chars.peek().is_some_and(|&(_, next)| next == '\'') {
-                    let _ = chars.next();
-                } else {
-                    let tail = rest[idx + 1..].trim_start();
-                    return tail.is_empty() || tail.starts_with('#');
+
+    fn feed(&mut self, piece: &str) -> bool {
+        if self.closed || self.malformed {
+            return self.closed;
+        }
+        if self.quote == b'"' {
+            for (idx, c) in piece.char_indices() {
+                if self.in_escape {
+                    self.in_escape = false;
+                } else if c == '\\' {
+                    self.in_escape = true;
+                } else if c == '"' {
+                    let tail = piece[idx + 1..].trim_start();
+                    if tail.is_empty() || tail.starts_with('#') {
+                        self.closed = true;
+                    } else {
+                        self.malformed = true;
+                    }
+                    return self.closed;
+                }
+            }
+        } else {
+            let mut chars = piece.char_indices().peekable();
+            while let Some((idx, c)) = chars.next() {
+                if c == '\'' {
+                    if chars.peek().is_some_and(|&(_, next)| next == '\'') {
+                        let _ = chars.next();
+                    } else {
+                        let tail = piece[idx + 1..].trim_start();
+                        if tail.is_empty() || tail.starts_with('#') {
+                            self.closed = true;
+                        } else {
+                            self.malformed = true;
+                        }
+                        return self.closed;
+                    }
                 }
             }
         }
-        return false;
+        false
     }
-    false
 }
 
 /// Returns `true` if a plain (unquoted) YAML line ends with a `# ...` comment.
@@ -4392,12 +4514,19 @@ fn yaml_plain_has_comment(v: &str) -> bool {
 /// or `description`, stopping at the next top-level key or document delimiter (`---` / `...`).
 fn read_yaml_flow_scalar(first_val: &str, input: &str, mut pos: usize) -> (String, usize) {
     let first_trimmed = first_val.trim();
-    let is_quoted = first_trimmed.starts_with('"') || first_trimmed.starts_with('\'');
-    if (is_quoted && yaml_quoted_scalar_is_closed(first_trimmed))
-        || (!is_quoted && yaml_plain_has_comment(first_trimmed))
-    {
-        return (collapse_ws(&unquote_yaml_scalar(first_trimmed)), pos);
-    }
+    let mut quote_tracker =
+        if let Some(q @ (b'"' | b'\'')) = first_trimmed.as_bytes().first().copied() {
+            let mut tracker = YamlQuoteTracker::new(q);
+            if tracker.feed(&first_trimmed[1..]) {
+                return (collapse_ws(&unquote_yaml_scalar(first_trimmed)), pos);
+            }
+            Some(tracker)
+        } else {
+            if yaml_plain_has_comment(first_trimmed) {
+                return (collapse_ws(&unquote_yaml_scalar(first_trimmed)), pos);
+            }
+            None
+        };
 
     let mut raw = first_trimmed.to_owned();
     let mut scan_pos = pos;
@@ -4422,12 +4551,15 @@ fn read_yaml_flow_scalar(first_val: &str, input: &str, mut pos: usize) -> (Strin
         let piece = line.trim();
         if !raw.is_empty() {
             raw.push(' ');
+            if let Some(ref mut tracker) = quote_tracker {
+                tracker.in_escape = false;
+            }
         }
         raw.push_str(piece);
         pos = next_pos;
         scan_pos = next_pos;
-        if is_quoted {
-            if yaml_quoted_scalar_is_closed(&raw) {
+        if let Some(ref mut tracker) = quote_tracker {
+            if tracker.feed(piece) {
                 break;
             }
         } else if yaml_plain_has_comment(piece) {
@@ -4768,7 +4900,8 @@ fn precompute_inline_pairs(
         char_bytes.push(b_idx);
     }
     char_bytes.push(bytes.len());
-    let last_rparen_byte = bytes.iter().rposition(|&b| b == b')');
+    let tail_index =
+        (bytes.contains(&b'(') && bytes.contains(&b')')).then(|| InlineTailIndex::build(bytes));
 
     let mut close_bracket: HashMap<usize, (usize, bool)> = HashMap::new();
     let mut link_tails: HashMap<usize, (usize, usize)> = HashMap::new();
@@ -4802,17 +4935,17 @@ fn precompute_inline_pairs(
             ']' => {
                 if let Some(frame) = bracket_stack.pop() {
                     close_bracket.insert(frame.open, (i, frame.has_inner_bracket));
-                    if chars.get(i + 1) == Some(&'(')
-                        && last_rparen_byte.is_some_and(|rp| char_bytes[i + 1] < rp)
-                    {
-                        if let Some(tail_end_byte) =
-                            parse_inline_link_tail(bytes, char_bytes[i + 1])
-                        {
-                            let tail_end_char =
-                                char_bytes.binary_search(&tail_end_byte).unwrap_or(chars.len());
-                            link_tails.insert(frame.open, (i, tail_end_char));
-                            i = tail_end_char;
-                            continue;
+                    if chars.get(i + 1) == Some(&'(') {
+                        if let Some(ref idx) = tail_index {
+                            if let Some(tail_end_byte) =
+                                parse_inline_link_tail(bytes, char_bytes[i + 1], idx)
+                            {
+                                let tail_end_char =
+                                    char_bytes.binary_search(&tail_end_byte).unwrap_or(chars.len());
+                                link_tails.insert(frame.open, (i, tail_end_char));
+                                i = tail_end_char;
+                                continue;
+                            }
                         }
                     }
                 }
@@ -8609,5 +8742,111 @@ Visible
         assert!(talonsearch_core::is_index_dir(&site_index));
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn repeated_unclosed_cdata_in_html_and_markdown_is_linear() {
+        let mut html = String::with_capacity(100_000 * 9 + 64);
+        html.push_str("<main>");
+        for _ in 0..100_000 {
+            html.push_str("<![CDATA[");
+        }
+        html.push_str("<p>Visible HTML</p></main>");
+
+        let started_html = Instant::now();
+        let docs_html = extract_html(&html, "/cdata.html", "cdata", true);
+        assert_eq!(docs_html.len(), 1);
+        assert!(docs_html[0].body.contains("Visible HTML"));
+        assert!(
+            started_html.elapsed() < Duration::from_secs(2),
+            "100k unclosed HTML CDATA took {:?}",
+            started_html.elapsed()
+        );
+
+        let mut md = String::with_capacity(100_000 * 9 + 32);
+        for _ in 0..100_000 {
+            md.push_str("<![CDATA[");
+        }
+        md.push_str("\n\nVisible MD\n");
+
+        let started_md = Instant::now();
+        let docs_md = extract_markdown(&md, "/cdata", "cdata", true);
+        assert_eq!(docs_md.len(), 1);
+        assert!(docs_md[0].body.contains("Visible MD"));
+        assert!(
+            started_md.elapsed() < Duration::from_secs(2),
+            "100k unclosed Markdown CDATA took {:?}",
+            started_md.elapsed()
+        );
+    }
+
+    #[test]
+    fn repeated_balanced_bare_link_destinations_are_linear() {
+        for pat in ["[b](((x))", "[b]((x))"] {
+            let mut md = String::with_capacity(100_000 * pat.len() + 16);
+            md.push_str("[a](");
+            for _ in 0..100_000 {
+                md.push_str(pat);
+            }
+            md.push_str(" tail\n");
+
+            let started = Instant::now();
+            let docs = extract_markdown(&md, "/bare-dest", "bare", true);
+            assert_eq!(docs.len(), 1, "pat={pat}");
+            assert!(docs[0].body.contains("tail"), "pat={pat}");
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "100k repeated bare link destinations ({pat}) took {:?}",
+                started.elapsed()
+            );
+        }
+    }
+
+    #[test]
+    fn wrapped_quoted_yaml_frontmatter_over_50k_lines_is_linear() {
+        let mut md = String::with_capacity(50_000 * 4 + 64);
+        md.push_str("---\ntitle: \"start\n");
+        for _ in 0..50_000 {
+            md.push_str("  w\n");
+        }
+        md.push_str("  end\"\n---\nBody copy.\n");
+
+        let started = Instant::now();
+        let docs = extract_markdown(&md, "/yaml-scale", "fallback", true);
+        assert_eq!(docs.len(), 1);
+        assert!(docs[0].title.starts_with("start w w"));
+        assert_eq!(docs[0].body, "Body copy.");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "50k-line wrapped YAML scalar took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn type1_html_blocks_close_with_whitespace_before_gt() {
+        let md_script = "<script>const x = 1;</script >\n## Heading\nBody text.\n";
+        let docs_script = extract_markdown(md_script, "/t1-script", "t1", true);
+        assert_eq!(docs_script.len(), 1);
+        assert_eq!(docs_script[0].section, "Heading");
+        assert_eq!(docs_script[0].url, "/t1-script#heading");
+        assert_eq!(docs_script[0].body, "Body text.");
+
+        let md_pre = "<pre>x</pre >\n## Heading\nBody text.\n";
+        let docs_pre = extract_markdown(md_pre, "/t1-pre", "t1", true);
+        assert_eq!(docs_pre.len(), 2);
+        assert_eq!(docs_pre[0].code, "x");
+        assert_eq!(docs_pre[1].section, "Heading");
+        assert_eq!(docs_pre[1].url, "/t1-pre#heading");
+        assert_eq!(docs_pre[1].body, "Body text.");
+    }
+
+    #[test]
+    fn unfinished_pending_tag_at_end_of_non_blank_html_block_never_drops_following_fence() {
+        let md = "<script>x</script><span\n```sh\nrun\n```\n";
+        let docs = extract_markdown(md, "/html-pend", "pend", true);
+        assert_eq!(docs.len(), 1);
+        assert_eq!(docs[0].body, "<span");
+        assert_eq!(docs[0].code, "run");
     }
 }
