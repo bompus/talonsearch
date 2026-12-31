@@ -673,8 +673,18 @@ function makeVersionDeltaSvg(theme: "dark" | "light"): string {
   for (const panel of panels) {
     const x0 = 16;
     const maxAbs = Math.max(...panel.rows.map((r) => Math.abs(r.pct)));
-    const limit = Math.max(5, Math.ceil(maxAbs / 5) * 5);
-    const step = limit >= 10 ? 5 : 2.5;
+    // At most four ticks a side, so labels never collide however large a future change is.
+    const step =
+      maxAbs <= 5
+        ? 2.5
+        : maxAbs <= 20
+          ? 5
+          : maxAbs <= 40
+            ? 10
+            : maxAbs <= 100
+              ? 25
+              : Math.ceil(maxAbs / 20) * 5;
+    const limit = Math.max(step, Math.ceil(maxAbs / step) * step);
     const xFor = (pct: number): number => zeroX + (pct / limit) * halfW;
     const axisY = y + headH + panel.rows.length * rowH + 6;
     const ticks: number[] = [];
