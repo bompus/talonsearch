@@ -407,6 +407,8 @@ pub(crate) enum Stopped {
     Words(String),
     /// A `group_by` search matched more candidate documents than the working-memory limit allows.
     Groups(usize),
+    /// A `group_by` search retained more distinct text key bytes than the working-memory limit allows.
+    GroupKeys(usize),
     /// The answer has more than so many bytes.
     Large(usize),
 }
@@ -416,6 +418,9 @@ pub(crate) enum Stopped {
 pub(crate) const MOST_WORDS: usize = if cfg!(test) { 20_000 } else { 2_000_000 };
 /// The matched candidate documents a `group_by` search may materialize and collapse in memory.
 pub(crate) const MOST_GROUP_CANDIDATES: usize = if cfg!(test) { 20_000 } else { 250_000 };
+/// Maximum total bytes of distinct text keys retained by a `group_by` collapser.
+pub(crate) const MAX_GROUP_KEY_BYTES: usize =
+    if cfg!(test) { 256 * 1024 } else { 16 * 1024 * 1024 };
 /// Letters of the pattern that an answer names.
 const SHOWN: usize = 60;
 
@@ -443,6 +448,21 @@ impl fmt::Display for Stopped {
                 f,
                 "invalid search: `group_by` matched more than {most} documents; add a `filter` or narrower query terms"
             ),
+            Self::GroupKeys(most_bytes) => {
+                if *most_bytes >= (1 << 20) {
+                    write!(
+                        f,
+                        "invalid search: `group_by` distinct text keys exceeded {} MiB; add a `filter`, narrower query terms, or group by a shorter field",
+                        most_bytes >> 20
+                    )
+                } else {
+                    write!(
+                        f,
+                        "invalid search: `group_by` distinct text keys exceeded {} KiB; add a `filter`, narrower query terms, or group by a shorter field",
+                        most_bytes >> 10
+                    )
+                }
+            }
         }
     }
 }
@@ -453,7 +473,9 @@ impl From<Stopped> for io::Error {
     fn from(why: Stopped) -> Self {
         let kind = match why {
             Stopped::Time(_) => ErrorKind::TimedOut,
-            Stopped::Words(_) | Stopped::Groups(_) => ErrorKind::InvalidInput,
+            Stopped::Words(_) | Stopped::Groups(_) | Stopped::GroupKeys(_) => {
+                ErrorKind::InvalidInput
+            }
             Stopped::Large(_) => ErrorKind::FileTooLarge,
         };
         Self::new(kind, why)
@@ -481,6 +503,13 @@ pub fn is_answer_too_large(e: &io::Error) -> bool {
 #[inline(never)]
 pub(crate) fn group_cap_error(most: usize) -> io::Error {
     Stopped::Groups(most).into()
+}
+
+/// Error returned when distinct `group_by` text keys exceed the collapser's byte budget.
+#[cold]
+#[inline(never)]
+pub(crate) fn group_key_bytes_error(most_bytes: usize) -> io::Error {
+    Stopped::GroupKeys(most_bytes).into()
 }
 
 /// Shared candidate budget across segments and multi-index workers for `group_by`.
@@ -520,7 +549,7 @@ impl GroupBudget {
 }
 
 /// Whether a search was ended because its patterns stand for too many words or `group_by` matched
-/// more candidate documents than the working-memory limit allows.
+/// more candidate documents or distinct key bytes than the working-memory limit allows.
 pub fn is_search_too_large(e: &io::Error) -> bool {
-    matches!(stopped(e), Some(Stopped::Words(_) | Stopped::Groups(_)))
+    matches!(stopped(e), Some(Stopped::Words(_) | Stopped::Groups(_) | Stopped::GroupKeys(_)))
 }
