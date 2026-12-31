@@ -100,10 +100,6 @@ fn run_phrase_pass<const TITLE_ONLY: bool, const SKIP_ALL_TITLE: bool>(
     let repeats = *repeats;
     let slop = *slop;
     let cjk_cont = *cjk_cont;
-    // The pair prune below needs its continuation check only when the query carries a
-    // continuation term. Without one it uses the any-continuation prune; `find_phrase`
-    // still enforces continuation exactly, so results cannot change.
-    let query_has_cont = cjk_cont.iter().any(|&c| c);
     let field_mask = *field_mask;
     let field_weights = *field_weights;
     let custom_sort = *custom_sort;
@@ -163,6 +159,10 @@ fn run_phrase_pass<const TITLE_ONLY: bool, const SKIP_ALL_TITLE: bool>(
     } else {
         pass_order
     };
+    // The pair prune's continuation want for the second stem read is the same for every
+    // candidate document; resolve it once here instead of per document.
+    let pair_cont_b = (to_read.len() >= 3 && to_read[1] > 0)
+        .then(|| cjk_cont.get(to_read[1]).copied().unwrap_or(false));
 
     let mut cursor_buf = CursorBuf::from_metas(postings_ref, active_metas, bounds, bp);
     let cursors = cursor_buf.as_mut_slice();
@@ -397,10 +397,8 @@ fn run_phrase_pass<const TITLE_ONLY: bool, const SKIP_ALL_TITLE: bool>(
                         );
                         keep_wanted(&mut pos_scratch[b], field_mask, field_weights);
                         let delta = (b as i32) - (a as i32);
-                        let cont_b = (query_has_cont && b > 0)
-                            .then(|| cjk_cont.get(b).copied().unwrap_or(false));
                         pair_ok =
-                            has_pair_at_delta(&pos_scratch[a], &pos_scratch[b], delta, cont_b);
+                            has_pair_at_delta(&pos_scratch[a], &pos_scratch[b], delta, pair_cont_b);
                         if pair_ok {
                             for &k in &to_read[2..] {
                                 cursors[k].current_positions(
