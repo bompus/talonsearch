@@ -107,6 +107,28 @@ talonsearch index-site ./dist --out ./site-index --base-url /docs
 talonsearch index-site ./dist --base-url /docs --json > public/search-docs.json
 ```
 
+Load the generated JSON with the matching site schema (every document carries a URL-derived string `id`, so set `id: "text_id"`):
+
+```ts
+import { TalonBrowserIndex } from "talonsearch/browser";
+
+const docs = await TalonBrowserIndex.openOrCreate("docs", {
+  schema: {
+    fields: {
+      id: "text_id",
+      title: "title",
+      section: "title",
+      code: "code",
+      body: "text",
+      url: "filter",
+      page_url: "filter",
+    },
+  },
+});
+
+await docs.sync(await (await fetch("/search-docs.json")).json());
+```
+
 Pass `--exclude <path>` (repeatable) to skip directories or paths, `--language <lang>` to set the stemmer, or `--no-sections` to emit one document per page.
 
 ## What is kept
