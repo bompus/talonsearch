@@ -481,7 +481,7 @@ impl EngineCore {
         let source_dir = (!self.root_dir.as_os_str().is_empty()).then_some(self.root_dir.as_path());
         reject_private(&self.schema, source_dir, self.private_companion)?;
         crate::checked::whole(|| {
-            self.maybe_refresh_reader()?;
+            self.refresh_reader_strict()?;
             let snap = self.snap.load();
             if snap.wal_damaged {
                 return Err(invalid_data(

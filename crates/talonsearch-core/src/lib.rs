@@ -1907,6 +1907,17 @@ impl EngineCore {
 
     /// Fast ~1 ns check for `read_only_live` readers against `state.shm`.
     fn maybe_refresh_reader(&self) -> std::io::Result<()> {
+        self.refresh_reader(false)
+    }
+
+    /// Strict refresh for bundle exports: fails closed when `state.shm` advertises a newer
+    /// generation or WAL offset that cannot be read instead of exporting a stale snapshot.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn refresh_reader_strict(&self) -> std::io::Result<()> {
+        self.refresh_reader(true)
+    }
+
+    fn refresh_reader(&self, strict: bool) -> std::io::Result<()> {
         if cfg!(target_family = "wasm") {
             return Ok(());
         }
@@ -1928,6 +1939,9 @@ impl EngineCore {
         if cur.generation == shm_gen && cur.wal_offset == shm_wal {
             return Ok(());
         }
+        if shm.is_replaced() {
+            return Ok(());
+        }
 
         if !cur.wal_damaged && shm_gen == cur.generation && shm_wal > cur.wal_offset {
             let raw = self.read_published_wal(cur.wal_offset, shm_wal, shm_gen);
@@ -1942,6 +1956,7 @@ impl EngineCore {
                 }
             }
         }
+        let mut last_err: Option<std::io::Error> = None;
         for _ in 0..3 {
             let prev = Some((&*cur.manifest_segments, &*cur.segments));
             match Self::load_reader_snapshot(&self.root_dir, &self.schema, shm, prev) {
@@ -1951,9 +1966,17 @@ impl EngineCore {
                 }
                 // Without the new files, the answers would stay those of before, and nobody would know.
                 Err(e) if is_damaged(&e) => return Err(e),
+                Err(e) => last_err = Some(e),
                 // The writer has gone on meanwhile.
-                _ => {}
+                Ok(None) => {}
             }
+        }
+        if strict {
+            return Err(last_err.unwrap_or_else(|| {
+                std::io::Error::other(
+                    "the index kept changing while refreshing snapshot for bundle export",
+                )
+            }));
         }
         Ok(())
     }

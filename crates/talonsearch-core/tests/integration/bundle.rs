@@ -1195,3 +1195,58 @@ fn bundle_refuses_truncated_published_wal_but_allows_incomplete_unpublished_tail
     assert_eq!(err.kind(), ErrorKind::InvalidData, "{err}");
     assert!(!bad_handle_out.exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn long_lived_reader_refuses_bundle_when_published_wal_becomes_unreadable() {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct RestorePerms(std::path::PathBuf, u32);
+    impl Drop for RestorePerms {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(self.1));
+        }
+    }
+
+    let dir = TempDir::of("bundle", "unreadable_wal_refresh", true);
+    let idx_dir = dir.0.join("idx");
+    let writer = TalonEngine::create_empty(&idx_dir, IndexSchema::default()).unwrap();
+    writer
+        .upsert_batch_live(vec![
+            DocInput { id: 1, title: "Public doc".into(), ..DocInput::default() },
+            DocInput { id: 2, title: "Soon deleted doc".into(), ..DocInput::default() },
+        ])
+        .unwrap();
+    writer.compact(1).unwrap();
+
+    // Open a long-lived reader BEFORE the deletion is published.
+    let reader = TalonEngine::open_read_only_live(&idx_dir).unwrap();
+    assert!(reader.get_doc(2).unwrap().is_some());
+
+    // Writer publishes a deletion into `l0.wal` + `state.shm`.
+    writer.delete_live(2).unwrap();
+    writer.sync_wal().unwrap();
+
+    // Make `l0.wal` unreadable so the reader cannot refresh the published deletion.
+    let wal_path = idx_dir.join("l0.wal");
+    let orig_mode = std::fs::metadata(&wal_path).unwrap().permissions().mode() & 0o777;
+    let guard = RestorePerms(wal_path.clone(), orig_mode);
+    std::fs::set_permissions(&wal_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    // Skip assertion if running as root where mode 000 is still readable.
+    if std::fs::File::open(&wal_path).is_err() {
+        let blocked_out = dir.0.join("must_not_export_stale.tsb");
+        assert!(reader.write_bundle(&mut Vec::new()).is_err());
+        assert!(reader.write_bundle_file(&blocked_out).is_err());
+        assert!(!blocked_out.exists());
+    }
+
+    // Restore readability and verify export now succeeds with doc 2 deleted.
+    drop(guard);
+    let ok_out = dir.0.join("refreshed.tsb");
+    let stats = reader.write_bundle_file(&ok_out).unwrap();
+    assert_eq!(stats.documents, 1);
+    let loaded = TalonEngine::from_bundle(std::fs::read(&ok_out).unwrap()).unwrap();
+    assert!(loaded.get_doc(1).unwrap().is_some());
+    assert!(loaded.get_doc(2).unwrap().is_none());
+}

@@ -667,16 +667,29 @@ fn index_dir_with_config_in(
         Ok(idx) => idx,
         Err(_) if is_folder && explicit_dir => return Ok((folder, None)),
         Err(_) if is_folder => {
-            let folder_canon = fs::canonicalize(&folder).ok();
-            let matched: Vec<&IndexConfig> = cfg
-                .indexes
-                .iter()
-                .filter(|i| {
-                    i.name.eq_ignore_ascii_case(name)
-                        || (folder_canon.is_some()
-                            && fs::canonicalize(cfg.dir_of(i)).ok() == folder_canon)
-                })
-                .collect();
+            let folder_canon = match fs::canonicalize(&folder) {
+                Ok(p) => p,
+                Err(e) => {
+                    if cfg.indexes.iter().any(|i| i.name.eq_ignore_ascii_case(name)) {
+                        return Err(e);
+                    }
+                    return Ok((folder, None));
+                }
+            };
+            let mut matched: Vec<&IndexConfig> = Vec::new();
+            for i in &cfg.indexes {
+                let configured_dir = cfg.dir_of(i);
+                match fs::canonicalize(&configured_dir) {
+                    Ok(p) if p == folder_canon => matched.push(i),
+                    Err(e)
+                        if i.name.eq_ignore_ascii_case(name)
+                            && e.kind() != io::ErrorKind::NotFound =>
+                    {
+                        return Err(e);
+                    }
+                    Ok(_) | Err(_) => {}
+                }
+            }
             match matched.as_slice() {
                 [] => return Ok((folder, None)),
                 [only] => *only,
@@ -2301,6 +2314,83 @@ mod tests {
         )
         .unwrap();
         assert!(root.join("explicit_case.tsb").is_file());
+
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn bare_distinct_case_variant_dir_does_not_substitute_configured_index() {
+        let root =
+            std::env::temp_dir().join(format!("talon_cli_distinct_case_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("data")).unwrap();
+
+        let cfg_path = root.join("talonsearch.json");
+        fs::write(
+            &cfg_path,
+            br#"{
+                "data_dir": "data",
+                "indexes": {
+                    "notes": {
+                        "fields": { "title": "title", "body": "text" }
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        // Build configured `data/notes` with doc id 100.
+        let cfg = Config::load(&cfg_path).unwrap();
+        let idx = cfg.index("notes").unwrap();
+        let configured_eng = cfg.open(idx).unwrap();
+        let docs = configured_eng
+            .mapper()
+            .parse_docs(br#"[{"id":100,"title":"Configured data notes","body":"from data/notes"}]"#)
+            .unwrap();
+        configured_eng.upsert_batch_live(docs).unwrap();
+        configured_eng.compact(1).unwrap();
+        drop(configured_eng);
+
+        // Build a physically distinct standalone directory `Notes` in `root` with doc id 200.
+        let standalone_dir = root.join("Notes");
+        let standalone_eng =
+            TalonEngine::create_empty(&standalone_dir, talonsearch_core::IndexSchema::default())
+                .unwrap();
+        standalone_eng
+            .upsert_live(DocInput {
+                id: 200,
+                title: "Standalone Notes dir".into(),
+                body: "from standalone Notes".into(),
+                ..DocInput::default()
+            })
+            .unwrap();
+        standalone_eng.compact(1).unwrap();
+        drop(standalone_eng);
+
+        // Confirm `Notes` and `data/notes` are physically distinct directories.
+        assert_ne!(
+            fs::canonicalize(&standalone_dir).unwrap(),
+            fs::canonicalize(root.join("data/notes")).unwrap()
+        );
+
+        // `index_dir_with_config_in` (used by both `export` and `bundle`) must resolve bare
+        // `Notes` to the standalone `Notes` directory, NOT silently substitute `data/notes`.
+        let args = Args::default();
+        let (resolved, resolved_cfg) =
+            index_dir_with_config_in(&args, &cfg_path, "Notes", &root).unwrap();
+        assert!(resolved_cfg.is_none(), "distinct directory must not bind to `data/notes`");
+        assert_eq!(
+            fs::canonicalize(&resolved).unwrap(),
+            fs::canonicalize(&standalone_dir).unwrap()
+        );
+
+        // `cmd_bundle_in` on bare `Notes` exports doc 200 (not doc 100 from `data/notes`).
+        cmd_bundle_in(&args, &cfg_path, &["Notes".to_owned(), "standalone.tsb".to_owned()], &root)
+            .unwrap();
+        let loaded =
+            TalonEngine::from_bundle(fs::read(root.join("standalone.tsb")).unwrap()).unwrap();
+        assert!(loaded.get_doc(200).unwrap().is_some());
+        assert!(loaded.get_doc(100).unwrap().is_none());
 
         fs::remove_dir_all(&root).unwrap();
     }
