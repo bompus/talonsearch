@@ -7,7 +7,7 @@
 
 use super::cursor::InternalHit;
 use super::Part;
-use crate::clock::{Clock, Ticks, MOST_GROUP_CANDIDATES};
+use crate::clock::{group_cap_error, Ticks, MOST_GROUP_CANDIDATES};
 use crate::doc::{GroupBy, GroupField, HitGroup, SearchHit, MAX_GROUP_LIMIT};
 use crate::invalid_input;
 use crate::keyed::KeyedMap;
@@ -234,7 +234,6 @@ impl<'a> GroupResolver<'a> {
 /// Streaming collapser that accepts hits in exact final rank order and maintains distinct-group
 /// counts and the requested page without buffering all matched hits first.
 pub(super) struct Collapser<'a> {
-    clock: Option<&'a Clock>,
     resolver: GroupResolver<'a>,
     seen: KeyedMap<GroupKey<'a>, usize>,
     groups: Vec<GroupedHit>,
@@ -254,7 +253,6 @@ impl<'a> Collapser<'a> {
         let clock = parts.first().map(|p| p.clock);
         let ticks = Ticks::new(clock.expect("Collapser requires at least one part"));
         Self {
-            clock,
             resolver: GroupResolver::new(parts, &group_by.field, ticks),
             seen: KeyedMap::default(),
             groups: Vec::with_capacity(limit.min(1024)),
@@ -265,12 +263,10 @@ impl<'a> Collapser<'a> {
         }
     }
 
-    pub(super) fn push(&mut self, part_idx: usize, hit: InternalHit) {
+    pub(super) fn push(&mut self, part_idx: usize, hit: InternalHit) -> io::Result<()> {
         self.pushed += 1;
         if self.pushed > MOST_GROUP_CANDIDATES {
-            if let Some(clock) = self.clock {
-                clock.stop_groups(MOST_GROUP_CANDIDATES);
-            }
+            return Err(group_cap_error(MOST_GROUP_CANDIDATES));
         }
         let key = self.resolver.key_of(part_idx, &hit);
         if let Some(&slot) = self.seen.get(&key) {
@@ -296,6 +292,7 @@ impl<'a> Collapser<'a> {
                 self.seen.insert(key, usize::MAX);
             }
         }
+        Ok(())
     }
 
     pub(super) fn finish(self) -> Collapsed {
@@ -311,15 +308,15 @@ pub(super) fn collapse(
     group_by: &GroupBy,
     offset: usize,
     limit: usize,
-) -> Collapsed {
+) -> io::Result<Collapsed> {
     if parts.is_empty() {
-        return Collapsed { hits: Vec::new(), total_groups: 0 };
+        return Ok(Collapsed { hits: Vec::new(), total_groups: 0 });
     }
     let mut collapser = Collapser::new(parts, group_by, offset, limit);
     for (part_idx, hit) in ordered {
-        collapser.push(part_idx, hit);
+        collapser.push(part_idx, hit)?;
     }
-    collapser.finish()
+    Ok(collapser.finish())
 }
 
 /// Hydrates all lead hits and their `group_hits` sub-hits using `read_part` (once per index).
@@ -412,11 +409,7 @@ mod tests {
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
         ));
         let dir_a = base.join("a");
-        let dir_b = base.join("b");
-        let dir_c = base.join("c");
         std::fs::create_dir_all(&dir_a).unwrap();
-        std::fs::create_dir_all(&dir_b).unwrap();
-        std::fs::create_dir_all(&dir_c).unwrap();
 
         let eng_a = TalonEngine::create_empty(&dir_a, schema_cap()).unwrap();
         seed(&eng_a, 1, (MOST_GROUP_CANDIDATES + 5) as u64);
@@ -443,35 +436,264 @@ mod tests {
         let err = eng_a.search(&sort_req).unwrap_err();
         assert!(is_search_too_large(&err), "expected search_too_large, got {err}");
 
-        // Narrowing with a filter below the cap succeeds cleanly.
+        // Narrowing with a filter below the cap succeeds cleanly (including with facets whose
+        // unfiltered corpus exceeds the cap).
         let narrow_req = parse(
             &eng_a,
-            json!({ "q": "common", "filter": { "page_url": "/g/0" }, "group_by": "page_url" }),
+            json!({
+                "q": "common",
+                "filter": { "page_url": "/g/0" },
+                "facets": ["page_url"],
+                "group_by": "page_url"
+            }),
         );
         let ok = eng_a.search(&narrow_req).unwrap();
         assert_eq!(ok.total_hits, 1);
+        assert!(ok.counts.is_some());
 
-        // Multi-index: each index alone is under the cap, combined exceeds the cap.
-        let half = (MOST_GROUP_CANDIDATES / 2 + 5) as u64;
-        let eng_b = TalonEngine::create_empty(&dir_b, schema_cap()).unwrap();
-        let eng_c = TalonEngine::create_empty(&dir_c, schema_cap()).unwrap();
-        seed(&eng_b, 1, half);
-        eng_b.flush_l0(1).unwrap();
-        seed(&eng_c, 100_001, half);
-        eng_c.flush_l0(1).unwrap();
+        // In-memory L0-only index (same execution path as WASM `createEmpty`): exceeding the cap
+        // returns `invalid_request` through `command::run` without unwinding, leaving the index
+        // intact and usable for the next query.
+        let dir_mem = base.join("mem");
+        std::fs::create_dir_all(&dir_mem).unwrap();
+        let eng_mem = TalonEngine::create_empty(&dir_mem, schema_cap()).unwrap();
+        seed(&eng_mem, 1, (MOST_GROUP_CANDIDATES + 5) as u64);
+        let cmd_over = r#"{"op":"search","q":"common","group_by":"page_url"}"#;
+        let err_json: Value = serde_json::from_slice(&crate::command::run(
+            &eng_mem,
+            eng_mem.mapper().for_javascript(),
+            cmd_over,
+        ))
+        .unwrap();
+        assert_eq!(err_json["ok"], false);
+        assert_eq!(err_json["code"], "invalid_request");
+        assert!(
+            err_json["error"].as_str().unwrap_or_default().contains("matched more than"),
+            "unexpected error: {err_json}"
+        );
+        let cmd_ok =
+            r#"{"op":"search","q":"common","filter":{"page_url":"/g/0"},"group_by":"page_url"}"#;
+        let ok_json: Value = serde_json::from_slice(&crate::command::run(
+            &eng_mem,
+            eng_mem.mapper().for_javascript(),
+            cmd_ok,
+        ))
+        .unwrap();
+        assert_eq!(ok_json["ok"], true);
+        assert_eq!(ok_json["search"]["total_hits"], 1);
 
-        let both = SeveralIndexes::new(vec![("b", &eng_b), ("c", &eng_c)]).unwrap();
-        let multi_rel = parse(&eng_b, json!({ "q": "common", "group_by": "page_url" }));
+        // Multi-index: each index alone is well under the cap, combined exceeds the shared budget.
+        let third = (MOST_GROUP_CANDIDATES / 3 + 5) as u64;
+        let mut multi_engines = Vec::new();
+        for idx in 0..6u64 {
+            let d = base.join(format!("m{idx}"));
+            std::fs::create_dir_all(&d).unwrap();
+            let eng = TalonEngine::create_empty(&d, schema_cap()).unwrap();
+            seed(&eng, idx * 100_000 + 1, third);
+            eng.flush_l0(1).unwrap();
+            multi_engines.push(eng);
+        }
+        let names = ["m0", "m1", "m2", "m3", "m4", "m5"];
+        let both = SeveralIndexes::new(
+            names.iter().copied().zip(multi_engines.iter()).collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let multi_rel = parse(&multi_engines[0], json!({ "q": "common", "group_by": "page_url" }));
         let err = both.search(&multi_rel).unwrap_err();
         assert!(is_search_too_large(&err), "expected search_too_large, got {err}");
 
         let multi_sort = parse(
-            &eng_b,
+            &multi_engines[0],
             json!({ "q": "common", "sort": ["priority", "id"], "group_by": "page_url" }),
         );
         let err = both.search(&multi_sort).unwrap_err();
         assert!(is_search_too_large(&err), "expected search_too_large, got {err}");
 
+        // Narrowed multi-index grouped query succeeds right after overflow.
+        let multi_ok = parse(
+            &multi_engines[0],
+            json!({
+                "q": "common",
+                "filter": { "page_url": "/g/0" },
+                "group_by": "page_url"
+            }),
+        );
+        assert_eq!(both.search(&multi_ok).unwrap().total_hits, 1);
+
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn search_response_direct_serde_round_trips_grouped_and_ungrouped() {
+        let dir = std::env::temp_dir().join(format!(
+            "talon_group_serde_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let eng = TalonEngine::create_empty(&dir, schema_cap()).unwrap();
+        let docs = serde_json::to_vec(&json!([
+            { "id": 1, "page_url": "/a", "priority": 10, "title": "alpha alpha", "body": "alpha" },
+            { "id": 2, "page_url": "/a", "priority": 5, "title": "other", "body": "alpha" },
+            { "id": 3, "page_url": "/b", "priority": 1, "title": "alpha", "body": "alpha" }
+        ]))
+        .unwrap();
+        eng.upsert(eng.mapper().parse_docs(&docs).unwrap()).unwrap();
+
+        let grouped_req = serde_json::from_value::<SearchBody>(json!({
+            "q": "alpha",
+            "group_by": { "field": "page_url", "limit": 2 }
+        }))
+        .unwrap()
+        .into_search_request(eng.mapper())
+        .unwrap();
+        let grouped = eng.search(&grouped_req).unwrap();
+        let val = serde_json::to_value(&grouped).unwrap();
+        assert_eq!(val["total_hits"], 2);
+        let a_hit = val["hits"].as_array().unwrap().iter().find(|h| h["id"] == 1).unwrap();
+        assert_eq!(a_hit["group_total"], 2);
+        assert_eq!(a_hit["group_hits"].as_array().unwrap().len(), 1);
+        assert_eq!(a_hit["group_hits"][0]["id"], 2);
+        let b_hit = val["hits"].as_array().unwrap().iter().find(|h| h["id"] == 3).unwrap();
+        assert_eq!(b_hit["group_total"], 1);
+        assert!(b_hit.get("group_hits").is_none());
+
+        let round_tripped: crate::SearchResponse = serde_json::from_value(val).unwrap();
+        assert_eq!(round_tripped.total_hits, 2);
+        assert_eq!(round_tripped.hits.len(), 2);
+        let rt_groups = round_tripped.groups.as_deref().expect("groups restored");
+        assert_eq!(rt_groups.len(), 2);
+        let a_pos = round_tripped.hits.iter().position(|h| h.id == 1).unwrap();
+        assert_eq!(rt_groups[a_pos].group_total, 2);
+        assert_eq!(rt_groups[a_pos].group_hits.len(), 1);
+        assert_eq!(rt_groups[a_pos].group_hits[0].id, 2);
+
+        let plain_req = serde_json::from_value::<SearchBody>(json!({ "q": "alpha" }))
+            .unwrap()
+            .into_search_request(eng.mapper())
+            .unwrap();
+        let plain = eng.search(&plain_req).unwrap();
+        let plain_val = serde_json::to_value(&plain).unwrap();
+        for hit in plain_val["hits"].as_array().unwrap() {
+            assert!(hit.get("group_total").is_none());
+            assert!(hit.get("group_hits").is_none());
+        }
+        let plain_rt: crate::SearchResponse = serde_json::from_value(plain_val).unwrap();
+        assert!(plain_rt.groups.is_none());
+        assert_eq!(plain_rt.hits.len(), 3);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn grouped_sorted_many_small_ties_runs_in_one_pass_with_exact_order() {
+        let dir = std::env::temp_dir().join(format!(
+            "talon_group_ties_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let eng = TalonEngine::create_empty(&dir, schema_cap()).unwrap();
+        let pairs = (MOST_GROUP_CANDIDATES / 2) as u64; // 10,000 paired ties = 20,000 docs
+        let mut docs = Vec::with_capacity((pairs * 2) as usize);
+        for p in 0..pairs {
+            // Lower-ranked doc inserted first with lower ID; higher-ranked doc has title match.
+            docs.push(json!({
+                "id": p * 2 + 1,
+                "page_url": format!("/p/{p}"),
+                "priority": p,
+                "title": "misc",
+                "body": "needle filler filler filler filler"
+            }));
+            docs.push(json!({
+                "id": p * 2 + 2,
+                "page_url": format!("/p/{p}"),
+                "priority": p,
+                "title": "needle needle",
+                "body": "needle"
+            }));
+        }
+        let raw = serde_json::to_vec(&docs).unwrap();
+        eng.upsert(eng.mapper().parse_docs(&raw).unwrap()).unwrap();
+        eng.flush_l0(1).unwrap();
+
+        let req = serde_json::from_value::<SearchBody>(json!({
+            "q": "needle",
+            "sort": ["priority"],
+            "group_by": { "field": "page_url", "limit": 2 },
+            "limit": 20
+        }))
+        .unwrap()
+        .into_search_request(eng.mapper())
+        .unwrap();
+        let started = std::time::Instant::now();
+        let resp = eng.search(&req).unwrap();
+        let elapsed = started.elapsed();
+        assert_eq!(resp.total_hits, pairs);
+        assert_eq!(resp.hits.len(), 20);
+        let groups = resp.groups.as_deref().unwrap();
+        for p in 0..20usize {
+            // Stronger title match (`p * 2 + 2`) must lead each tied pair; weaker doc in group_hits.
+            assert_eq!(resp.hits[p].id, (p as u64) * 2 + 2);
+            assert_eq!(groups[p].group_total, 2);
+            assert_eq!(groups[p].group_hits.len(), 1);
+            assert_eq!(groups[p].group_hits[0].id, (p as u64) * 2 + 1);
+        }
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "10k paired ties took too long: {elapsed:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn paged_hit_iterators_reject_group_by() {
+        let dir = std::env::temp_dir().join(format!(
+            "talon_group_pages_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let eng = TalonEngine::create_empty(&dir, schema_cap()).unwrap();
+        seed(&eng, 1, 5);
+
+        let base_req = serde_json::from_value::<SearchBody>(json!({
+            "q": "common",
+            "group_by": "page_url"
+        }))
+        .unwrap()
+        .into_search_request(eng.mapper())
+        .unwrap();
+
+        let err = eng.first_hits(base_req.clone(), Some(2)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("paged hit iterators"), "{err}");
+
+        let mut scored_req = serde_json::from_value::<SearchBody>(json!({
+            "q": "common",
+            "sort": ["priority"],
+            "group_by": "page_url"
+        }))
+        .unwrap()
+        .into_search_request(eng.mapper())
+        .unwrap();
+        scored_req.need_scores = true;
+        let err = eng.first_hits(scored_req, Some(2)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("paged hit iterators"), "{err}");
+
+        let state = eng.state().unwrap();
+        let err = eng
+            .first_hits_by(state.clone(), base_req.clone(), &|h| h.id.to_string(), false)
+            .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("paged hit iterators"), "{err}");
+
+        let err = eng.first_hits_in(state, base_req, Some(0)).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(err.to_string().contains("paged hit iterators"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

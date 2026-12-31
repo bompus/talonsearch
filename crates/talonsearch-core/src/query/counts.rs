@@ -8,7 +8,7 @@
 use super::filter::resolve_filter_cached;
 use super::sorted::{unsorted, Only};
 use super::{Gathered, Part, Ranked};
-use crate::clock::{Clock, Ticks, MOST_GROUP_CANDIDATES};
+use crate::clock::{Clock, GroupBudget, Ticks};
 use crate::doc::{FacetCounts, FilterSpec, SearchRequest, SortBy};
 use crate::own::tally::{finish, having, Found, Tally};
 use crate::own::{Few, FieldCounts, OwnCount, OwnFilter};
@@ -263,17 +263,32 @@ pub(super) fn count(
 
 impl<'a> Gathered<'a> {
     /// For a search that wants the counts of the built-in fields, the documents it finds, or neither.
-    pub(super) fn new(req: &SearchRequest, only: Option<&'a Only>) -> Self {
+    pub(super) fn new(
+        req: &SearchRequest,
+        only: Option<&'a Only>,
+        group_budget: Option<&'a GroupBudget>,
+    ) -> Self {
         Self {
             only,
             built_in: req.need_facets.then(FacetCounts::default),
             matched: (!req.facets.is_empty() || !req.sort.is_empty()).then(Box::default),
-            max_candidates: if req.group_by.is_some() {
-                MOST_GROUP_CANDIDATES as u64
-            } else {
-                u64::MAX
-            },
+            group_budget,
         }
+    }
+
+    #[inline]
+    pub(super) fn group_exceeded(&self) -> bool {
+        self.group_budget.is_some_and(GroupBudget::exceeded)
+    }
+
+    #[inline]
+    pub(super) fn cap_limit(&self, fetch_limit: usize) -> usize {
+        self.group_budget.map_or(fetch_limit, |b| fetch_limit.min(b.remaining_cap()))
+    }
+
+    #[inline]
+    pub(super) fn record_candidates(&self, count: u64) -> bool {
+        self.group_budget.is_some_and(|b| b.add(count))
     }
 
     pub(super) const fn is_wanted(&self) -> bool {

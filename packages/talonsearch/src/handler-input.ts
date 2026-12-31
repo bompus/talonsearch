@@ -290,7 +290,7 @@ export function parseGroupBy(
       throw new BadRequestError("invalid_param", "`group_by` field name must not be empty");
     }
     if (!allowed.has(raw)) {
-      refuseField("group by", raw, "filterFields` or `sortFields", allowed);
+      refuseField("group by", raw, "groupFields` or `facetFields", allowed);
     }
     if (rawLimit !== null && rawLimit !== "") {
       return { field: raw, limit: parseGroupLimit(rawLimit) };
@@ -313,7 +313,7 @@ export function parseGroupBy(
       throw new BadRequestError("invalid_param", "`group_by.field` must be a non-empty string");
     }
     if (!allowed.has(field)) {
-      refuseField("group by", field, "filterFields` or `sortFields", allowed);
+      refuseField("group by", field, "groupFields` or `facetFields", allowed);
     }
     const limitVal = obj["limit"];
     if (limitVal === undefined || limitVal === null) {

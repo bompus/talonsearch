@@ -149,6 +149,12 @@ impl HitPages {
         req: SearchRequest,
         limit: Option<usize>,
     ) -> io::Result<(Vec<SearchHit>, Option<Self>)> {
+        if req.group_by.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "group_by is not supported with paged hit iterators; use search",
+            ));
+        }
         schema.check_customer_filter(&req.filter)?;
         let (snap, hydrate, priv_schema) = match state.private {
             PrivateState::Ready(ps, pschema) if req.include_private => {
@@ -239,6 +245,12 @@ impl HitPages {
         key: &dyn Fn(&SearchHit) -> String,
         descending: bool,
     ) -> io::Result<(Vec<SearchHit>, Option<Self>)> {
+        if req.group_by.is_some() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "group_by is not supported with paged hit iterators; use search",
+            ));
+        }
         schema.check_customer_filter(&req.filter)?;
         let (snap, hydrate, priv_schema) = match state.private {
             PrivateState::Ready(ps, pschema) if req.include_private => {
