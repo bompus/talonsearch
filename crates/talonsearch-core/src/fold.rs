@@ -115,6 +115,17 @@ pub(crate) fn is_mark(c: char) -> bool {
     !c.is_ascii() && is_listed(c as u32)
 }
 
+/// Whether `c` is a Unicode combining mark (`Mn`, `Mc`, or `Me`).
+#[inline]
+pub fn is_combining_mark(c: char) -> bool {
+    let code = c as u32;
+    if code < 0x300 {
+        return false;
+    }
+    let after = MARKS.partition_point(|&(_, last)| last < code);
+    MARKS.get(after).is_some_and(|&(first, _)| first <= code)
+}
+
 #[cold]
 #[inline(never)]
 fn is_listed(c: u32) -> bool {
