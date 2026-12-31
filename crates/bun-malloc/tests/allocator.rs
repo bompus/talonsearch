@@ -1122,24 +1122,51 @@ mod system {
     #[test]
     #[cfg(target_os = "linux")]
     fn an_idle_thread_gives_back_the_free_parts_of_its_pages() {
-        with_heap(None, |heap| {
+        // Give-back is observed through mincore, so this heap must not use huge pages:
+        // the holes `MADV_DONTNEED` leaves in a THP-backed arena are zero subranges the
+        // kernel can re-collapse within milliseconds, and mincore then reports them
+        // resident again (the counts oscillate under the assertion in CI). An exclusive
+        // arena advised `MADV_NOHUGEPAGE` stays 4 KiB-backed on any THP setting, so a
+        // punched hole stays punched.
+        let (size, mut arena) = (64 * MIB, None);
+        let flags = libc::MAP_PRIVATE | libc::MAP_ANON;
+        // SAFETY: the mapping is new, and is never unmapped.
+        unsafe {
+            let start = libc::mmap(ptr::null_mut(), size, libc::PROT_NONE, flags, -1, 0);
+            libc::madvise(start, size, libc::MADV_NOHUGEPAGE);
+            mi_manage_os_memory_ex(start, size, false, false, true, -1, true, &mut arena);
+        }
+        with_heap(Some(arena.unwrap()), |heap| {
             let freed = leave_holes(heap);
             mi_on_thread_idle();
-            // The idle sweep punches only pages it finds changed; holes freed into pages
-            // an earlier sweep already visited (layout-dependent, all 1,968 blocks in CI)
-            // are given back by the scavenger's delayed arena purge instead, so poll
-            // until that lands rather than asserting the first sample.
+            // Drive the sweep synchronously until the punched state is sustained:
+            // three consecutive samples below the bound, at least 50ms overall, so no
+            // single racing sample can pass (or fail) the test.
             let start = std::time::Instant::now();
-            while count_resident(&freed) >= freed.len() / 3
+            let mut below = 0u32;
+            let mut iterations = 0usize;
+            let mut peak = freed.len();
+            let mut resident = count_resident(&freed);
+            while (below < 3 || start.elapsed() < std::time::Duration::from_millis(50))
                 && start.elapsed() < std::time::Duration::from_secs(30)
             {
-                thread::sleep(std::time::Duration::from_millis(1));
-                thread::yield_now();
+                iterations += 1;
+                peak = peak.max(resident);
+                if resident < freed.len() / 3 {
+                    below += 1;
+                } else {
+                    below = 0;
+                }
+                if below >= 3 && start.elapsed() >= std::time::Duration::from_millis(50) {
+                    break;
+                }
+                mi_on_thread_idle();
+                thread::sleep(std::time::Duration::from_millis(5));
+                resident = count_resident(&freed);
             }
             assert!(
-                count_resident(&freed) < freed.len() / 3,
-                "{} of {} still resident",
-                count_resident(&freed),
+                resident < freed.len() / 3,
+                "{resident} of {} still resident after {iterations} idle drives (peak {peak})",
                 freed.len()
             );
         });
