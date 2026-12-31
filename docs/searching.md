@@ -7,7 +7,7 @@
 - **28 stemmer languages + synonyms:** Snowball stemmers for European languages, Arabic, Hindi, Indonesian, Persian, Tamil and Turkish, plus `"none"` for exact SKU/admin matching and query-time synonyms.
 - **The form that was typed can count more:** in an index with the setting [`typed_words_first`](#the-form-that-was-typed-first), `running` ranks documents with `running` above those with only `runs`.
 - **Accents make no difference:** `jose` finds `José`, and `josé` finds `Jose`. See [Accents](#accents).
-- **Your own fields** to [filter](fields.md#filtering), [count](#counting-values) and [sort](#sorting-and-pages) by: texts, numbers, dates and yes/no.
+- **Your own fields** to [filter](fields.md#filtering), [count](#counting-values), [sort](#sorting-and-pages) and [group](#grouping-results) by: texts, numbers, dates and yes/no.
 - **Snippets, hydration, and explanations:** [the best part of the text and the whole title with their matches marked](#snippets-and-highlighted-titles) (`highlight: true`), one-round-trip `include_docs: true`, [pages](#sorting-and-pages), and `explain: true` score breakdowns.
 - **Live durability:** single-writer `writer.lock`, WAL updates, flushes and merges in the background, and zero-IPC shared-memory live reads.
 
@@ -202,6 +202,46 @@ The kind `combined` has four lists of queries, of any kind and also of this one:
 - **`sort`** takes a `filter`, `number` or `date`, with `-` before the name for the largest or latest first. Documents without a value come last. Among equal ones the best match comes first, or the lowest ID when the list ends with `"id"`. Without `sort`, the best match comes first. Text IDs have an order that each index makes up for itself and keeps when it is rebuilt, so two indexes with the same data can order equal documents differently; to decide it yourself, sort by a field whose values all differ.
 - **Pages:** `offset` skips hits, up to 10,000. To go on without that limit, and without a hit twice while others write, end `sort` with `"id"`. The answer then has `next`, such as `[12.5, "2026-03-01T00:00:00Z", 17]`: send it as `after` for the next page. Without `next` no page follows. After a page that is exactly full, `next` is there and the next page can be empty.
 - **How many there are:** `total_hits` can be too low, because a search stops early. Ask with `need_exact_total: true`.
+
+## Grouping results
+
+`group_by` collapses matching documents that share a field value into one result per group—for example, collapsing multiple `#anchor` sections of the same documentation page by `page_url`, or deduplicating multi-tenant records by `account_id`.
+
+```json
+{
+  "q": "install",
+  "group_by": { "field": "page_url", "limit": 2 },
+  "include_docs": true,
+  "highlight": true
+}
+```
+
+Pass either a field name shorthand (`"group_by": "page_url"`, which keeps 1 hit per group) or an object (`{ "field": "page_url", "limit": 2 }`, with `limit` from `1` to `10`, default `1`).
+
+```json
+{
+  "hits": [
+    {
+      "id": 1,
+      "score": 4.82,
+      "snippet": "<mark>Install</mark> TalonSearch quickly...",
+      "group_hits": [
+        { "id": 2, "score": 3.15, "snippet": "Run the <mark>install</mark> container..." }
+      ],
+      "group_total": 3
+    }
+  ],
+  "total_hits": 2
+}
+```
+
+- **Allowed fields:** any `filter`, `number`, `date` or `customer` field in `fields`.
+- **Ranking:** groups are ordered by their highest-ranked matching hit (respecting `sort` or relevance), and sub-hits inside `group_hits` follow the same order.
+- **`group_hits` and `group_total`:** `group_total` gives the total number of matching documents in that group. `group_hits` holds the additional `1..=(limit - 1)` hits in the group and is omitted when `limit` is `1` or when no extra hits match. `include_docs`, `highlight`, and `explain` hydrate both the lead hit and every hit in `group_hits`.
+- **Pagination and `total_hits`:** `total_hits` reports the exact count of distinct matching groups, and `offset`/`limit` paginate distinct groups. `group_by` cannot be combined with `after` cursors; use `offset` to paginate grouped results.
+- **Missing values and arrays:** documents with a missing or `null` value in a `filter`, `number`, or `date` field each form their own singleton group so they are never collapsed together. For multi-valued array fields, the document's lowest value in sort order determines its group. A `customer` field groups by its numeric ID (`0` when omitted).
+- **Several indexes & facets:** `group_by` works across `POST /search` / `searchIndexes` (collapsing groups across indexes, with `index` set on both lead hits and `group_hits`) and alongside `facets`. Over `GET /indexes/:name/search`, pass `group_by=<field>` and optional `group_limit=<1..10>`.
+- **Candidate limit:** `group_by` bounds matched candidate documents to 250,000 per search to keep working memory predictable; add a `filter` or narrower query terms if a broad query exceeds it.
 
 ## Snippets and highlighted titles
 

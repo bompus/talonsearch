@@ -9,10 +9,11 @@
 //! 5. The values are read for the hits on the page.
 
 use super::cursor::InternalHit;
+use super::group::{Collapsed, Collapser};
 use super::plan::has_score;
 use super::{Matched, Part};
-use crate::clock::Ticks;
-use crate::doc::{SearchRequest, SortBy};
+use crate::clock::{Ticks, MOST_GROUP_CANDIDATES};
+use crate::doc::{GroupBy, SearchRequest, SortBy};
 use crate::mapping::MAX_JS_INTEGER;
 use crate::memtable::{L0Exclude, L0Memtable};
 use crate::own::order::{values_in, Leading, Order, SegmentOrder, SortValue, TableOrder};
@@ -213,6 +214,80 @@ pub(super) fn page(
     hits
 }
 
+/// Streams all matched hits in `req.sort` order directly into `group_by` collapsing, buffering
+/// only one equal-sort-key tie chunk at a time (and refusing queries exceeding
+/// `MOST_GROUP_CANDIDATES` before allocating sort buffers).
+pub(super) fn collapse_in_order(
+    parts: &[Part<'_>],
+    found: &[Matched],
+    req: &SearchRequest,
+    group_by: &GroupBy,
+    offset: usize,
+    limit: usize,
+    by_relevance: &ByRelevance<'_>,
+) -> Collapsed {
+    let Some(clock) = parts.first().map(|part| part.clock) else {
+        return Collapsed { hits: Vec::new(), total_groups: 0 };
+    };
+    let total: u64 = found
+        .iter()
+        .map(|m| m.segments.iter().map(|(_, bm)| bm.len()).sum::<u64>() + m.slots.len() as u64)
+        .sum();
+    if total == 0 {
+        return Collapsed { hits: Vec::new(), total_groups: 0 };
+    }
+    if total > MOST_GROUP_CANDIDATES as u64 {
+        clock.stop_groups(MOST_GROUP_CANDIDATES);
+    }
+    let order = order_of(req);
+    let mut lists = build_lists(parts, found, order, total as usize);
+    let mut heads: BinaryHeap<Head<'_>> =
+        lists.iter_mut().enumerate().filter_map(|(at, list)| pop_head(order, at, list)).collect();
+    let ticks = Ticks::new(clock);
+    let mut collapser = Collapser::new(parts, group_by, offset, limit);
+    if order.by_id().is_some() {
+        while let Some(mut next) = heads.peek_mut() {
+            ticks.tick(1);
+            let list = next.list;
+            let Head { index, hit, .. } = match pop_head(order, list, &mut lists[list]) {
+                Some(after) => std::mem::replace(&mut *next, after),
+                None => std::collections::binary_heap::PeekMut::pop(next),
+            };
+            collapser.push(index, hit);
+        }
+        return collapser.finish();
+    }
+    let mut tie: Vec<(usize, InternalHit)> = Vec::new();
+    let mut tie_values: Vec<SortValue> = Vec::new();
+    let flush_tie = |tie: &mut Vec<(usize, InternalHit)>, collapser: &mut Collapser<'_>| {
+        if tie.len() > 1 {
+            order_tie_chunk(tie, parts, by_relevance, &ticks);
+        }
+        for (index, hit) in tie.drain(..) {
+            collapser.push(index, hit);
+        }
+    };
+    while let Some(mut next) = heads.peek_mut() {
+        ticks.tick(1);
+        let list = next.list;
+        let Head { index, hit, values, .. } = match pop_head(order, list, &mut lists[list]) {
+            Some(after) => std::mem::replace(&mut *next, after),
+            None => std::collections::binary_heap::PeekMut::pop(next),
+        };
+        if !tie.is_empty() && compare(order, &tie_values, &values).is_ne() {
+            flush_tie(&mut tie, &mut collapser);
+        }
+        if tie.is_empty() {
+            tie_values = values;
+        }
+        tie.push((index, hit));
+    }
+    if !tie.is_empty() {
+        flush_tie(&mut tie, &mut collapser);
+    }
+    collapser.finish()
+}
+
 /// Gives hits of any order their scores, by a search that looks at no other documents.
 pub(super) fn read_scores(
     parts: &[Part<'_>],
@@ -294,8 +369,20 @@ impl PartialEq for Head<'_> {
 
 impl Eq for Head<'_> {}
 
-/// The first `count` hits. Only the last has values.
-fn first(parts: &[Part<'_>], found: &[Matched], order: Order<'_>, count: usize) -> Vec<SortedHit> {
+fn pop_head<'a>(
+    order: Order<'a>,
+    list: usize,
+    (index, hits): &mut (usize, List<'a>),
+) -> Option<Head<'a>> {
+    hits.next().map(|(hit, values)| Head { order, list, index: *index, hit, values })
+}
+
+fn build_lists<'a>(
+    parts: &'a [Part<'a>],
+    found: &[Matched],
+    order: Order<'a>,
+    count: usize,
+) -> Vec<(usize, List<'a>)> {
     let Some(clock) = parts.first().map(|part| part.clock) else { return Vec::new() };
     #[cfg(target_family = "wasm")]
     let mut lists: Vec<(usize, List<'_>)> = Vec::new();
@@ -339,18 +426,22 @@ fn first(parts: &[Part<'_>], found: &[Matched], order: Order<'_>, count: usize) 
             lists.push((index, List::Memory(part.l0, order, first.into_iter())));
         }
     }
-    let head = |list: usize, (index, hits): &mut (usize, List<'_>)| {
-        hits.next().map(|(hit, values)| Head { order, list, index: *index, hit, values })
-    };
+    lists
+}
+
+/// The first `count` hits. Only the last has values.
+fn first(parts: &[Part<'_>], found: &[Matched], order: Order<'_>, count: usize) -> Vec<SortedHit> {
+    let Some(clock) = parts.first().map(|part| part.clock) else { return Vec::new() };
+    let mut lists = build_lists(parts, found, order, count);
     let mut heads: BinaryHeap<Head<'_>> =
-        lists.iter_mut().enumerate().filter_map(|(at, list)| head(at, list)).collect();
+        lists.iter_mut().enumerate().filter_map(|(at, list)| pop_head(order, at, list)).collect();
     let mut out: Vec<SortedHit> = Vec::new();
     let ticks = Ticks::new(clock);
     while out.len() < count {
         ticks.tick(1);
         let Some(mut next) = heads.peek_mut() else { break };
         let list = next.list;
-        let Head { index, hit, values, .. } = match head(list, &mut lists[list]) {
+        let Head { index, hit, values, .. } = match pop_head(order, list, &mut lists[list]) {
             Some(after) => std::mem::replace(&mut *next, after),
             None => std::collections::binary_heap::PeekMut::pop(next),
         };
@@ -375,6 +466,53 @@ const fn place(index: usize, hit: &InternalHit) -> (usize, usize, u32) {
     (index, hit.seg_idx, hit.internal_doc)
 }
 
+/// Applies the permutation `order[dst].1 = src` in place in O(N) time and swaps, ticking `ticks`.
+fn apply_permutation<T>(slice: &mut [T], order: &mut [(u64, u64)], ticks: &Ticks<'_>) {
+    const DONE: u64 = u64::MAX;
+    for start in 0..slice.len() {
+        ticks.tick(1);
+        let first = order[start].1;
+        if first == DONE || first as usize == start {
+            order[start].1 = DONE;
+            continue;
+        }
+        let mut cur = start;
+        loop {
+            ticks.tick(1);
+            let next = order[cur].1 as usize;
+            order[cur].1 = DONE;
+            if next == start {
+                break;
+            }
+            slice.swap(cur, next);
+            cur = next;
+        }
+    }
+}
+
+/// Orders one equal-sort-key tie chunk by relevance in O(N log N) time with clock ticks.
+fn order_tie_chunk(
+    same: &mut [(usize, InternalHit)],
+    parts: &[Part<'_>],
+    by_relevance: &ByRelevance<'_>,
+    ticks: &Ticks<'_>,
+) {
+    let wanted = same.iter().map(|(index, hit)| (*index, hit));
+    let ranked: FxHashMap<(usize, usize, u32), usize> =
+        by_relevance(&only(parts, wanted), same.len())
+            .iter()
+            .enumerate()
+            .map(|(at, (index, hit))| (place(*index, hit), at))
+            .collect();
+    let mut order: Vec<(u64, u64)> = same
+        .iter()
+        .map(|(index, hit)| ranked.get(&place(*index, hit)).map_or(0, |&at| at as u64 + 1))
+        .zip(0..)
+        .collect();
+    ticks.sort(&mut order, Ord::cmp);
+    apply_permutation(same, &mut order, ticks);
+}
+
 /// Puts hits with the same values in the order of relevance, as far as the page shows them.
 fn order_equal_ones(
     hits: &mut Vec<SortedHit>,
@@ -384,6 +522,8 @@ fn order_equal_ones(
     page: std::ops::Range<usize>,
     by_relevance: &ByRelevance<'_>,
 ) {
+    let Some(clock) = parts.first().map(|part| part.clock) else { return };
+    let ticks = Ticks::new(clock);
     let mut groups = Vec::new();
     let mut start = 0;
     for same in hits.chunk_by(|a, b| a.group == b.group) {
@@ -411,15 +551,8 @@ fn order_equal_ones(
             let rank = |hit: &SortedHit| ranked.get(&place(hit.index, &hit.hit));
             let mut order: Vec<(u64, u64)> =
                 same.iter().map(|hit| rank(hit).map_or(0, |&at| at as u64 + 1)).zip(0..).collect();
-            order.sort_unstable();
-            for at in 0..same.len() {
-                // Where the hit is that belongs here, which earlier ones may have moved.
-                let mut from = order[at].1 as usize;
-                while from < at {
-                    from = order[from].1 as usize;
-                }
-                same.swap(at, from);
-            }
+            ticks.sort(&mut order, Ord::cmp);
+            apply_permutation(same, &mut order, &ticks);
         }
     }
     if let Some(last) = last {
@@ -507,10 +640,55 @@ pub(super) fn scored(req: &SearchRequest) -> SearchRequest {
         sort_by: SortBy::Relevance,
         sort: Few::NONE,
         after: Few::NONE,
+        group_by: None,
         facets: Few::NONE,
         need_facets: false,
         need_exact_total: false,
         explain: false,
         ..req.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::checked::whole;
+    use crate::clock::{is_search_timeout, Clock, Deadline};
+
+    #[test]
+    fn apply_permutation_large_rotation_is_linear_and_exact() {
+        let n = 50_000usize;
+        let mut items: Vec<usize> = (0..n).collect();
+        // Promote the last element to first (the worst-case O(N^2) pattern for naive swapping).
+        let mut order: Vec<(u64, u64)> = (0..n)
+            .map(|i| {
+                let rank = if i == n - 1 { 0 } else { (i + 1) as u64 };
+                (rank, i as u64)
+            })
+            .collect();
+        let clock = Clock::new(Some(0), None);
+        let ticks = Ticks::new(&clock);
+        ticks.sort(&mut order, Ord::cmp);
+        apply_permutation(&mut items, &mut order, &ticks);
+        assert_eq!(items[0], n - 1);
+        for (i, &v) in items.iter().enumerate().skip(1) {
+            assert_eq!(v, i - 1);
+        }
+    }
+
+    #[test]
+    fn apply_permutation_honors_deadline() {
+        let n = 10_000usize;
+        let mut items: Vec<usize> = (0..n).collect();
+        let mut order: Vec<(u64, u64)> = (0..n).map(|i| ((n - 1 - i) as u64, i as u64)).collect();
+        let (deadline, _) = Deadline::at_look(1);
+        let clock = Clock::new(None, Some(&deadline));
+        let err = whole(|| {
+            let ticks = Ticks::new(&clock);
+            apply_permutation(&mut items, &mut order, &ticks);
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(is_search_timeout(&err), "{err}");
     }
 }

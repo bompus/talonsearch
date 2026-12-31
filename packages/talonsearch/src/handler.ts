@@ -16,6 +16,7 @@ import {
   parseBoolParam,
   parseDefaultOperator,
   parseFacets,
+  parseGroupBy,
   parseSort,
   parseStrictBoolField,
   parseStrictFilterObject,
@@ -516,6 +517,7 @@ export function createTalonHandler(
   const filterFields = new Set(options.filterFields);
   const facetFields = new Set(options.facetFields);
   const sortFields = new Set(options.sortFields);
+  const groupFields = new Set([...filterFields, ...sortFields]);
   const getParams = new Set([...ALLOWED_GET_PARAMS, ...filterFields]);
 
   return async (req: Request): Promise<Response> => {
@@ -577,6 +579,15 @@ export function createTalonHandler(
         }
         if (!filterFields.has("facets")) {
           shared.facets = parseFacets(listParam(params.get("facets")), facetFields);
+        }
+        if (!filterFields.has("group_by")) {
+          const rawGroupBy = params.get("group_by");
+          const rawGroupLimit = filterFields.has("group_limit") ? null : params.get("group_limit");
+          shared.group_by = parseGroupBy(
+            rawGroupBy === "" ? undefined : rawGroupBy,
+            rawGroupLimit === "" ? null : rawGroupLimit,
+            groupFields,
+          );
         }
         if (!filterFields.has("default_operator")) {
           shared.default_operator = parseDefaultOperator(params.get("default_operator"));
@@ -643,6 +654,7 @@ export function createTalonHandler(
         filter = parseStrictFilterObject(body["filter"], filterFields);
         shared.sort = parseSort(body["sort"], sortFields);
         shared.facets = parseFacets(body["facets"], facetFields);
+        shared.group_by = parseGroupBy(body["group_by"], null, groupFields);
         shared.default_operator = parseDefaultOperator(body["default_operator"]);
         for (const [name, off] of SWITCH_LIST) {
           shared[name] = parseStrictBoolField(name, body[name], off);

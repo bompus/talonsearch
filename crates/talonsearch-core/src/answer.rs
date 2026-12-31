@@ -1,7 +1,7 @@
 //! Writes the answer of a search as JSON, the same bytes that serde writes but with less work for each: texts
 //! are most of an answer, and few of their bytes need a look of their own.
 
-use crate::doc::{DocInput, SearchHit, SearchResponse};
+use crate::doc::{DocInput, HitGroup, SearchHit, SearchResponse};
 use crate::json::on_one_line;
 use crate::mapping::{DocMapper, Sent};
 use crate::query::push_number;
@@ -9,11 +9,36 @@ use serde::Serialize;
 
 /// Appends `answer` with the field names of `mapper`, as [`crate::Mapped`] has them.
 pub fn write_answer(out: &mut Vec<u8>, answer: &SearchResponse, mapper: &DocMapper) {
-    // Without `..`, so that a new field cannot be forgotten here.
+    if answer.groups.is_some() {
+        write_grouped_answer(out, answer, mapper);
+        return;
+    }
+    out.reserve(128 + answer.hits.iter().map(room).sum::<usize>());
+    out.extend_from_slice(b"{\"hits\":[");
+    for (i, hit) in answer.hits.iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        write_hit(out, hit, mapper, answer.include_private);
+    }
+    write_tail(out, answer);
+}
+
+#[cold]
+#[inline(never)]
+fn write_grouped_answer(out: &mut Vec<u8>, answer: &SearchResponse, mapper: &DocMapper) {
+    let groups = answer.groups.as_deref().map_or(&[][..], Vec::as_slice);
+    out.reserve(128 + answer.hits.iter().map(room).sum::<usize>() + groups_room(groups));
+    out.extend_from_slice(b"{\"hits\":[");
+    write_grouped_hits(out, &answer.hits, groups, mapper, answer.include_private);
+    write_tail(out, answer);
+}
+
+#[inline]
+fn write_tail(out: &mut Vec<u8>, answer: &SearchResponse) {
     let SearchResponse {
-        hits,
+        hits: _,
         total_hits,
-        // Only for this program.
         facets: _,
         counts,
         next,
@@ -21,16 +46,9 @@ pub fn write_answer(out: &mut Vec<u8>, answer: &SearchResponse, mapper: &DocMapp
         similar_words,
         did_you_mean,
         no_hits,
-        include_private,
+        include_private: _,
+        groups: _,
     } = answer;
-    out.reserve(128 + hits.iter().map(room).sum::<usize>());
-    out.extend_from_slice(b"{\"hits\":[");
-    for (i, hit) in hits.iter().enumerate() {
-        if i > 0 {
-            out.push(b',');
-        }
-        write_hit(out, hit, mapper, *include_private);
-    }
     write_number(out, "],\"total_hits\":", *total_hits);
     write_some(out, ",\"facets\":", counts.as_ref());
     write_some(out, ",\"next\":", next.as_ref());
@@ -42,6 +60,7 @@ pub fn write_answer(out: &mut Vec<u8>, answer: &SearchResponse, mapper: &DocMapp
 }
 
 /// About how many bytes a hit takes, so that the answer rarely has to move.
+#[inline]
 fn room(hit: &SearchHit) -> usize {
     let len = |text: &Option<String>| text.as_ref().map_or(0, |text| text.len() + 24);
     let doc = hit.doc.as_ref().map_or(0, |d| {
@@ -50,7 +69,54 @@ fn room(hit: &SearchHit) -> usize {
     64 + len(&hit.index) + len(&hit.key) + len(&hit.snippet) + len(&hit.highlighted_title) + doc
 }
 
+#[cold]
+#[inline(never)]
+fn groups_room(groups: &[HitGroup]) -> usize {
+    groups.iter().map(|g| 24 + g.group_hits.iter().map(room).sum::<usize>()).sum()
+}
+
+#[cold]
+#[inline(never)]
+fn write_grouped_hits(
+    out: &mut Vec<u8>,
+    hits: &[SearchHit],
+    groups: &[HitGroup],
+    mapper: &DocMapper,
+    include_private: bool,
+) {
+    for (i, hit) in hits.iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        write_hit_body(out, hit, mapper, include_private);
+        if let Some(group) = groups.get(i) {
+            if !group.group_hits.is_empty() {
+                out.extend_from_slice(b",\"group_hits\":[");
+                for (j, sub) in group.group_hits.iter().enumerate() {
+                    if j > 0 {
+                        out.push(b',');
+                    }
+                    write_hit_body(out, sub, mapper, include_private);
+                    out.push(b'}');
+                }
+                out.push(b']');
+            }
+            write_number(out, ",\"group_total\":", group.group_total);
+        }
+        out.push(b'}');
+    }
+}
+
+#[expect(clippy::inline_always, reason = "keeps write_answer hit loop free of out-of-line calls")]
+#[inline(always)]
 fn write_hit(out: &mut Vec<u8>, hit: &SearchHit, mapper: &DocMapper, include_private: bool) {
+    write_hit_body(out, hit, mapper, include_private);
+    out.push(b'}');
+}
+
+#[expect(clippy::inline_always, reason = "keeps write_answer hit loop free of out-of-line calls")]
+#[inline(always)]
+fn write_hit_body(out: &mut Vec<u8>, hit: &SearchHit, mapper: &DocMapper, include_private: bool) {
     let SearchHit { index, id, key, score, snippet, highlighted_title, doc, explanation } = hit;
     out.push(b'{');
     if let Some(index) = index {
@@ -74,7 +140,6 @@ fn write_hit(out: &mut Vec<u8>, hit: &SearchHit, mapper: &DocMapper, include_pri
         write_doc(out, doc, mapper, include_private);
     }
     write_some(out, ",\"explanation\":", explanation.as_ref());
-    out.push(b'}');
 }
 
 /// Apart from `write_hit`, as most hits have no document.
@@ -102,11 +167,22 @@ fn write_doc(out: &mut Vec<u8>, doc: &DocInput, mapper: &DocMapper, include_priv
     out.push(b'}');
 }
 
+#[expect(
+    clippy::inline_always,
+    reason = "keeps None check inline so write_answer makes no call when optional fields are absent"
+)]
+#[inline(always)]
 fn write_some(out: &mut Vec<u8>, name: &str, value: Option<&impl Serialize>) {
     if let Some(value) = value {
-        out.extend_from_slice(name.as_bytes());
-        write_value(out, value);
+        write_named_value(out, name, value);
     }
+}
+
+#[cold]
+#[inline(never)]
+fn write_named_value(out: &mut Vec<u8>, name: &str, value: &impl Serialize) {
+    out.extend_from_slice(name.as_bytes());
+    write_value(out, value);
 }
 
 fn write_value(out: &mut Vec<u8>, value: &impl Serialize) {
@@ -255,6 +331,16 @@ mod tests {
             "finish_ms": 0.0, "parallel": true, "memory_docs": 0, "segments": []});
         let counts = json!({"values": [{"value": text, "count": 2}, {"value": 0.1, "count": 1}], "lowest": -1.5e-9,
             "left_out": {"values": 1, "documents": 2}, "without_value": 3});
+        let sub = SearchHit {
+            index: some(0),
+            id: parts as u64 + 1,
+            key: some(1),
+            score,
+            snippet: some(2),
+            highlighted_title: some(3),
+            doc: has(4).then_some(doc.clone()),
+            explanation: has(5).then(|| from_value(explanation.clone()).unwrap()),
+        };
         let hit = SearchHit {
             index: some(0),
             id: parts as u64,
@@ -264,6 +350,10 @@ mod tests {
             highlighted_title: some(3),
             doc: has(4).then_some(doc),
             explanation: has(5).then(|| from_value(explanation).unwrap()),
+        };
+        let group = HitGroup {
+            group_hits: if has(0) && has(4) { vec![sub] } else { Vec::new() },
+            group_total: 3,
         };
         let similar = SimilarWords { word: text.to_owned(), similar: vec![text.to_owned(); 2] };
         SearchResponse {
@@ -286,6 +376,7 @@ mod tests {
                 })
             }),
             include_private: false,
+            groups: has(0).then(|| Box::new(vec![group; hits])),
         }
     }
 

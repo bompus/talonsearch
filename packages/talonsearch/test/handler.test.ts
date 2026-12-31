@@ -1591,4 +1591,90 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
       logSpy.mockRestore();
     }
   });
+
+  test("group_by via GET and POST validates against filterFields/sortFields", async () => {
+    const handler = createTalonHandler(index, {
+      filterFields: ["category"],
+      sortFields: ["status"],
+    });
+
+    // Both docs 1 and 2 have category: "law" -> collapses into 1 group with group_total: 2!
+    const getRes = await handler(
+      new Request("http://localhost/search?q=paid&group_by=category&group_limit=2"),
+    );
+    expect(getRes.status).toBe(200);
+    const getBody = (await getRes.json()) as SearchResponse;
+    expect(getBody.total_hits).toBe(1);
+    expect(getBody.hits).toHaveLength(1);
+    expect(getBody.hits[0]?.group_total).toBe(2);
+    expect(getBody.hits[0]?.group_hits).toHaveLength(1);
+
+    // POST object form using a sortField (`status`)
+    const postRes = await handler(
+      new Request("http://localhost/search", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ q: "paid", group_by: { field: "status", limit: 2 } }),
+      }),
+    );
+    expect(postRes.status).toBe(200);
+    const postBody = (await postRes.json()) as SearchResponse;
+    expect(postBody.total_hits).toBe(1);
+    expect(postBody.hits[0]?.group_total).toBe(2);
+
+    // Disallowed field (`tenant_id` not in filterFields or sortFields)
+    const badField = await handler(
+      new Request("http://localhost/search?q=paid&group_by=tenant_id"),
+    );
+    expect(badField.status).toBe(400);
+    expect(await badField.json()).toMatchObject({ code: "invalid_param" });
+
+    // group_limit without group_by
+    const orphanLimit = await handler(new Request("http://localhost/search?q=paid&group_limit=2"));
+    expect(orphanLimit.status).toBe(400);
+
+    // Out-of-range group_by.limit
+    for (const badLimit of [0, 11]) {
+      const bad = await handler(
+        new Request("http://localhost/search", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ q: "paid", group_by: { field: "category", limit: badLimit } }),
+        }),
+      );
+      expect(bad.status).toBe(400);
+    }
+
+    // Empty string group_by in JSON POST (shorthand or object) must return 400
+    for (const emptyGroupBy of ["", { field: "" }]) {
+      const bad = await handler(
+        new Request("http://localhost/search", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ q: "paid", group_by: emptyGroupBy }),
+        }),
+      );
+      expect(bad.status).toBe(400);
+      expect(await bad.json()).toMatchObject({ code: "invalid_param" });
+    }
+
+    // Omitted group_by on POST (and empty ?group_by= on GET) runs an ordinary ungrouped search
+    const omittedPost = await handler(
+      new Request("http://localhost/search", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ q: "paid" }),
+      }),
+    );
+    expect(omittedPost.status).toBe(200);
+    const omittedBody = (await omittedPost.json()) as SearchResponse;
+    expect(omittedBody.total_hits).toBe(2);
+    expect(omittedBody.hits[0]?.group_total).toBeUndefined();
+
+    const emptyGet = await handler(new Request("http://localhost/search?q=paid&group_by="));
+    expect(emptyGet.status).toBe(200);
+    const emptyGetBody = (await emptyGet.json()) as SearchResponse;
+    expect(emptyGetBody.total_hits).toBe(2);
+    expect(emptyGetBody.hits[0]?.group_total).toBeUndefined();
+  });
 });

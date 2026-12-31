@@ -226,6 +226,12 @@ type SortName<L> = FilterName<L> | IfKnown<L, IdName<L>, string> | "id";
 /** The name of a field, with `-` before it for the largest first. */
 export type Sort<L extends FieldList = FieldList> = SortName<L> | `-${SortName<L>}` | "relevance";
 
+type GroupFieldName<L> = IfKnown<L, NamesWith<L, FilterWord | "customer">, string>;
+/** Collapse matching hits by a `filter`, `number`, `date`, or `customer` field. */
+export type GroupBy<L extends FieldList = FieldList> =
+  | GroupFieldName<L>
+  | { field: GroupFieldName<L>; limit?: number };
+
 /** What to count of a `filter`, `number` or `date`. A name alone counts its 10 most common values. */
 export type Facet<L extends FieldList = FieldList> =
   | FilterName<L>
@@ -321,6 +327,12 @@ type FieldOptions<L extends FieldList> = {
    * largest first. Documents without a value come last. Equal ones come by relevance, or end with `"id"`.
    */
   sort?: Several<Sort<L>>;
+  /**
+   * Collapse matching hits by a `filter`, `number`, `date` or `customer` field, keeping up to `limit`
+   * (1..=10, default 1) top-ranked hits per distinct group. `total_hits` reports the exact distinct
+   * group count, and `offset`/`limit` paginate distinct groups.
+   */
+  group_by?: GroupBy<L>;
 };
 
 /** Options of a search. */
@@ -481,6 +493,10 @@ export interface SearchHit<D = DocInput, Id extends DocId = number> {
   doc?: D;
   /** Populated when `explain: true` is requested. */
   explanation?: ScoreExplain;
+  /** Additional matching hits in the same group when `group_by.limit > 1`, ordered by rank. */
+  group_hits?: SearchHit<D, Id>[];
+  /** Total number of matching documents in this group when `group_by` is set. */
+  group_total?: number;
 }
 
 /** What a search counted of one field in `facets`. */
@@ -525,7 +541,10 @@ export interface IndexesSearchResponse<
   D = DocInput,
   Id extends DocId = number,
 > extends SearchResponse<D, Id> {
-  hits: (SearchHit<D, Id> & { index: string })[];
+  hits: (SearchHit<D, Id> & {
+    index: string;
+    group_hits?: (SearchHit<D, Id> & { index: string })[];
+  })[];
 }
 
 /** Why a search found nothing. All counts are of documents that its filter allows. */

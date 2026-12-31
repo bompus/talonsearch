@@ -54,6 +54,7 @@ const SHARED = {
   facets: true,
   sort: true,
   after: true,
+  group_by: true,
   enable_proximity_boost: true,
   include_docs: true,
   highlight_pre: true,
@@ -180,6 +181,13 @@ function checkSignal(call: string, given: object | undefined): void {
   }
 }
 
+function checkGroupBy(call: string, given: object | undefined): void {
+  const groupBy: unknown = given && "group_by" in given ? given.group_by : undefined;
+  if (groupBy !== undefined && groupBy !== null && typeof groupBy === "object") {
+    checkPlain(call, groupBy, "`group_by`");
+  }
+}
+
 /** The options of a method that opens or maintains an index. `names` are those it takes. */
 export function checkIndexOptions(call: string, given: object | undefined, names: string[]): void {
   const takes: Names = Object.assign(
@@ -230,6 +238,7 @@ export function checkClientOptions(given: object): void {
 export function checkSearchOptions(given: object | undefined): void {
   check("search", given, SEARCH);
   checkSignal("search", given);
+  checkGroupBy("search", given);
 }
 
 export function checkCompleteOptions(given: object | undefined): void {
@@ -253,6 +262,7 @@ export function checkIdsOptions(given: { limit?: number } | undefined): void {
 export function checkRequest(given: object): void {
   check("search", given, REQUEST);
   checkSignal("search", given);
+  checkGroupBy("search", given);
 }
 
 /** Options passed alongside a batch of requests in `msearch(requests, opts)`. */
@@ -268,6 +278,7 @@ export function checkIndexRequest(given: object): void {
   if (typeof index !== "string" || index.length === 0) {
     throw new TypeError("msearchIndexes: each request requires a non-empty string `index`");
   }
+  checkGroupBy("msearchIndexes", given);
 }
 
 /** Longer names get no hint, as anyone who can reach a search route may send one. */

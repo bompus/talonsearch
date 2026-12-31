@@ -27,7 +27,7 @@ pub use filter::OwnFilter;
 pub(crate) use filter::{merge_filters, read_filter, settle_filters, Check};
 pub(crate) use sort::{read_after, read_sort, SortBy};
 pub use sort::{After, OwnSort, MAX_SORTS};
-pub(crate) use table::Table;
+pub(crate) use table::{OwnFirst, Table};
 pub(crate) use values::{
     check, empty_key, is_plain_text, key_of_value, plain_values, read_new, sort_key_of, text_key,
     Extras, SortKey,
