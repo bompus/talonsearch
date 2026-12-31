@@ -3843,11 +3843,18 @@ impl MmapSegment {
         }
         match self.docids_mode {
             DOCID_MODE_CONSECUTIVE => {
+                if self
+                    .min_ext_id
+                    .checked_add(u64::from(self.meta.doc_count - 1))
+                    .is_some_and(|max| max <= limit)
+                {
+                    return false;
+                }
                 let first_above = if self.min_ext_id > limit {
                     0
                 } else {
-                    usize::try_from((limit - self.min_ext_id).saturating_add(1))
-                        .map_or(self.meta.doc_count, |n| (n as u32).min(self.meta.doc_count))
+                    (limit - self.min_ext_id).saturating_add(1).min(u64::from(self.meta.doc_count))
+                        as u32
                 };
                 (first_above..self.meta.doc_count).any(|d| !dead.contains(d))
             }

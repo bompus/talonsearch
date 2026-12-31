@@ -1023,3 +1023,95 @@ fn bundle_preserves_heading_field_tier_and_scoping() {
     assert_eq!(scoped["search"]["total_hits"], json!(1));
     assert_eq!(scoped["search"]["hits"][0]["id"], json!(1));
 }
+
+#[test]
+fn pre_pr_frozen_private_companion_without_provenance_cannot_be_exported() {
+    let dir = TempDir::of("bundle", "pre_pr_frozen_companion", true);
+    let priv_root = dir.0.join("with_private");
+    let priv_schema: IndexSchema = serde_json::from_value(json!({
+        "fields": { "title": "title", "secret": "private" }
+    }))
+    .unwrap();
+    let priv_eng = TalonEngine::create_empty(&priv_root, priv_schema).unwrap();
+    let docs = priv_eng
+        .mapper()
+        .parse_docs(br#"[{"id":1,"title":"Public title","secret":"classified_pre_pr_token"}]"#)
+        .unwrap();
+    priv_eng.upsert_batch_live(docs).unwrap();
+    priv_eng.compact(1).unwrap();
+
+    // Simulate a private companion frozen by a pre-PR version: unrelated directory name,
+    // `schema.json` has `secret` flattened to ordinary text, `manifest.json` lacks
+    // `private_companion`, and `primary.sync` is absent.
+    let pre_pr = dir.0.join("pre_pr_snapshot");
+    talonsearch_core::freeze::freeze(&priv_root.join("private"), &pre_pr).unwrap();
+    std::fs::remove_file(pre_pr.join("primary.sync")).unwrap();
+    let _ = std::fs::remove_file(pre_pr.join("state.shm"));
+    let mut manifest: Value =
+        serde_json::from_slice(&std::fs::read(pre_pr.join("manifest.json")).unwrap()).unwrap();
+    manifest.as_object_mut().unwrap().remove("private_companion");
+    std::fs::write(pre_pr.join("manifest.json"), serde_json::to_vec_pretty(&manifest).unwrap())
+        .unwrap();
+
+    // Cold directory export (without `state.shm`) refuses unknown provenance.
+    let err = write_bundle_from_dir(&pre_pr, &mut Vec::new()).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err}");
+    let out_file = dir.0.join("must_not_exist.tsb");
+    let err = talonsearch_core::bundle::write_bundle_file_from_dir(&pre_pr, &out_file).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err}");
+    assert!(!out_file.exists());
+
+    // Ordinary open, search, and compaction remain backward-compatible, while keeping
+    // provenance unknown (`None`) so neither handle nor live directory export can publish it.
+    let opened = TalonEngine::open(&pre_pr).unwrap();
+    assert_eq!(opened.search_parsed("classified_pre_pr_token", 5).unwrap().total_hits, 1);
+    let err = opened.write_bundle(&mut Vec::new()).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err}");
+    opened.compact(1).unwrap();
+    let after_compact: Value =
+        serde_json::from_slice(&std::fs::read(pre_pr.join("manifest.json")).unwrap()).unwrap();
+    assert!(after_compact.get("private_companion").is_none(), "{after_compact}");
+    let err = opened.write_bundle(&mut Vec::new()).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err}");
+    let err = write_bundle_from_dir(&pre_pr, &mut Vec::new()).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err}");
+    drop(opened);
+
+    // An explicitly public index built by this version records `private_companion: false`
+    // and exports cleanly via both handle and directory.
+    let pub_dir = dir.0.join("explicit_public");
+    let pub_eng = TalonEngine::create_empty(&pub_dir, IndexSchema::default()).unwrap();
+    pub_eng
+        .upsert_live(DocInput { id: 1, title: "Explicit public".into(), ..DocInput::default() })
+        .unwrap();
+    let pub_manifest: Value =
+        serde_json::from_slice(&std::fs::read(pub_dir.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(pub_manifest.get("private_companion"), Some(&json!(false)));
+    let mut bytes = Vec::new();
+    assert_eq!(pub_eng.write_bundle(&mut bytes).unwrap().documents, 1);
+    let mut dir_bytes = Vec::new();
+    assert_eq!(write_bundle_from_dir(&pub_dir, &mut dir_bytes).unwrap().documents, 1);
+}
+
+#[test]
+fn has_numeric_id_above_does_not_wrap_on_tombstoned_consecutive_segment() {
+    let dir = TempDir::of("bundle", "tombstoned_consecutive_wrap", false);
+    let eng = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
+    eng.upsert_batch_live(vec![
+        DocInput { id: 1, title: "One".into(), ..DocInput::default() },
+        DocInput { id: 2, title: "Two".into(), ..DocInput::default() },
+        DocInput { id: 3, title: "Three".into(), ..DocInput::default() },
+    ])
+    .unwrap();
+    eng.flush_l0(1).unwrap();
+    eng.delete_live(3).unwrap();
+
+    // Distances around `1 << 32` must not truncate `u64 -> u32` and report a false positive.
+    for limit in [(1_u64 << 32) - 1, 1_u64 << 32, (1_u64 << 32) + 1, 2] {
+        assert!(!eng.has_numeric_id_above(limit).unwrap(), "limit {limit} should be false");
+    }
+    // Live ID 2 is above 1 and 0.
+    for limit in [0_u64, 1] {
+        assert!(eng.has_numeric_id_above(limit).unwrap(), "limit {limit} should be true");
+    }
+}

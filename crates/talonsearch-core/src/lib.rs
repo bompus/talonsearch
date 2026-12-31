@@ -253,9 +253,11 @@ struct EngineManifest {
     /// Only of an index with text IDs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     id_key: Option<IdKey>,
-    /// `true` for the internal `<index>/private` companion view of an index with `private` fields.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    private_companion: bool,
+    /// `Some(true)` for the internal `<index>/private` companion view of an index with `private`
+    /// fields, `Some(false)` for a public index created by this version, and `None` for an older
+    /// manifest whose provenance is unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    private_companion: Option<bool>,
 }
 
 impl EngineManifest {
@@ -644,7 +646,7 @@ pub struct EngineCore {
     shm_writer: Option<ShmWriter>,
     shm_reader: Option<ShmReader>,
     read_only_bundle: bool,
-    is_private_companion: bool,
+    private_companion: Option<bool>,
     maintenance: Maintenance,
     /// The manifest on disk is newer than the snapshot in memory, because the step after it failed.
     /// Publishing again would give two different manifests the same generation.
@@ -839,7 +841,7 @@ impl TalonEngine {
                 wal_avgdl: None,
                 complete: None,
                 id_key,
-                private_companion,
+                private_companion: Some(private_companion),
             },
         )?;
         Self::open_with_held_lock(root_dir, Some(writer_flock))
@@ -933,11 +935,15 @@ impl TalonEngine {
     #[cfg(any(target_family = "wasm", test))]
     pub fn in_memory(schema: IndexSchema) -> std::io::Result<Self> {
         let id_key = DocMapper::new(&schema).id_key();
-        Self::in_memory_with_key(schema, id_key)
+        Self::in_memory_with_key(schema, id_key, false)
     }
 
     #[cfg(any(target_family = "wasm", test))]
-    fn in_memory_with_key(schema: IndexSchema, id_key: Option<IdKey>) -> std::io::Result<Self> {
+    fn in_memory_with_key(
+        schema: IndexSchema,
+        id_key: Option<IdKey>,
+        private_companion: bool,
+    ) -> std::io::Result<Self> {
         schema.validate().map_err(invalid_input)?;
         let meta = aggregate_meta(&[], &[]);
         let (l0, _, wal_offset) = L0Memtable::open_with_mode(None, true, 0, &schema, meta.avgdl())?;
@@ -951,7 +957,7 @@ impl TalonEngine {
             meta,
         };
         let private = if schema.fields.has_private() {
-            Some(ArcSwap::from_pointee(Self::in_memory_with_key(schema.full_view(), id_key)?))
+            Some(ArcSwap::from_pointee(Self::in_memory_with_key(schema.full_view(), id_key, true)?))
         } else {
             None
         };
@@ -966,7 +972,7 @@ impl TalonEngine {
             shm_writer: None,
             shm_reader: None,
             read_only_bundle: false,
-            is_private_companion: false,
+            private_companion: Some(private_companion),
             maintenance: Maintenance::new(1),
             half_published: AtomicBool::new(false),
             complete: Mutex::new(None),
@@ -1150,7 +1156,7 @@ impl TalonEngine {
                 wal_avgdl: None,
                 complete: None,
                 id_key,
-                private_companion: false,
+                private_companion: Some(false),
             },
         )?;
         let eng = Self::open_with_held_lock(root_dir, Some(writer_flock))?;
@@ -1249,8 +1255,11 @@ impl TalonEngine {
         let private_synced =
             if private.is_some() && writable { Some(primary_version) } else { None };
 
-        let is_private_companion =
-            manifest.private_companion || bundle::is_private_companion_dir(root_dir);
+        let private_companion = if bundle::is_private_companion_dir(root_dir) {
+            Some(true)
+        } else {
+            manifest.private_companion
+        };
         let core = Arc::new_cyclic(|me| EngineCore {
             root_dir: root_dir.clone(),
             mapper: Arc::new(mapper),
@@ -1262,7 +1271,7 @@ impl TalonEngine {
             shm_writer,
             shm_reader,
             read_only_bundle: false,
-            is_private_companion,
+            private_companion,
             maintenance: Maintenance::new(next_seg_id),
             half_published: AtomicBool::new(false),
             complete: Mutex::new(manifest.complete),
@@ -2166,7 +2175,7 @@ impl EngineCore {
                 wal_avgdl: Some(wal_avgdl),
                 complete: self.complete.lock().clone(),
                 id_key: self.mapper.id_key(),
-                private_companion: self.is_private_companion,
+                private_companion: self.private_companion,
             },
         );
         if let Err(e) = written {
