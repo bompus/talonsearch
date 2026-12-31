@@ -1366,6 +1366,10 @@ impl SkipTag {
         self.0.is_some()
     }
 
+    fn active_tag(&self) -> Option<&str> {
+        self.0.as_ref().map(|s| s.tag.as_str())
+    }
+
     /// Returns `true` if `text` should be skipped. Per HTML5 tree construction ("in head"),
     /// non-whitespace text implicitly closes an unclosed `<head>` so body text is not lost.
     fn skips_text(&mut self, text: &str) -> bool {
@@ -2682,15 +2686,26 @@ impl MdHtmlFilter {
         self.is_skipping() || self.pre_depth > 0
     }
 
+    /// Takes any unfinished pending tag's bounded literal prefix when a block ends, respecting
+    /// `self.skip` so an unclosed `<script` in one paragraph never leaks into the next block.
+    fn take_aborted_pending_literal(&mut self) -> Option<String> {
+        let pending = self.pending_tag.take()?;
+        if pending.overflowed || pending.raw_prefix.is_empty() {
+            return None;
+        }
+        if self.skip.skips_text(&pending.raw_prefix) {
+            return None;
+        }
+        Some(pending.raw_prefix)
+    }
+
     /// Aborts any unfinished multiline opening tag at a blank line, flushing its bounded literal
     /// prefix only when not inside a skipped subtree and not overflowed.
     fn abort_pending_tag(&mut self, blocks: &mut Vec<MdBlock>) {
-        if let Some(pending) = self.pending_tag.take() {
-            if !pending.overflowed && !pending.raw_prefix.is_empty() {
-                let mut out = MdHtmlOutput::default();
-                self.push_visible(&pending.raw_prefix, true, &mut out);
-                emit_md_html_output(out, true, blocks);
-            }
+        if let Some(raw) = self.take_aborted_pending_literal() {
+            let mut out = MdHtmlOutput::default();
+            self.push_visible(&raw, true, &mut out);
+            emit_md_html_output(out, true, blocks);
         }
     }
 
@@ -2710,7 +2725,13 @@ impl MdHtmlFilter {
         block_html: bool,
         out: &mut MdHtmlOutput,
     ) -> bool {
-        if !is_md_html_tag_meta(&pending.name, pending.is_end, pending.has_attrs) {
+        // When already skipping a custom element (e.g. `<widget-panel hidden>`), recognize nested
+        // attribute-free opening tags of the same name (`<widget-panel>`) so nesting depth is
+        // tracked accurately without turning `<site-dir>` into an HTML tag in ordinary Markdown.
+        let matches_active_skip = self.skip.active_tag() == Some(pending.name.as_str());
+        if !matches_active_skip
+            && !is_md_html_tag_meta(&pending.name, pending.is_end, pending.has_attrs)
+        {
             return false;
         }
         let self_closing = !pending.is_end
@@ -4082,18 +4103,26 @@ fn parse_markdown_blocks(body_md: &str) -> ParsedMarkdown {
                 if md_html.is_active() {
                     let out = md_html.process_line_parts(&text, true, &link_defs);
                     emit_md_html_output(out, true, &mut blocks);
+                    md_html.abort_pending_tag(&mut blocks);
                 } else {
                     let out = md_html.process_line_parts(&text, false, &link_defs);
+                    let mut heading_text = out.prose;
+                    if let Some(literal) = md_html.take_aborted_pending_literal() {
+                        heading_text.push_str(&literal);
+                    }
                     if !out.code.is_empty() {
                         blocks.push(MdBlock::Code(out.code));
                     }
-                    if !out.prose.trim().is_empty() {
-                        blocks.push(MdBlock::Heading { level, text: out.prose });
+                    if !heading_text.trim().is_empty() {
+                        blocks.push(MdBlock::Heading { level, text: heading_text });
                     }
                 }
             }
             RawMdBlock::Paragraph(text) => {
-                let out = md_html.process_line_parts(&text, false, &link_defs);
+                let mut out = md_html.process_line_parts(&text, false, &link_defs);
+                if let Some(literal) = md_html.take_aborted_pending_literal() {
+                    out.prose.push_str(&literal);
+                }
                 emit_md_html_output(out, false, &mut blocks);
             }
         }
@@ -5197,6 +5226,19 @@ fn paths_overlap(a: &Path, b: &Path) -> bool {
     a == b || a.starts_with(b) || b.starts_with(a)
 }
 
+fn is_reserved_recovery_dir_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with('.')
+        && lower.rsplit_once('.').is_some_and(|(_, ext)| matches!(ext, "next" | "previous"))
+}
+
+fn is_existing_index_dir(dir: &Path) -> bool {
+    dir.join("manifest.json").exists()
+        || dir.join("writer.lock").exists()
+        || dir.join("state.shm").exists()
+        || dir.join("schema.json").exists()
+}
+
 fn is_reserved_destination_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     if matches!(
@@ -5223,13 +5265,18 @@ fn is_reserved_destination_name(name: &str) -> bool {
 
 /// Refuses creating or publishing into reserved TalonSearch daemon/CLI/index paths (such as
 /// `aliases.json`, `.aliases*`, `.talonsearch*`, `.<name>.next`, `.<name>.previous`,
-/// `.<name>.lock`, `.<name>.fill`, `manifest.json`, `state.shm`, `writer.lock`).
+/// `.<name>.lock`, `.<name>.fill`, `manifest.json`, `state.shm`, `writer.lock`, or any
+/// core-managed index file classified by `talonsearch_core::is_index_file` when targeting an
+/// existing index directory).
 fn refuse_reserved_destination(path: &Path) -> io::Result<()> {
     let abs = std::path::absolute(path)?;
     let Some(name) = abs.file_name().and_then(|s| s.to_str()) else {
         return Ok(());
     };
-    if is_reserved_destination_name(name) {
+    let index_managed = abs.parent().is_some_and(is_existing_index_dir)
+        && (talonsearch_core::is_index_file(name)
+            || talonsearch_core::is_index_file(&name.to_ascii_lowercase()));
+    if is_reserved_destination_name(name) || index_managed {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
@@ -5260,22 +5307,55 @@ fn refuse_set_aside_index(out: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Walks up missing ancestors of `path` (including `path` itself, stopping at the first existing
-/// directory) and checks every missing path that `create_dir_all` or publication would create
-/// against reserved daemon/CLI filenames, interrupted-rebuild set-aside directories, and
-/// persisted daemon aliases.
+/// Walks up every ancestor of `path` (including `path` itself):
+/// - For missing paths (`NotFound`), refuses reserved daemon/CLI/index names, interrupted-rebuild
+///   set-aside directories, and persisted daemon alias collisions before `create_dir_all` runs.
+/// - For existing ancestor directories, refuses publishing anywhere inside a reserved recovery or
+///   staging directory (`<name>.next` / `<name>.previous`).
 fn refuse_missing_ancestor_collisions(path: &Path) -> io::Result<()> {
     let abs = std::path::absolute(path)?;
     let mut cur = abs.as_path();
+    let mut seen_existing = false;
     loop {
-        match fs::symlink_metadata(cur) {
-            Ok(_) => break,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                refuse_reserved_destination(cur)?;
-                refuse_set_aside_index(cur)?;
-                talonsearch_core::refuse_alias_collision(cur)?;
+        if !seen_existing {
+            match fs::symlink_metadata(cur) {
+                Ok(_) => {
+                    seen_existing = true;
+                    if cur
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(is_reserved_recovery_dir_name)
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!(
+                                "refusing destination '{}' inside reserved TalonSearch recovery/staging directory '{}'",
+                                path.display(),
+                                cur.display()
+                            ),
+                        ));
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    refuse_reserved_destination(cur)?;
+                    refuse_set_aside_index(cur)?;
+                    talonsearch_core::refuse_alias_collision(cur)?;
+                }
+                Err(e) => return Err(e),
             }
-            Err(e) => return Err(e),
+        } else if cur
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(is_reserved_recovery_dir_name)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "refusing destination '{}' inside reserved TalonSearch recovery/staging directory '{}'",
+                    path.display(),
+                    cur.display()
+                ),
+            ));
         }
         let Some(parent) = cur.parent() else {
             break;
@@ -8181,5 +8261,140 @@ Visible
         assert_eq!(docs2[1].section, "Next");
         assert_eq!(docs2[1].url, "/lazy-setext#next");
         assert_eq!(docs2[1].body, "Done.");
+    }
+
+    #[test]
+    fn refuses_core_managed_index_files_inside_existing_index_dir_while_allowing_ordinary_ndjson() {
+        let root = temp_dir("core_index_files");
+        let site = root.join("site");
+        let idx = root.join("idx");
+        fs::create_dir_all(&site).unwrap();
+        fs::write(site.join("index.html"), "<title>Docs</title><p>Hello</p>").unwrap();
+
+        let eng = TalonEngine::create_empty(&idx, site_schema(StemmerMode::English)).unwrap();
+        drop(eng);
+
+        // `l0.wal.tmp` and `manifest.json.tmp` inside `idx` are core-managed index files and must
+        // be refused before writing (since `TalonEngine::open` cleans leftovers on writable open).
+        for bad in [idx.join("l0.wal.tmp"), idx.join("manifest.json.tmp")] {
+            let err = run(&SiteOptions {
+                site_dir: site.clone(),
+                out_dir: None,
+                base_url: None,
+                exclude: vec![],
+                language: StemmerMode::English,
+                sections: true,
+                ndjson: Some(bad.display().to_string()),
+                json: false,
+            })
+            .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{bad:?}: {err}");
+            assert!(!bad.exists());
+        }
+
+        // Ordinary NDJSON output inside `idx` (and in non-index dirs) succeeds and survives reopen.
+        let ok_ndjson = idx.join("docs.ndjson");
+        run(&SiteOptions {
+            site_dir: site,
+            out_dir: None,
+            base_url: None,
+            exclude: vec![],
+            language: StemmerMode::English,
+            sections: true,
+            ndjson: Some(ok_ndjson.display().to_string()),
+            json: false,
+        })
+        .unwrap();
+        assert!(ok_ndjson.exists());
+        let reopened = TalonEngine::open(&idx).unwrap();
+        drop(reopened);
+        assert!(ok_ndjson.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn nested_attribute_free_custom_element_preserves_skip_depth_while_placeholders_stay_literal() {
+        let md = "<div><widget-panel hidden><widget-panel>inner</widget-panel>draft</widget-panel>visible</div>\n\nPass <site-dir> on the CLI.\n";
+        let docs = extract_markdown(md, "/custom-skip", "custom", true);
+        assert_eq!(docs.len(), 1);
+        assert!(docs[0].body.contains("visible"), "body={:?}", docs[0].body);
+        assert!(!docs[0].body.contains("inner"), "body={:?}", docs[0].body);
+        assert!(!docs[0].body.contains("draft"), "body={:?}", docs[0].body);
+        assert!(docs[0].body.contains("Pass <site-dir> on the CLI."), "body={:?}", docs[0].body);
+    }
+
+    #[test]
+    fn unfinished_inline_tag_in_paragraph_never_swallows_following_heading_or_code() {
+        let md = "Use <script in the following examples.\n\n## Install\n\n```sh\nrun\n```\n";
+        let docs = extract_markdown(md, "/unclosed-inline", "unclosed", true);
+        assert_eq!(docs.len(), 2);
+        assert_eq!(docs[0].body, "Use <script in the following examples.");
+        assert_eq!(docs[1].section, "Install");
+        assert_eq!(docs[1].url, "/unclosed-inline#install");
+        assert_eq!(docs[1].code, "run");
+    }
+
+    #[test]
+    fn refuses_destinations_inside_existing_recovery_or_staging_dir_and_preserves_config_recover() {
+        let root = temp_dir("existing_recovery_ancestor");
+        let site = root.join("site");
+        let data = root.join("data");
+        fs::create_dir_all(&site).unwrap();
+        fs::create_dir_all(&data).unwrap();
+        fs::write(site.join("index.html"), "<title>Docs</title><p>Hello</p>").unwrap();
+
+        let cfg_path = root.join("talonsearch.json");
+        fs::write(
+            &cfg_path,
+            r#"{"data_dir":"data","indexes":{"products":{"fields":{"title":"title"}}}}"#,
+        )
+        .unwrap();
+        let cfg = crate::config::Config::load(&cfg_path).unwrap();
+        let prod = cfg.index("products").unwrap();
+
+        // Simulate an interrupted rebuild with both `.products.previous` and existing `.products.next`.
+        let prev = data.join(".products.previous");
+        let next = data.join(".products.next");
+        let orig = TalonEngine::create_empty(&prev, prod.schema.clone()).unwrap();
+        drop(orig);
+        fs::create_dir_all(&next).unwrap();
+
+        let bad_ndjson = next.join("pages.ndjson");
+        let err_ndjson = run(&SiteOptions {
+            site_dir: site.clone(),
+            out_dir: None,
+            base_url: None,
+            exclude: vec![],
+            language: StemmerMode::English,
+            sections: true,
+            ndjson: Some(bad_ndjson.display().to_string()),
+            json: false,
+        })
+        .unwrap_err();
+        assert_eq!(err_ndjson.kind(), io::ErrorKind::InvalidInput, "{err_ndjson}");
+        assert!(!bad_ndjson.exists());
+
+        let bad_out = next.join("site");
+        let err_out = run(&SiteOptions {
+            site_dir: site,
+            out_dir: Some(bad_out.clone()),
+            base_url: None,
+            exclude: vec![],
+            language: StemmerMode::English,
+            sections: true,
+            ndjson: None,
+            json: false,
+        })
+        .unwrap_err();
+        assert_eq!(err_out.kind(), io::ErrorKind::InvalidInput, "{err_out}");
+        assert!(!bad_out.exists());
+
+        // `Config::recover` succeeds cleanly afterward because `.products.next` was untouched.
+        cfg.recover(prod).unwrap();
+        assert!(cfg.dir_of(prod).join("manifest.json").exists());
+        assert!(!prev.exists());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
