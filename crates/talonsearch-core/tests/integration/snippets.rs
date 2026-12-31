@@ -6829,3 +6829,44 @@ fn cjk_fuzzy_compound_enforces_global_variant_and_slot_budget() {
         assert_eq!(ids, [2, 3], "short 3-cluster distance-2 two-insertion match");
     });
 }
+
+#[test]
+fn cjk_fuzzy_long_compound_over_63_bytes_finds_near_match_at_dist_2() {
+    // 22 distinct CJK characters = 66 bytes, over the old 63-byte exact-only fallback
+    // threshold. The near doc carries one 1-byte insertion after the first cluster,
+    // so only a real fuzzy plan (not an exact-only fallback) finds it at dist 1 or 2.
+    let clusters: Vec<char> = (0..22u32).map(|i| char::from_u32(0x4E00 + i).unwrap()).collect();
+    let term: String = clusters.iter().collect();
+    assert!(term.len() > 63);
+    let mut near = String::new();
+    near.push(clusters[0]);
+    near.push('x');
+    near.extend(clusters[1..].iter().copied());
+    let docs = [doc(1, &near, "", &near)];
+    in_memory_and_saved("cjk_fuzzy_long_over_63", &docs, |engine| {
+        for (dist, expected) in [(1u8, &[1][..]), (2, &[1][..])] {
+            let req = SearchRequest {
+                query: QueryKind::Fuzzy {
+                    term: term.clone(),
+                    max_dist: dist,
+                    field_mask: FieldMask::All,
+                    highlight: false,
+                },
+                limit: 10,
+                ..SearchRequest::default()
+            };
+            req.check_size().expect("66-byte fuzzy term passes check_size");
+            let mut from_search: Vec<u64> =
+                engine.search(&req).unwrap().hits.into_iter().map(|h| h.id).collect();
+            from_search.sort_unstable();
+            assert_eq!(from_search, expected, "search 66-byte term ~{dist}");
+            let mut from_ids = Vec::new();
+            let mut reader = engine.search_ids(&req, None).unwrap();
+            while reader.left() > 0 {
+                reader.read_numbers(&mut from_ids);
+            }
+            from_ids.sort_unstable();
+            assert_eq!(from_ids, expected, "search_ids 66-byte term ~{dist}");
+        }
+    });
+}
