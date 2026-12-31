@@ -4087,6 +4087,35 @@ impl MmapSegment {
         ((tenant, own.unwrap_or(place), ext_id), 0)
     }
 
+    /// Whether precomputed `SortRuns` are already cached on this segment (giving O(log runs)
+    /// customer lookup with zero extra allocation).
+    #[inline]
+    pub(crate) fn has_sort_runs(&self) -> bool {
+        matches!(self.sort_runs.get(), Some(Some(_)))
+    }
+
+    /// Returns the `tenant_id` of `internal_doc` without allocating per-customer lookup tables:
+    /// uses cached `SortRuns` when available, otherwise reads the stored document block (falling
+    /// back to scanning `roaring.tenants` with clock ticks if the docstore block cannot be read).
+    pub(crate) fn customer_of_internal_id(&self, internal_doc: u32, ticks: &Ticks<'_>) -> u32 {
+        if let Some(Some(runs)) = self.sort_runs.get() {
+            return runs.run(internal_doc).0 .0;
+        }
+        self.get_doc_by_internal_id(internal_doc).map_or_else(
+            |_| {
+                let maps = self.roaring();
+                for (&tenant, docs) in &maps.tenants {
+                    ticks.tick(1);
+                    if docs.contains(internal_doc) {
+                        return tenant;
+                    }
+                }
+                0
+            },
+            |d| d.tenant_id,
+        )
+    }
+
     /// Looks up a previously resolved filter in this segment's O(1) read-shared bounded cache.
     #[inline]
     pub fn get_cached_filter(&self, filter: &FilterSpec) -> Option<CachedFilter> {
