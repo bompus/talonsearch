@@ -178,6 +178,15 @@ impl fmt::Debug for Followed {
     }
 }
 
+/// Outcome of one `Followed::read` pass.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ReadOutcome {
+    /// Whether the engine may have received new WAL writes that need fsyncing.
+    pub(crate) wrote: bool,
+    /// Whether the followed query completed a sync (changed-ID refresh or successful comparison).
+    pub(crate) synced: bool,
+}
+
 impl Followed {
     pub(crate) fn new(of: FollowedQuery, engine_idx: usize) -> Self {
         Self {
@@ -255,12 +264,13 @@ impl Followed {
     }
 
     /// Reads the changed documents and writes those that differ. When it is time, it has all of them
-    /// compared too. After an error the changes are still noted. Returns whether the index was written to.
-    pub(crate) fn read(&mut self, db: &mut dyn ReadRows) -> io::Result<bool> {
-        let mut wrote = self.end_comparison(db)?;
+    /// compared too. After an error the changes are still noted.
+    pub(crate) fn read(&mut self, db: &mut dyn ReadRows) -> io::Result<ReadOutcome> {
+        let mut out = self.end_comparison(db)?;
         if self.comparison.is_none() && self.compare_at <= Instant::now() {
             self.begin_comparison(db)?;
         }
+        let had_ids = !self.changed.ids.is_empty();
         while !self.changed.ids.is_empty() {
             let some: Vec<DocRef> = self
                 .changed
@@ -269,7 +279,7 @@ impl Followed {
                 .take(AT_ONCE)
                 .map(|(&id, key)| DocRef { id, key: key.clone() })
                 .collect();
-            wrote |= self.read_some(&some, db)?;
+            out.wrote |= self.read_some(&some, db)?;
             if some.len() == self.changed.ids.len() {
                 self.changed.ids = Ids::new();
             }
@@ -277,7 +287,10 @@ impl Followed {
                 self.changed.ids.remove(&r.id);
             }
         }
-        Ok(wrote)
+        if had_ids && !self.is_unread() {
+            out.synced = true;
+        }
+        Ok(out)
     }
 
     fn begin_comparison(&mut self, db: &mut dyn ReadRows) -> io::Result<()> {
@@ -291,14 +304,14 @@ impl Followed {
         Ok(())
     }
 
-    /// Notes the outcome once everything was compared. Returns whether it was.
-    fn end_comparison(&mut self, db: &mut dyn ReadRows) -> io::Result<bool> {
+    /// Notes the outcome once everything was compared.
+    fn end_comparison(&mut self, db: &mut dyn ReadRows) -> io::Result<ReadOutcome> {
         let is_done = |c: &mut Comparison| {
             c.look_at = Instant::now() + LOOK_EVERY;
             c.thread.is_finished()
         };
         let Some(Comparison { thread, is_owed, .. }) = self.comparison.take_if(is_done) else {
-            return Ok(false);
+            return Ok(ReadOutcome::default());
         };
         let is_equal =
             thread.join().unwrap_or_else(|_| Err(io::Error::other("a comparison crashed")))?;
@@ -312,7 +325,7 @@ impl Followed {
                 (true, false) => self.of.compare_every,
                 (false, false) => TRY_AGAIN_IN.min(self.of.compare_every),
             };
-        Ok(true)
+        Ok(ReadOutcome { wrote: true, synced: is_equal })
     }
 
     /// Has everything compared, unless that was tried for the same reason and waits to be tried again.

@@ -25,10 +25,11 @@ pub struct PendingOp {
 }
 
 /// Applies `ops` in order. Neighbours of one kind for one engine go in as one batch. Sets
-/// `wal_dirty` for each engine after a write to it.
+/// `wal_dirty` and `synced` for each engine after a write to it.
 fn apply_in_order(
     engines: &[Arc<TalonEngine>],
     wal_dirty: &mut [bool],
+    synced: &mut [bool],
     ops: impl IntoIterator<Item = PendingOp>,
 ) -> io::Result<()> {
     let mut batch_engine = 0;
@@ -40,10 +41,12 @@ fn apply_in_order(
             engines[idx].delete_refs(deletes)?;
             deletes.clear();
             wal_dirty[idx] = true;
+            synced[idx] = true;
         }
         if !upserts.is_empty() {
             engines[idx].upsert_batch_live(std::mem::take(upserts))?;
             wal_dirty[idx] = true;
+            synced[idx] = true;
         }
         io::Result::Ok(())
     };
@@ -81,6 +84,8 @@ pub struct Targets {
     in_tx: bool,
     /// The engines with writes that may not be on disk yet.
     wal_dirty: Vec<bool>,
+    /// The engines that received an applied write or completed followed-query sync since `take_synced`.
+    synced: Vec<bool>,
     followed: Vec<Followed>,
     /// When the first change came whose documents are not read yet.
     unread_since: Option<Instant>,
@@ -98,6 +103,7 @@ impl Targets {
             mappings.push(m);
         }
         let wal_dirty = vec![false; engines.len()];
+        let synced = vec![false; engines.len()];
         Self {
             engines,
             tables,
@@ -105,6 +111,7 @@ impl Targets {
             pending: Vec::new(),
             in_tx: false,
             wal_dirty,
+            synced,
             followed: Vec::new(),
             unread_since: None,
         }
@@ -123,6 +130,7 @@ impl Targets {
         }
         self.engines.push(Arc::clone(&query.engine));
         self.wal_dirty.push(false);
+        self.synced.push(false);
         self.followed.push(Followed::new(query, self.engines.len() - 1));
     }
 
@@ -216,10 +224,22 @@ impl Targets {
         for f in &mut self.followed {
             // An error can come after a write.
             let was_dirty = std::mem::replace(&mut self.wal_dirty[f.engine_idx], true);
-            self.wal_dirty[f.engine_idx] = f.read(db)? || was_dirty;
+            let outcome = f.read(db)?;
+            self.wal_dirty[f.engine_idx] = outcome.wrote || was_dirty;
+            if outcome.synced {
+                self.synced[f.engine_idx] = true;
+            }
         }
         self.unread_since = self.is_unread().then(Instant::now);
         Ok(())
+    }
+
+    /// Returns and clears the per-engine flags for indexes that received an applied write or
+    /// completed followed-query sync since the previous call.
+    pub fn take_synced(&mut self) -> Vec<bool> {
+        let mut out = vec![false; self.engines.len()];
+        std::mem::swap(&mut self.synced, &mut out);
+        out
     }
 
     /// How to read the rows of a mapped `schema.table`, and the position of its engine.
@@ -269,7 +289,7 @@ impl Targets {
     }
 
     fn write_pending(&mut self) -> io::Result<()> {
-        apply_in_order(&self.engines, &mut self.wal_dirty, self.pending.drain(..))
+        apply_in_order(&self.engines, &mut self.wal_dirty, &mut self.synced, self.pending.drain(..))
     }
 
     /// Keeps a write for the end of the transaction and returns its position, or makes it at once
@@ -280,7 +300,7 @@ impl Targets {
             self.pending.push(op);
             return Ok(Some(self.pending.len() - 1));
         }
-        apply_in_order(&self.engines, &mut self.wal_dirty, [op])?;
+        apply_in_order(&self.engines, &mut self.wal_dirty, &mut self.synced, [op])?;
         Ok(None)
     }
 
@@ -294,6 +314,7 @@ impl Targets {
         self.write_pending()?;
         self.engines[engine_idx].clear()?;
         self.wal_dirty[engine_idx] = true;
+        self.synced[engine_idx] = true;
         Ok(())
     }
 
@@ -340,9 +361,11 @@ mod tests {
         };
         let del = |engine_idx, id: u64| PendingOp { engine_idx, op: DocOp::Delete(id.into()) };
         let mut dirty = vec![false; 3];
+        let mut synced = vec![false; 3];
         apply_in_order(
             &engines,
             &mut dirty,
+            &mut synced,
             [
                 put(0, 1, "first"),
                 put(0, 2, "kept"),

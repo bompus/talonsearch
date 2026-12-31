@@ -115,6 +115,8 @@ pub struct CdcProcessor {
     /// The OIDs of the tables whose rows the indexes have, by `schema.table`.
     oids: FxHashMap<String, u32>,
     pub(crate) heartbeat_every: Duration,
+    pub(crate) peer_probe_after: Duration,
+    pub(crate) peer_liveness_timeout: Duration,
     pub stats: CdcStats,
 }
 
@@ -150,6 +152,10 @@ const LOOK_EVERY: Duration = Duration::from_secs(60);
 
 /// How often to refresh `heartbeat_ms` during long transactions without advancing `last_sync_ms`.
 const HEARTBEAT_EVERY: Duration = Duration::from_secs(5);
+/// Idle duration without a server replication frame before sending a standby probe (`reply_requested = true`).
+const PEER_PROBE_AFTER: Duration = Duration::from_secs(10);
+/// Maximum silence from the PostgreSQL replication peer before timing out (`TimedOut`) into the stale/reconnect path.
+const PEER_LIVENESS_TIMEOUT: Duration = Duration::from_secs(20);
 
 fn look_every() -> Duration {
     std::env::var("TALONSEARCH_PG_LOOK_MS")
@@ -199,6 +205,8 @@ impl CdcProcessor {
             xid: 0,
             oids: FxHashMap::default(),
             heartbeat_every: HEARTBEAT_EVERY,
+            peer_probe_after: PEER_PROBE_AFTER,
+            peer_liveness_timeout: PEER_LIVENESS_TIMEOUT,
             stats: CdcStats { last_lsn, ..CdcStats::default() },
         })
     }
@@ -206,6 +214,16 @@ impl CdcProcessor {
     #[cfg(test)]
     pub(crate) fn set_heartbeat_every(&mut self, every: Duration) {
         self.heartbeat_every = every;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_peer_probe_after(&mut self, after: Duration) {
+        self.peer_probe_after = after;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_peer_liveness_timeout(&mut self, timeout: Duration) {
+        self.peer_liveness_timeout = timeout;
     }
 
     /// Sets how to read a row when a change leaves out a large value this index does not hold.
@@ -297,13 +315,16 @@ impl CdcProcessor {
     }
 
     /// Publishes live writer health/staleness metadata into every managed engine's `state.shm`
-    /// under each writer's health mutex. Sticky comparison failures remain `Stale` across commits
-    /// and stream reconnects until reconciliation succeeds.
-    pub(crate) fn publish_health(&self, sync_completed: bool) {
+    /// under each writer's health mutex. Every engine updates `heartbeat_ms` and `source_lsn`,
+    /// while ONLY engines with `synced[idx] == true` advance `last_sync_ms`.
+    /// Sticky comparison failures remain `Stale` across commits and stream reconnects until
+    /// reconciliation succeeds.
+    pub(crate) fn publish_health(&self, synced: &[bool]) {
         let now = now_unix_ms();
         let lsn = self.current_lsn();
         let cursor = (lsn > 0).then_some(lsn);
-        for engine in self.targets.engines() {
+        for (idx, engine) in self.targets.engines().iter().enumerate() {
+            let sync_completed = synced.get(idx).copied().unwrap_or(false);
             engine.record_stream_health(
                 true,
                 WriterHealthState::Ready,
@@ -408,7 +429,8 @@ impl CdcProcessor {
         self.unread_xids.clear();
         let at = std::mem::take(&mut self.after_reading);
         self.arrived(at)?;
-        self.publish_health(true);
+        let synced = self.targets.take_synced();
+        self.publish_health(&synced);
         Ok(())
     }
 
@@ -588,7 +610,12 @@ impl CdcProcessor {
                     self.unread_xids.push(self.xid);
                 }
                 self.arrived(end_lsn)?;
-                self.publish_health(!deferred);
+                if deferred {
+                    self.publish_health(&[]);
+                } else {
+                    let synced = self.targets.take_synced();
+                    self.publish_health(&synced);
+                }
             }
             PgOutputMsg::Truncate { rel_ids } => {
                 self.stats.truncates += 1;
@@ -1303,14 +1330,33 @@ mod tests {
 
         // Stream acceptance preserves a seeded last_sync_ms while updating heartbeat_ms.
         engine.set_writer_health(WriterHealthState::Stale, 100, 1_234_567, 0x1000);
-        proc.publish_health(false);
+        proc.publish_health(&[]);
         let accepted = reader.writer_health().unwrap();
         assert_eq!(accepted.state, WriterHealthState::Ready);
         assert_eq!(accepted.last_sync_ms, 1_234_567);
         assert!(accepted.heartbeat_ms >= 100);
 
+        let col = |name: &str| pgoutput::ColumnDef {
+            flags: u8::from(name == "id"),
+            name: name.into(),
+            type_oid: if name == "id" { 20 } else { 25 },
+            type_mod: -1,
+        };
+        proc.apply_message(PgOutputMsg::Relation {
+            rel_id: 1,
+            namespace: "public".into(),
+            name: "t".into(),
+            replica_identity: b'd',
+            columns: vec![col("id"), col("title")],
+        })
+        .unwrap();
         proc.apply_message(PgOutputMsg::Begin { final_lsn: 0x2000, commit_ts_us: 0, xid: 1 })
             .unwrap();
+        proc.apply_message(PgOutputMsg::Insert {
+            rel_id: 1,
+            tuple: vec![TupleValue::Text("1".into()), TupleValue::Text("mug".into())],
+        })
+        .unwrap();
         proc.apply_message(PgOutputMsg::Commit {
             flags: 0,
             commit_lsn: 0x2000,
@@ -1346,7 +1392,7 @@ mod tests {
             false,
             None,
         );
-        proc.publish_health(false);
+        proc.publish_health(&[]);
         let h3 = reader.writer_health().unwrap();
         assert_eq!(h3.state, WriterHealthState::Stale);
         assert_eq!(h3.last_sync_ms, h2.last_sync_ms);
@@ -1359,6 +1405,100 @@ mod tests {
 
         drop((proc, reader, engine));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn per_engine_last_sync_ms_ignores_unrelated_commits_and_isolates_indexes() {
+        let root = std::env::temp_dir().join(format!("talon_pg_two_idx_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let eng0 = Arc::new(
+            TalonEngine::create_empty(&root.join("idx0"), IndexSchema::default()).unwrap(),
+        );
+        let eng1 = Arc::new(
+            TalonEngine::create_empty(&root.join("idx1"), IndexSchema::default()).unwrap(),
+        );
+        let r0 = TalonEngine::open_read_only_live(&root.join("idx0")).unwrap();
+        let r1 = TalonEngine::open_read_only_live(&root.join("idx1")).unwrap();
+        let seeded0 = 1_700_000_000_100u64;
+        let seeded1 = 1_700_000_000_200u64;
+        eng0.set_writer_health(WriterHealthState::Ready, 100, seeded0, 0x100);
+        eng1.set_writer_health(WriterHealthState::Ready, 100, seeded1, 0x100);
+
+        let m0 =
+            TableMapping { schema: "public".into(), table: "t0".into(), ..TableMapping::default() };
+        let m1 =
+            TableMapping { schema: "public".into(), table: "t1".into(), ..TableMapping::default() };
+        let mut proc =
+            CdcProcessor::new_multi(vec![(m0, Arc::clone(&eng0)), (m1, Arc::clone(&eng1))], None)
+                .unwrap();
+
+        let col = |name: &str| pgoutput::ColumnDef {
+            flags: u8::from(name == "id"),
+            name: name.into(),
+            type_oid: if name == "id" { 20 } else { 25 },
+            type_mod: -1,
+        };
+        for (rel_id, name) in [(1, "t0"), (2, "t1"), (3, "unrelated")] {
+            proc.apply_message(PgOutputMsg::Relation {
+                rel_id,
+                namespace: "public".into(),
+                name: name.into(),
+                replica_identity: b'd',
+                columns: vec![col("id"), col("title")],
+            })
+            .unwrap();
+        }
+
+        // (a) Unrelated/empty commit updates cursor and heartbeat on BOTH indexes while preserving last_sync_ms.
+        proc.apply_message(PgOutputMsg::Begin { final_lsn: 0x200, commit_ts_us: 0, xid: 1 })
+            .unwrap();
+        proc.apply_message(PgOutputMsg::Insert {
+            rel_id: 3,
+            tuple: vec![TupleValue::Text("1".into()), TupleValue::Text("ignored".into())],
+        })
+        .unwrap();
+        proc.apply_message(PgOutputMsg::Commit {
+            flags: 0,
+            commit_lsn: 0x200,
+            end_lsn: 0x240,
+            commit_ts_us: 0,
+        })
+        .unwrap();
+        let a0 = r0.writer_health().unwrap();
+        let a1 = r1.writer_health().unwrap();
+        assert_eq!(a0.source_lsn, 0x240);
+        assert_eq!(a1.source_lsn, 0x240);
+        assert!(a0.heartbeat_ms > 100 && a1.heartbeat_ms > 100);
+        assert_eq!(a0.last_sync_ms, seeded0, "unrelated commit must preserve index 0 last_sync_ms");
+        assert_eq!(a1.last_sync_ms, seeded1, "unrelated commit must preserve index 1 last_sync_ms");
+
+        // (b) Write to index 0 advances ONLY index 0's last_sync_ms while preserving index 1's last_sync_ms.
+        proc.apply_message(PgOutputMsg::Begin { final_lsn: 0x300, commit_ts_us: 0, xid: 2 })
+            .unwrap();
+        proc.apply_message(PgOutputMsg::Insert {
+            rel_id: 1,
+            tuple: vec![TupleValue::Text("1".into()), TupleValue::Text("hello".into())],
+        })
+        .unwrap();
+        proc.apply_message(PgOutputMsg::Commit {
+            flags: 0,
+            commit_lsn: 0x300,
+            end_lsn: 0x340,
+            commit_ts_us: 0,
+        })
+        .unwrap();
+        let b0 = r0.writer_health().unwrap();
+        let b1 = r1.writer_health().unwrap();
+        assert_eq!(b0.source_lsn, 0x340);
+        assert_eq!(b1.source_lsn, 0x340);
+        assert!(b0.last_sync_ms > seeded0, "write to index 0 must advance index 0 last_sync_ms");
+        assert_eq!(
+            b1.last_sync_ms, seeded1,
+            "write to index 0 must NOT advance index 1 last_sync_ms"
+        );
+
+        drop((proc, r0, r1, eng0, eng1));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

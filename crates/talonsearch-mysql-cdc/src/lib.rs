@@ -274,19 +274,23 @@ impl MysqlCdcProcessor {
         if let Some(at) = self.after_reading.take() {
             self.arrived(at, true)?;
         } else {
-            self.publish_health(true);
+            let synced = self.targets.take_synced();
+            self.publish_health(&synced);
         }
         Ok(())
     }
 
     /// Publishes live writer health/staleness metadata into every managed engine's `state.shm`
-    /// under each writer's health mutex. Sticky comparison failures remain `Stale` across commits
-    /// and stream reconnects until reconciliation succeeds.
-    pub(crate) fn publish_health(&self, sync_completed: bool) {
+    /// under each writer's health mutex. Every engine updates `heartbeat_ms` and `source_lsn`,
+    /// while ONLY engines with `synced[idx] == true` advance `last_sync_ms`.
+    /// Sticky comparison failures remain `Stale` across commits and stream reconnects until
+    /// reconciliation succeeds.
+    pub(crate) fn publish_health(&self, synced: &[bool]) {
         let now = now_unix_ms();
         let cursor = checkpoint_cursor(&self.checkpoint);
         let lsn = (cursor > 0).then_some(cursor);
-        for engine in self.targets.engines() {
+        for (idx, engine) in self.targets.engines().iter().enumerate() {
+            let sync_completed = synced.get(idx).copied().unwrap_or(false);
             engine.record_stream_health(true, WriterHealthState::Ready, now, sync_completed, lsn);
         }
         self.health_pubs.fetch_add(1, Ordering::Relaxed);
@@ -416,7 +420,7 @@ impl MysqlCdcProcessor {
                             self.after_reading = Some(ckpt);
                         } else {
                             self.record_checkpoint(ckpt)?;
-                            self.publish_health(false);
+                            self.publish_health(&[]);
                         }
                     }
                 }
@@ -464,23 +468,20 @@ impl MysqlCdcProcessor {
             }
             BinlogEvent::WriteRows { table_id, rows } => {
                 self.note_rows(table_id, rows.iter());
-                let mut applied = false;
                 for row in &rows {
                     if let Some((engine_idx, is_del)) = self.check_soft_delete(table_id, row) {
                         if !is_del {
                             if let Some(doc) = self.row_to_doc(table_id, row)? {
                                 self.targets.write(engine_idx, DocOp::Upsert(doc))?;
                                 self.stats.inserts += 1;
-                                applied = true;
                             }
                         }
                     }
                 }
-                self.reached(header.next_position, applied)?;
+                self.reached(header.next_position, true)?;
             }
             BinlogEvent::UpdateRows { table_id, rows } => {
                 self.note_rows(table_id, rows.iter().flat_map(|(before, after)| [before, after]));
-                let mut applied = false;
                 for (before, after) in &rows {
                     let old_id = self.extract_engine_and_id(table_id, before)?.map(|(_, id)| id);
                     let new_pair = self.extract_engine_and_id(table_id, after)?;
@@ -494,7 +495,6 @@ impl MysqlCdcProcessor {
                             }
                             self.targets.write(engine_idx, DocOp::Delete(new_id))?;
                             self.stats.deletes += 1;
-                            applied = true;
                         } else {
                             if pk_changed {
                                 self.targets.write(engine_idx, DocOp::Delete(old_id.unwrap()))?;
@@ -502,24 +502,21 @@ impl MysqlCdcProcessor {
                             if let Some(doc) = self.row_to_doc(table_id, after)? {
                                 self.targets.write(engine_idx, DocOp::Upsert(doc))?;
                                 self.stats.updates += 1;
-                                applied = true;
                             }
                         }
                     }
                 }
-                self.reached(header.next_position, applied)?;
+                self.reached(header.next_position, true)?;
             }
             BinlogEvent::DeleteRows { table_id, rows } => {
                 self.note_rows(table_id, rows.iter());
-                let mut applied = false;
                 for row in &rows {
                     if let Some((engine_idx, id)) = self.extract_engine_and_id(table_id, row)? {
                         self.targets.write(engine_idx, DocOp::Delete(id))?;
                         self.stats.deletes += 1;
-                        applied = true;
                     }
                 }
-                self.reached(header.next_position, applied)?;
+                self.reached(header.next_position, true)?;
             }
             BinlogEvent::Heartbeat => {
                 // Heartbeat confirms server liveness and binlog position, never a completed sync.
@@ -582,7 +579,7 @@ impl MysqlCdcProcessor {
     }
 
     /// Notes a position in the current file, unless a transaction is open, and saves it now and then.
-    fn reached(&mut self, next_position: u32, sync_completed: bool) -> io::Result<()> {
+    fn reached(&mut self, next_position: u32, allow_sync: bool) -> io::Result<()> {
         if !self.targets.is_idle() || next_position == 0 || self.current_file.is_empty() {
             return Ok(());
         }
@@ -596,15 +593,20 @@ impl MysqlCdcProcessor {
             self.after_reading = Some(at);
             return Ok(());
         }
-        self.arrived(at, sync_completed)
+        self.arrived(at, allow_sync)
     }
 
-    fn arrived(&mut self, at: BinlogCheckpoint, sync_completed: bool) -> io::Result<()> {
+    fn arrived(&mut self, at: BinlogCheckpoint, allow_sync: bool) -> io::Result<()> {
         self.note_checkpoint(at);
         if self.last_save.is_none_or(|at| at.elapsed() >= SAVE_EVERY) {
             self.save_checkpoint()?;
         }
-        self.publish_health(sync_completed);
+        if allow_sync {
+            let synced = self.targets.take_synced();
+            self.publish_health(&synced);
+        } else {
+            self.publish_health(&[]);
+        }
         Ok(())
     }
 
@@ -1179,8 +1181,13 @@ mod tests {
             TableMapping { schema: "app".into(), table: "t".into(), ..TableMapping::default() };
         let mut proc =
             MysqlCdcProcessor::new_multi(vec![(map, Arc::clone(&engine))], None).unwrap();
+        let cols = &["id", "title", "body", "tenant_id", "del"];
         proc.apply_raw_event(&rotate_frame("mysql-bin.000001", 4, 0)).unwrap();
         proc.apply_raw_event(&fde_crc32_frame()).unwrap();
+        proc.apply_raw_event(&table_map_frame(1, "app", "t", cols, 300)).unwrap();
+        proc.apply_raw_event(&query_frame("app", "BEGIN", 400)).unwrap();
+        proc.apply_raw_event(&write_rows_frame(1, &[encode_row(1, "mug", "b", 1, 0)], 500))
+            .unwrap();
         proc.apply_raw_event(&xid_frame(1, 531)).unwrap();
 
         let h = reader.writer_health().expect("Xid commit must publish writer health");
@@ -1207,11 +1214,14 @@ mod tests {
 
         // Sticky comparison failure survives commit and stream reconnect until comparison succeeds.
         engine.record_comparison_health(false, h_hb.heartbeat_ms + 1);
+        proc.apply_raw_event(&query_frame("app", "BEGIN", 700)).unwrap();
+        proc.apply_raw_event(&write_rows_frame(1, &[encode_row(2, "cup", "b", 1, 0)], 800))
+            .unwrap();
         proc.apply_raw_event(&xid_frame(2, 831)).unwrap();
         let h_stale = reader.writer_health().unwrap();
         assert_eq!(h_stale.state, WriterHealthState::Stale);
         assert_eq!(h_stale.source_lsn, c2);
-        proc.publish_health(false);
+        proc.publish_health(&[]);
         assert_eq!(reader.writer_health().unwrap().state, WriterHealthState::Stale);
         engine.record_comparison_health(true, h_stale.last_sync_ms + 10);
         assert_eq!(reader.writer_health().unwrap().state, WriterHealthState::Ready);
@@ -1273,8 +1283,10 @@ mod tests {
             TableMapping { schema: "app".into(), table: "t".into(), ..TableMapping::default() };
         let mut proc =
             MysqlCdcProcessor::new_multi(vec![(map, Arc::clone(&engine))], None).unwrap();
+        let cols = &["id", "title", "body", "tenant_id", "del"];
         proc.apply_raw_event(&rotate_frame("mysql-bin.000007", 4, 0)).unwrap();
         proc.apply_raw_event(&fde_crc32_frame()).unwrap();
+        proc.apply_raw_event(&table_map_frame(1, "app", "t", cols, 200)).unwrap();
 
         // Advancing Heartbeat updates cursor and heartbeat_ms while leaving last_sync_ms == 0.
         let hb_hdr = EventHeader {
@@ -1302,7 +1314,10 @@ mod tests {
         assert!(h2.heartbeat_ms > 100);
         assert_eq!(h2.last_sync_ms, seeded_sync, "advancing heartbeat must preserve last_sync_ms");
 
-        // Subsequent applied commit advances last_sync_ms and cursor.
+        // Subsequent applied mapped-row commit advances last_sync_ms and cursor.
+        proc.apply_raw_event(&query_frame("app", "BEGIN", 900)).unwrap();
+        proc.apply_raw_event(&write_rows_frame(1, &[encode_row(1, "mug", "b", 1, 0)], 960))
+            .unwrap();
         proc.apply_raw_event(&xid_frame(1, 1024)).unwrap();
         let h3 = reader.writer_health().unwrap();
         assert_eq!(h3.source_lsn, (7u64 << 32) | 0x0400);
@@ -1310,5 +1325,67 @@ mod tests {
 
         drop((proc, reader, engine));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn per_engine_last_sync_ms_ignores_unrelated_commits_and_isolates_indexes() {
+        let root = std::env::temp_dir().join(format!("talon_mysql_two_idx_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let eng0 = Arc::new(
+            TalonEngine::create_empty(&root.join("idx0"), IndexSchema::default()).unwrap(),
+        );
+        let eng1 = Arc::new(
+            TalonEngine::create_empty(&root.join("idx1"), IndexSchema::default()).unwrap(),
+        );
+        let r0 = TalonEngine::open_read_only_live(&root.join("idx0")).unwrap();
+        let r1 = TalonEngine::open_read_only_live(&root.join("idx1")).unwrap();
+        let seeded0 = 1_700_000_000_100u64;
+        let seeded1 = 1_700_000_000_200u64;
+        let init_cursor = (7u64 << 32) | 0x0064;
+        eng0.set_writer_health(WriterHealthState::Ready, 100, seeded0, init_cursor);
+        eng1.set_writer_health(WriterHealthState::Ready, 100, seeded1, init_cursor);
+
+        let m0 =
+            TableMapping { schema: "app".into(), table: "t0".into(), ..TableMapping::default() };
+        let m1 =
+            TableMapping { schema: "app".into(), table: "t1".into(), ..TableMapping::default() };
+        let mut proc = MysqlCdcProcessor::new_multi(
+            vec![(m0, Arc::clone(&eng0)), (m1, Arc::clone(&eng1))],
+            None,
+        )
+        .unwrap();
+        let cols = &["id", "title", "body", "tenant_id", "del"];
+        proc.apply_raw_event(&rotate_frame("mysql-bin.000007", 4, 0)).unwrap();
+        proc.apply_raw_event(&fde_crc32_frame()).unwrap();
+        proc.apply_raw_event(&table_map_frame(1, "app", "t0", cols, 0x0120)).unwrap();
+        proc.apply_raw_event(&table_map_frame(2, "app", "t1", cols, 0x0160)).unwrap();
+
+        // (a) Bare/unrelated XID commit advances cursor + heartbeat on BOTH indexes while preserving last_sync_ms.
+        proc.apply_raw_event(&xid_frame(1, 0x0200)).unwrap();
+        let a0 = r0.writer_health().unwrap();
+        let a1 = r1.writer_health().unwrap();
+        assert_eq!(a0.source_lsn, (7u64 << 32) | 0x0200);
+        assert_eq!(a1.source_lsn, (7u64 << 32) | 0x0200);
+        assert!(a0.heartbeat_ms > 100 && a1.heartbeat_ms > 100);
+        assert_eq!(a0.last_sync_ms, seeded0, "unrelated XID must preserve index 0 last_sync_ms");
+        assert_eq!(a1.last_sync_ms, seeded1, "unrelated XID must preserve index 1 last_sync_ms");
+
+        // (b) Mapped write to index 0 advances ONLY index 0's last_sync_ms while preserving index 1's last_sync_ms.
+        proc.apply_raw_event(&query_frame("app", "BEGIN", 0x0280)).unwrap();
+        proc.apply_raw_event(&write_rows_frame(1, &[encode_row(1, "hello", "b", 1, 0)], 0x02c0))
+            .unwrap();
+        proc.apply_raw_event(&xid_frame(2, 0x0300)).unwrap();
+        let b0 = r0.writer_health().unwrap();
+        let b1 = r1.writer_health().unwrap();
+        assert_eq!(b0.source_lsn, (7u64 << 32) | 0x0300);
+        assert_eq!(b1.source_lsn, (7u64 << 32) | 0x0300);
+        assert!(b0.last_sync_ms > seeded0, "write to index 0 must advance index 0 last_sync_ms");
+        assert_eq!(
+            b1.last_sync_ms, seeded1,
+            "write to index 0 must NOT advance index 1 last_sync_ms"
+        );
+
+        drop((proc, r0, r1, eng0, eng1));
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -1094,7 +1094,7 @@ fn run_replication_session(
                 return Err(peer_timed_out());
             }
             if !peer_expired && last_heartbeat.elapsed() >= processor.heartbeat_every {
-                processor.publish_health(false);
+                processor.publish_health(&[]);
                 last_heartbeat = Instant::now();
             }
             continue;
@@ -1115,7 +1115,7 @@ fn run_replication_session(
             if accepted {
                 let hb_wait = processor.heartbeat_every.saturating_sub(last_heartbeat.elapsed());
                 if hb_wait.is_zero() {
-                    processor.publish_health(false);
+                    processor.publish_health(&[]);
                     last_heartbeat = Instant::now();
                     continue;
                 }
@@ -1127,7 +1127,7 @@ fn run_replication_session(
                     return Err(peer_timed_out());
                 }
                 if accepted && last_heartbeat.elapsed() >= processor.heartbeat_every {
-                    processor.publish_health(false);
+                    processor.publish_health(&[]);
                     last_heartbeat = Instant::now();
                 }
                 continue;
@@ -1138,7 +1138,7 @@ fn run_replication_session(
                 return Err(peer_timed_out());
             }
             if accepted && last_heartbeat.elapsed() >= processor.heartbeat_every {
-                processor.publish_health(false);
+                processor.publish_health(&[]);
                 last_heartbeat = Instant::now();
             }
             continue;
@@ -1155,13 +1155,13 @@ fn run_replication_session(
                 let commits = processor.stats.commits;
                 if !accepted && processor.knows_file() {
                     accepted = true;
-                    processor.publish_health(false);
+                    processor.publish_health(&[]);
                     last_heartbeat = Instant::now();
                     on_stream();
                 } else if accepted && processor.health_publications() > before_pub {
                     last_heartbeat = Instant::now();
                 } else if accepted && last_heartbeat.elapsed() >= processor.heartbeat_every {
-                    processor.publish_health(false);
+                    processor.publish_health(&[]);
                     last_heartbeat = Instant::now();
                 }
                 if commits > before && commits.is_multiple_of(COMPACT_EVERY) {

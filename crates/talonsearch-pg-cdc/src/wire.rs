@@ -193,9 +193,10 @@ fn pg_now_micros() -> i64 {
 }
 
 /// Tells the server that all before `lsn` is saved, and nothing of what came after: a commit can wait for
-/// the position that a standby has received too.
-fn send_standby_ack(stream: &mut PgStream, lsn: u64) -> io::Result<()> {
-    let ack = encode_standby_status_update(lsn, lsn, lsn, pg_now_micros(), false);
+/// the position that a standby has received too. When `reply_requested` is true, asks the server for an
+/// immediate `PrimaryKeepalive` to verify peer liveness.
+fn send_standby_ack(stream: &mut PgStream, lsn: u64, reply_requested: bool) -> io::Result<()> {
+    let ack = encode_standby_status_update(lsn, lsn, lsn, pg_now_micros(), reply_requested);
     stream.write_all(&ack)?;
     stream.flush()
 }
@@ -1364,8 +1365,16 @@ fn run_replication_session(
         cfg.slot,
         cfg.publication
     );
-    processor.publish_health(false);
+    processor.publish_health(&[]);
     let mut last_heartbeat = Instant::now();
+    let mut last_server_frame = Instant::now();
+    let mut peer_probed = false;
+    let peer_timed_out = || {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            "PostgreSQL replication stream timed out waiting for server frame or keepalive",
+        )
+    };
     on_stream();
 
     // The setting that makes this a standby can change at any time, and the server releases the commits
@@ -1380,7 +1389,7 @@ fn run_replication_session(
             }
             check_not_standby(stream)
         })?;
-        send_standby_ack(stream, saved)
+        send_standby_ack(stream, saved, false)
     };
 
     let mut told = processor.last_lsn();
@@ -1391,8 +1400,8 @@ fn run_replication_session(
     };
 
     loop {
-        // Between two messages there are five things to do, each at its own time. Each round does all that
-        // are due, the long one last, and then waits for the next one or a message. So none waits for
+        // Between two messages there are periodic tasks to do, each at its own time. Each round does all
+        // that are due, the long one last, and then waits for the next one or a message. So none waits for
         // the time of another, and messages have their turn between two readings.
         let mut quiet = Duration::ZERO;
         loop {
@@ -1414,12 +1423,35 @@ fn run_replication_session(
             if is_due(processor.targets.read_in()) {
                 processor.read_followed(rows)?;
             }
+            if last_server_frame.elapsed() >= processor.peer_liveness_timeout {
+                if stream.is_ready_within(Duration::from_millis(1), READ_TIMEOUT)? {
+                    break;
+                }
+                return Err(peer_timed_out());
+            }
+            if !peer_probed && last_server_frame.elapsed() >= processor.peer_probe_after {
+                rows.close_idle();
+                send_standby_ack(&mut stream, told, true)?;
+                peer_probed = true;
+            }
+            if last_heartbeat.elapsed() >= processor.heartbeat_every {
+                processor.publish_health(&[]);
+                last_heartbeat = Instant::now();
+            }
+            let probe_wait = (!peer_probed)
+                .then(|| processor.peer_probe_after.saturating_sub(last_server_frame.elapsed()));
+            let peer_wait =
+                Some(processor.peer_liveness_timeout.saturating_sub(last_server_frame.elapsed()));
+            let hb_wait = Some(processor.heartbeat_every.saturating_sub(last_heartbeat.elapsed()));
             let waits = [
                 processor.saves_in(quiet),
                 processor.settles_in(),
                 tells_in(processor.last_lsn(), told, told_at),
                 processor.looks_in(),
                 processor.targets.read_in(),
+                probe_wait,
+                peer_wait,
+                hb_wait,
             ];
             // The read below waits no longer than its timeout, and then all this comes again.
             let Some(next) = waits.into_iter().flatten().min().filter(|w| *w < READ_TIMEOUT) else {
@@ -1434,11 +1466,21 @@ fn run_replication_session(
         }
         let Some((tag, payload)) = read_pg_frame_opt(&mut stream, true)? else {
             rows.close_idle();
-            processor.publish_health(false);
+            if last_server_frame.elapsed() >= processor.peer_liveness_timeout {
+                return Err(peer_timed_out());
+            }
+            let reply_requested =
+                !peer_probed && last_server_frame.elapsed() >= processor.peer_probe_after;
+            if reply_requested {
+                peer_probed = true;
+            }
+            processor.publish_health(&[]);
             last_heartbeat = Instant::now();
-            send_standby_ack(&mut stream, told)?;
+            send_standby_ack(&mut stream, told, reply_requested)?;
             continue;
         };
+        last_server_frame = Instant::now();
+        peer_probed = false;
 
         match tag {
             b'd' => {
@@ -1462,7 +1504,7 @@ fn run_replication_session(
                                 processor.targets.compact_all_tiered(default_cdc_threads())?;
                             }
                         } else if last_heartbeat.elapsed() >= processor.heartbeat_every {
-                            processor.publish_health(false);
+                            processor.publish_health(&[]);
                             last_heartbeat = Instant::now();
                         }
                     }
@@ -1483,10 +1525,10 @@ fn run_replication_session(
                             processor.arrived(wal_end)?;
                         }
                         // A keepalive proves liveness and WAL progression, not a completed sync.
-                        processor.publish_health(false);
+                        processor.publish_health(&[]);
                         last_heartbeat = Instant::now();
                         if payload[17] != 0 {
-                            send_standby_ack(&mut stream, told)?;
+                            send_standby_ack(&mut stream, told, false)?;
                         }
                     }
                     _ => {}
@@ -2269,12 +2311,37 @@ mod tests {
                 return;
             }
 
-            // Follow with an actual applied commit.
+            // Follow with an actual applied mapped-row commit.
             let mut begin = vec![b'B'];
             begin.extend_from_slice(&0x2000u64.to_be_bytes());
             begin.extend_from_slice(&0i64.to_be_bytes());
             begin.extend_from_slice(&1u32.to_be_bytes());
             let _ = repl.write_all(&xlog_data(0x1F00, &begin));
+            let mut rel = vec![b'R'];
+            rel.extend_from_slice(&1u32.to_be_bytes());
+            rel.extend_from_slice(b"public\0t\0");
+            rel.push(b'd');
+            rel.extend_from_slice(&2u16.to_be_bytes());
+            rel.push(1);
+            rel.extend_from_slice(b"id\0");
+            rel.extend_from_slice(&20u32.to_be_bytes());
+            rel.extend_from_slice(&(-1i32).to_be_bytes());
+            rel.push(0);
+            rel.extend_from_slice(b"title\0");
+            rel.extend_from_slice(&25u32.to_be_bytes());
+            rel.extend_from_slice(&(-1i32).to_be_bytes());
+            let _ = repl.write_all(&xlog_data(0x1F10, &rel));
+            let mut ins = vec![b'I'];
+            ins.extend_from_slice(&1u32.to_be_bytes());
+            ins.push(b'N');
+            ins.extend_from_slice(&2u16.to_be_bytes());
+            ins.push(b't');
+            ins.extend_from_slice(&1u32.to_be_bytes());
+            ins.extend_from_slice(b"1");
+            ins.push(b't');
+            ins.extend_from_slice(&3u32.to_be_bytes());
+            ins.extend_from_slice(b"mug");
+            let _ = repl.write_all(&xlog_data(0x1F20, &ins));
             let mut commit = vec![b'C', 0];
             commit.extend_from_slice(&0x2000u64.to_be_bytes());
             commit.extend_from_slice(&0x2040u64.to_be_bytes());
@@ -2340,6 +2407,198 @@ mod tests {
         assert_eq!(after.source_lsn, 0x2040);
         assert!(after.last_sync_ms > 0, "subsequent applied commit must advance last_sync_ms");
 
+        drop((proc, reader, engine));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn peer_liveness_probes_idle_peer_and_times_out_silent_peer() {
+        use std::sync::{mpsc, Arc};
+        use talonsearch_core::{IndexSchema, TalonEngine, WriterHealthState};
+
+        fn pg_frame(tag: u8, body: &[u8]) -> Vec<u8> {
+            let mut out = Vec::with_capacity(5 + body.len());
+            out.push(tag);
+            out.extend_from_slice(&((body.len() + 4) as u32).to_be_bytes());
+            out.extend_from_slice(body);
+            out
+        }
+        fn keepalive(wal_end: u64) -> Vec<u8> {
+            let mut body = Vec::with_capacity(18);
+            body.push(b'k');
+            body.extend_from_slice(&wal_end.to_be_bytes());
+            body.extend_from_slice(&0i64.to_be_bytes());
+            body.push(0);
+            pg_frame(b'd', &body)
+        }
+        fn accept_within(
+            listener: &std::net::TcpListener,
+            timeout: Duration,
+        ) -> Option<std::net::TcpStream> {
+            let _ = listener.set_nonblocking(true);
+            let deadline = Instant::now() + timeout;
+            while Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(timeout));
+                        return Some(stream);
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => return None,
+                }
+            }
+            None
+        }
+        fn read_startup(client: &mut std::net::TcpStream) -> io::Result<()> {
+            let mut len = [0; 4];
+            client.read_exact(&mut len)?;
+            let mut buf = vec![0; u32::from_be_bytes(len) as usize - 4];
+            client.read_exact(&mut buf)
+        }
+        fn read_msg(client: &mut std::net::TcpStream) -> io::Result<(u8, Vec<u8>)> {
+            let mut head = [0; 5];
+            client.read_exact(&mut head)?;
+            let len = u32::from_be_bytes(head[1..].try_into().unwrap()) as usize;
+            let mut buf = vec![0; len - 4];
+            client.read_exact(&mut buf)?;
+            Ok((head[0], buf))
+        }
+        fn start_session(
+            listener: &std::net::TcpListener,
+        ) -> Option<(std::net::TcpStream, std::thread::JoinHandle<()>)> {
+            let mut repl = accept_within(listener, Duration::from_secs(5))?;
+            read_startup(&mut repl).ok()?;
+            repl.write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I").ok()?;
+            if read_msg(&mut repl).ok()?.0 != b'Q' {
+                return None;
+            }
+            repl.write_all(&pg_frame(b'C', b"SELECT 0\0")).ok()?;
+            repl.write_all(b"Z\0\0\0\x05I").ok()?;
+            if read_msg(&mut repl).ok()?.0 != b'Q' {
+                return None;
+            }
+            repl.write_all(&pg_frame(b'W', &[0, 0, 0])).ok()?;
+            let mut check = accept_within(listener, Duration::from_secs(5))?;
+            let check_srv = std::thread::spawn(move || {
+                if read_startup(&mut check).is_err() {
+                    return;
+                }
+                let _ = check.write_all(b"R\0\0\0\x08\0\0\0\0Z\0\0\0\x05I");
+                while let Ok((tag, _)) = read_msg(&mut check) {
+                    if matches!(tag, b'Q' | b'S') {
+                        let _ = check.write_all(&pg_frame(b'C', b"SELECT 0\0"));
+                        let _ = check.write_all(b"Z\0\0\0\x05I");
+                    }
+                }
+            });
+            Some((repl, check_srv))
+        }
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (silent_done_tx, silent_done_rx) = mpsc::channel();
+        let (probes_tx, probes_rx) = mpsc::channel();
+
+        let srv = std::thread::spawn(move || {
+            // Session 1: idle peer answers `reply_requested = true` probes with PrimaryKeepalive
+            // across longer than `peer_liveness_timeout` (120ms), then ends cleanly on CopyDone.
+            let Some((mut repl1, check1)) = start_session(&listener) else { return };
+            let mut answered = 0usize;
+            while answered < 5 {
+                let Ok((tag, payload)) = read_msg(&mut repl1) else { break };
+                if tag == b'd' && payload.len() >= 34 && payload[0] == b'r' && payload[33] == 1 {
+                    answered += 1;
+                    let _ = repl1.write_all(&keepalive(0x1200 + (answered as u64) * 0x10));
+                }
+            }
+            let _ = probes_tx.send(answered);
+            let _ = repl1.write_all(&pg_frame(b'c', &[]));
+            drop(repl1);
+            let _ = check1.join();
+
+            // Session 2: peer receives the probe (`reply_requested = 1`) and withholds any frame.
+            let Some((mut repl2, check2)) = start_session(&listener) else { return };
+            let mut saw_probe = false;
+            while let Ok((tag, payload)) = read_msg(&mut repl2) {
+                if tag == b'd' && payload.len() >= 34 && payload[0] == b'r' && payload[33] == 1 {
+                    saw_probe = true;
+                    break;
+                }
+            }
+            let _ = probes_tx.send(usize::from(saw_probe));
+            let _ = silent_done_rx.recv_timeout(Duration::from_secs(5));
+            drop(repl2);
+            let _ = check2.join();
+        });
+
+        let dir =
+            std::env::temp_dir().join(format!("talon_pg_peer_liveness_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let engine = Arc::new(TalonEngine::create_empty(&dir, IndexSchema::default()).unwrap());
+        let reader = TalonEngine::open_read_only_live(&dir).unwrap();
+        engine.record_stream_health(false, WriterHealthState::Stale, 100, false, None);
+
+        let map =
+            TableMapping { schema: "public".into(), table: "t".into(), ..TableMapping::default() };
+        let mut proc = CdcProcessor::new_multi(vec![(map, Arc::clone(&engine))], None).unwrap();
+        proc.set_heartbeat_every(Duration::from_millis(25));
+        proc.set_peer_probe_after(Duration::from_millis(30));
+        proc.set_peer_liveness_timeout(Duration::from_millis(120));
+
+        let cfg = PgReplConfig {
+            host: "127.0.0.1".into(),
+            port,
+            user: "u".into(),
+            password: None,
+            database: "d".into(),
+            slot: "s".into(),
+            publication: "p".into(),
+            ssl_mode: SslMode::Disable,
+            ssl_root_cert: None,
+            expect_server: None,
+            kept: None,
+        };
+
+        // Session 1 stays healthy past peer_liveness_timeout because the peer answers probes.
+        let mut on_stream = || {};
+        let err1 = run_replication_stream(&cfg, &mut proc, &mut on_stream)
+            .expect_err("mock CopyDone ends session 1 with UnexpectedEof");
+        assert_eq!(err1.kind(), io::ErrorKind::UnexpectedEof, "unexpected err1: {err1}");
+        assert_eq!(probes_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 5);
+        let h1 = reader.writer_health().unwrap();
+        assert_eq!(h1.state, WriterHealthState::Ready);
+        assert_eq!(h1.source_lsn, 0x1250);
+        assert_eq!(h1.last_sync_ms, 0, "probe keepalives must not advance last_sync_ms");
+
+        // Session 2 withholds frames after probe and times out into the Stale/reconnect path.
+        let map2 =
+            TableMapping { schema: "public".into(), table: "t".into(), ..TableMapping::default() };
+        let mut proc2 = CdcProcessor::new_multi(vec![(map2, Arc::clone(&engine))], None).unwrap();
+        proc2.set_heartbeat_every(Duration::from_millis(25));
+        proc2.set_peer_probe_after(Duration::from_millis(30));
+        proc2.set_peer_liveness_timeout(Duration::from_millis(120));
+        let started = Instant::now();
+        let err2 = run_replication_stream(&cfg, &mut proc2, &mut on_stream)
+            .expect_err("silent PostgreSQL peer must time out instead of publishing Ready forever");
+        let elapsed = started.elapsed();
+        assert_eq!(err2.kind(), io::ErrorKind::TimedOut, "expected TimedOut, got {err2}");
+        assert!(
+            talonsearch_cdc_common::is_connection_error(&err2),
+            "peer timeout must trigger stale/reconnect path"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "silent peer should time out promptly, took {elapsed:?}"
+        );
+        assert_eq!(probes_rx.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
+        engine.record_stream_health(false, WriterHealthState::Stale, 999, false, None);
+        assert_eq!(reader.writer_health().unwrap().state, WriterHealthState::Stale);
+
+        let _ = silent_done_tx.send(());
+        srv.join().unwrap();
         drop((proc, reader, engine));
         let _ = std::fs::remove_dir_all(&dir);
     }
