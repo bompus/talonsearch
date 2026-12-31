@@ -1,11 +1,13 @@
 //! The shape of a combined search: its limits, and what is no more than a simpler search.
 
 use crate::analyzer::{
-    as_typed, cjk_cluster_len, is_cjk_compound, is_cjk_start, lowercase, words_with_cont,
+    as_typed, cjk_cluster_len, cjk_expanded_len, is_cjk_compound, is_cjk_start, lowercase, words,
+    words_with_cont,
 };
 use crate::doc::{FieldMask, QueryKind, SearchRequest, MAX_PHRASE_WORDS};
 use crate::fold::is_mark;
 use crate::schema::IndexSchema;
+use std::io;
 use std::mem::{replace, take};
 
 /// Phrases, patterns and lists of words in one combined search. Each reads lists of its own.
@@ -64,16 +66,28 @@ fn add_up(query: &QueryKind, depth: usize, size: &mut Size) -> Result<(), String
             }
         }
         // It is a pattern, as the text `"a*"` is `a*`.
-        if matches!(query, QueryKind::Phrase { terms, open_end: true, .. } if terms.len() == 1) {
+        if matches!(query, QueryKind::Phrase { terms, open_end: true, .. } if terms.len() == 1 && !is_cjk_compound(&terms[0]))
+        {
             size.words += 1;
             size.parts += 1;
             return Ok(());
         }
-        let words = query.word_count();
+        let words = match query {
+            QueryKind::Terms { terms, .. } | QueryKind::Phrase { terms, .. } => {
+                terms.iter().map(|t| cjk_expanded_len(t)).sum()
+            }
+            QueryKind::Prefix { prefix, .. } => cjk_expanded_len(prefix),
+            QueryKind::Infix { needle, .. } => cjk_expanded_len(needle),
+            QueryKind::Fuzzy { term, .. } => cjk_expanded_len(term),
+            QueryKind::InfixTerms { needles, .. } => {
+                needles.iter().map(|n| cjk_expanded_len(n)).sum()
+            }
+            _ => query.word_count(),
+        };
         size.words += words;
         // Each substring reads lists of its own, and so does each cut end of a phrase.
         size.parts += match query {
-            QueryKind::InfixTerms { .. } => words.max(1),
+            QueryKind::InfixTerms { needles, .. } => needles.len().max(1),
             QueryKind::Phrase { terms, open_start, open_end, .. } => {
                 let start = terms.first().filter(|_| *open_start).map_or(0, |t| cut_end(t));
                 start + terms.last().filter(|_| *open_end).map_or(0, |t| cut_end(t))
@@ -81,8 +95,25 @@ fn add_up(query: &QueryKind, depth: usize, size: &mut Size) -> Result<(), String
             .max(1),
             _ => 1,
         };
-        if let QueryKind::Phrase { .. } = query {
-            size.phrase_words += words;
+        match query {
+            QueryKind::Phrase { .. } => size.phrase_words += words,
+            QueryKind::Prefix { prefix, .. } if is_cjk_compound(prefix) => {
+                size.phrase_words += words;
+            }
+            QueryKind::Infix { needle, .. } if is_cjk_compound(needle) => {
+                size.phrase_words += words;
+            }
+            QueryKind::Fuzzy { term, .. } if is_cjk_compound(term) => {
+                size.phrase_words += words;
+            }
+            QueryKind::InfixTerms { needles, .. } => {
+                for n in needles {
+                    if is_cjk_compound(n) {
+                        size.phrase_words += cjk_expanded_len(n);
+                    }
+                }
+            }
+            _ => {}
         }
         return Ok(());
     };
@@ -254,8 +285,17 @@ pub(crate) fn simplified(req: &SearchRequest) -> Option<SearchRequest> {
     simplified_with(req, false)
 }
 
-/// Normalizes multi-bigram CJK compounds (in structured `Terms`, `Phrase`, and `exclude_terms`)
-/// and bidirectional CJK compound synonyms, then runs [`simplified_with`].
+/// Normalized request ready for planning/execution. When `schema_without_synonyms` is `Some`,
+/// direct 1-hop synonyms have already been expanded into `req.query`, so downstream planning
+/// must use it (with empty synonyms) to prevent transitive second-hop leaks.
+pub(crate) struct PreparedRequest {
+    pub(crate) req: SearchRequest,
+    pub(crate) schema_without_synonyms: Option<IndexSchema>,
+}
+
+/// Normalizes multi-bigram CJK compounds (in structured `Terms`, `Phrase`, `Prefix`, `Infix`,
+/// `InfixTerms`, `Fuzzy`, and `exclude_terms`) and bidirectional CJK compound synonyms, runs
+/// [`simplified_with`], and enforces `SearchRequest::check_size` on expanded CJK queries.
 ///
 /// Fast-paths pure ASCII `Terms` queries when the index has no CJK compound synonyms with zero
 /// allocations and no out-of-line call.
@@ -264,11 +304,11 @@ pub(crate) fn prepare_request(
     req: &SearchRequest,
     schema: &IndexSchema,
     typed_on: bool,
-) -> Option<SearchRequest> {
+) -> io::Result<Option<Box<PreparedRequest>>> {
     if !schema.synonyms.has_cjk_compounds() && req.exclude_terms.is_empty() {
         if let QueryKind::Terms { terms, .. } = &req.query {
             if terms.iter().all(|t| t.is_ascii()) {
-                return None;
+                return Ok(None);
             }
         }
     }
@@ -280,13 +320,35 @@ fn prepare_request_other(
     req: &SearchRequest,
     schema: &IndexSchema,
     typed_on: bool,
-) -> Option<SearchRequest> {
+) -> io::Result<Option<Box<PreparedRequest>>> {
     if needs_cjk_or_synonym_normalization(req, schema) {
-        if let Some(normalized) = normalize_cjk_and_synonyms(req, schema) {
-            return Some(simplified_with(&normalized, typed_on).unwrap_or(normalized));
+        if let Some((normalized, synonyms_resolved)) = normalize_cjk_and_synonyms(req, schema) {
+            let out = simplified_with(&normalized, typed_on).unwrap_or(normalized);
+            out.check_size().map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
+            let schema_without_synonyms = synonyms_resolved.then(|| IndexSchema {
+                synonyms: crate::synonyms::Synonyms::default(),
+                ..schema.clone()
+            });
+            return Ok(Some(Box::new(PreparedRequest { req: out, schema_without_synonyms })));
         }
     }
-    simplified_with(req, typed_on)
+    if query_has_oversized_cjk_phrase(&req.query) {
+        req.check_size().map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
+    }
+    Ok(simplified_with(req, typed_on)
+        .map(|req| Box::new(PreparedRequest { req, schema_without_synonyms: None })))
+}
+
+fn query_has_oversized_cjk_phrase(query: &QueryKind) -> bool {
+    match query {
+        QueryKind::Phrase { terms, cjk_cont, .. } => {
+            !cjk_cont.is_empty() && terms.len() > MAX_PHRASE_WORDS
+        }
+        QueryKind::Combined { all, any, none, prefer, .. } => {
+            all.iter().chain(any).chain(none).chain(prefer).any(query_has_oversized_cjk_phrase)
+        }
+        _ => false,
+    }
 }
 
 #[inline]
@@ -302,35 +364,67 @@ fn query_needs_normalization(query: &QueryKind, has_cjk_syn: bool) -> bool {
     match query {
         QueryKind::Terms { terms, .. } => has_cjk_syn || terms.iter().any(|t| !t.is_ascii()),
         QueryKind::Phrase { terms, .. } => terms.iter().any(|t| !t.is_ascii()),
-        QueryKind::Prefix { prefer_exact: true, .. } => has_cjk_syn,
+        QueryKind::Prefix { prefix, prefer_exact, .. } => {
+            !prefix.is_ascii() || (*prefer_exact && has_cjk_syn)
+        }
+        QueryKind::Infix { needle, .. } => !needle.is_ascii(),
+        QueryKind::InfixTerms { needles, .. } => needles.iter().any(|n| !n.is_ascii()),
+        QueryKind::Fuzzy { term, .. } => !term.is_ascii(),
         QueryKind::Combined { all, any, none, prefer, .. } => {
             all.iter().chain(any).chain(prefer).any(|q| query_needs_normalization(q, has_cjk_syn))
                 || none.iter().any(|q| query_needs_normalization(q, false))
         }
-        _ => false,
+        QueryKind::MatchAll => false,
     }
 }
 
-fn cjk_compound_phrase(text: &str, field_mask: FieldMask) -> QueryKind {
+/// Whether `token` is a complete 2-cluster CJK bigram (which already matches inside longer CJK
+/// runs without needing a prefix/suffix wildcard cut).
+fn is_cjk_bigram(token: &str) -> bool {
+    let Some(first) = token.chars().next() else { return false };
+    if !is_cjk_start(first) {
+        return false;
+    }
+    let c1 = cjk_cluster_len(token);
+    c1 < token.len() && token[c1..].chars().next().is_some_and(is_cjk_start)
+}
+
+fn cjk_compound_phrase_open(
+    text: &str,
+    field_mask: FieldMask,
+    want_open_start: bool,
+    want_open_end: bool,
+) -> QueryKind {
     let mut terms = Vec::new();
     let mut conts = Vec::new();
     for (w, cont) in words_with_cont(text) {
         terms.push(as_typed(w));
         conts.push(cont);
     }
+    let open_start = want_open_start && terms.first().is_some_and(|t| !is_cjk_bigram(t));
+    let open_end = want_open_end && terms.last().is_some_and(|t| !is_cjk_bigram(t));
     let cjk_cont = if conts.iter().any(|&c| c) { conts } else { Vec::new() };
     QueryKind::Phrase {
         terms,
         slop: 0,
         cjk_cont,
-        open_start: false,
-        open_end: false,
+        open_start,
+        open_end,
         field_mask,
         highlight: false,
     }
 }
 
-fn normalize_query(query: &QueryKind, schema: &IndexSchema, scored: bool) -> Option<QueryKind> {
+fn cjk_compound_phrase(text: &str, field_mask: FieldMask) -> QueryKind {
+    cjk_compound_phrase_open(text, field_mask, false, false)
+}
+
+fn normalize_query(
+    query: &QueryKind,
+    schema: &IndexSchema,
+    scored: bool,
+    synonyms_resolved: &mut bool,
+) -> Option<QueryKind> {
     match query {
         QueryKind::Phrase {
             terms,
@@ -409,51 +503,113 @@ fn normalize_query(query: &QueryKind, schema: &IndexSchema, scored: bool) -> Opt
             })
         }
         QueryKind::Terms { terms, require_all, field_mask, highlight } => {
+            let resolve_syns = scored && schema.synonyms.has_cjk_compounds();
             let mut plain = Vec::new();
             let mut expanded = Vec::new();
+            let mut changed = false;
             for term in terms {
                 let compound = is_cjk_compound(term);
+                if !scored {
+                    // Exclusions (`none`) match contiguous CJK compounds without synonym expansion.
+                    if compound {
+                        changed = true;
+                        expanded.push(cjk_compound_phrase(term, *field_mask));
+                    } else {
+                        plain.push(term.clone());
+                    }
+                    continue;
+                }
                 let low = lowercase(term);
-                let syn_expand = scored
-                    && ((compound && schema.synonyms.has(&low))
-                        || schema.synonyms.has_cjk_compound_synonym(&low));
-                if !compound && !syn_expand {
+                let has_syn = resolve_syns && schema.synonyms.has(&low);
+                if !compound && !has_syn {
                     plain.push(term.clone());
                     continue;
                 }
-                let mut single_alts = Vec::new();
-                let mut phrase_alts = Vec::new();
-                let mut push_alt = |alt: String| {
-                    if is_cjk_compound(&alt) {
-                        phrase_alts.push(cjk_compound_phrase(&alt, *field_mask));
-                    } else if !alt.is_empty() && !single_alts.contains(&alt) {
-                        single_alts.push(alt);
-                    }
-                };
-                push_alt(term.clone());
-                if scored && schema.synonyms.has(&low) {
-                    for syn in schema.synonyms.words(&low).into_iter().skip(1) {
-                        push_alt(syn);
+                changed = true;
+                if compound && !has_syn {
+                    // Plain unquoted/structured CJK `Terms` split into bigrams governed by
+                    // `require_all` (`OR` matches any bigram; `AND` requires all bigrams).
+                    plain.extend(words(term).map(as_typed));
+                    continue;
+                }
+                // Resolve direct 1-hop synonyms once here; downstream skips re-expanding them.
+                *synonyms_resolved = true;
+                let mut syn_single = Vec::new();
+                let mut syn_phrases = Vec::new();
+                for syn in schema.synonyms.words(&low).into_iter().skip(1) {
+                    if is_cjk_compound(&syn) {
+                        syn_phrases.push(cjk_compound_phrase(&syn, *field_mask));
+                    } else if !syn.is_empty() && !syn_single.contains(&syn) {
+                        syn_single.push(syn);
                     }
                 }
-                if single_alts.is_empty() && phrase_alts.len() == 1 {
-                    expanded.push(phrase_alts.pop().unwrap());
+                if compound {
+                    let bigrams: Vec<String> = words(term).map(as_typed).collect();
+                    if *require_all {
+                        let mut any = Vec::with_capacity(syn_phrases.len() + 2);
+                        any.push(QueryKind::Terms {
+                            terms: bigrams,
+                            require_all: true,
+                            field_mask: *field_mask,
+                            highlight: false,
+                        });
+                        if !syn_single.is_empty() {
+                            any.push(QueryKind::Terms {
+                                terms: syn_single,
+                                require_all: false,
+                                field_mask: *field_mask,
+                                highlight: false,
+                            });
+                        }
+                        any.extend(syn_phrases);
+                        expanded.push(combine(Lists { any, ..Lists::default() }));
+                    } else {
+                        plain.extend(bigrams);
+                        plain.extend(syn_single);
+                        expanded.extend(syn_phrases);
+                    }
                 } else {
-                    let mut any = Vec::with_capacity(phrase_alts.len() + 1);
-                    if !single_alts.is_empty() {
+                    let mut single_alts = Vec::with_capacity(syn_single.len() + 1);
+                    single_alts.push(term.clone());
+                    for s in syn_single {
+                        if !single_alts.contains(&s) {
+                            single_alts.push(s);
+                        }
+                    }
+                    if syn_phrases.is_empty() {
+                        if *require_all {
+                            expanded.push(QueryKind::Terms {
+                                terms: single_alts,
+                                require_all: false,
+                                field_mask: *field_mask,
+                                highlight: false,
+                            });
+                        } else {
+                            plain.extend(single_alts);
+                        }
+                    } else {
+                        let mut any = Vec::with_capacity(syn_phrases.len() + 1);
                         any.push(QueryKind::Terms {
                             terms: single_alts,
                             require_all: false,
                             field_mask: *field_mask,
                             highlight: false,
                         });
+                        any.extend(syn_phrases);
+                        expanded.push(combine(Lists { any, ..Lists::default() }));
                     }
-                    any.extend(phrase_alts);
-                    expanded.push(combine(Lists { any, ..Lists::default() }));
                 }
             }
-            if expanded.is_empty() {
+            if !changed {
                 return None;
+            }
+            if expanded.is_empty() {
+                return Some(QueryKind::Terms {
+                    terms: plain,
+                    require_all: *require_all,
+                    field_mask: *field_mask,
+                    highlight: *highlight,
+                });
             }
             let mut out = if *require_all {
                 let mut all = Vec::with_capacity(expanded.len() + 1);
@@ -483,32 +639,106 @@ fn normalize_query(query: &QueryKind, schema: &IndexSchema, scored: bool) -> Opt
             out.set_highlight(*highlight);
             Some(out)
         }
-        QueryKind::Prefix { prefix, field_mask, highlight, prefer_exact: true } if scored => {
+        QueryKind::Prefix { prefix, field_mask, highlight, prefer_exact } => {
+            let compound = is_cjk_compound(prefix);
             let low = lowercase(prefix);
-            if !schema.synonyms.has_cjk_compound_synonym(&low) {
+            let has_syn = *prefer_exact
+                && scored
+                && schema.synonyms.has_cjk_compounds()
+                && schema.synonyms.has(&low);
+            if !compound && !has_syn {
                 return None;
             }
-            let mut any = vec![QueryKind::Prefix {
-                prefix: prefix.clone(),
-                field_mask: *field_mask,
-                highlight: false,
-                prefer_exact: true,
-            }];
+            let base = if compound {
+                cjk_compound_phrase_open(prefix, *field_mask, false, true)
+            } else {
+                QueryKind::Prefix {
+                    prefix: prefix.clone(),
+                    field_mask: *field_mask,
+                    highlight: false,
+                    prefer_exact: *prefer_exact,
+                }
+            };
+            if !has_syn {
+                let mut out = base;
+                out.set_highlight(*highlight);
+                return Some(out);
+            }
+            *synonyms_resolved = true;
+            let mut any = vec![base];
+            let mut syn_single = Vec::new();
             for syn in schema.synonyms.words(&low).into_iter().skip(1) {
                 if is_cjk_compound(&syn) {
                     any.push(cjk_compound_phrase(&syn, *field_mask));
+                } else if !syn.is_empty() && !syn_single.contains(&syn) {
+                    syn_single.push(syn);
                 }
+            }
+            if !syn_single.is_empty() {
+                any.push(QueryKind::Terms {
+                    terms: syn_single,
+                    require_all: false,
+                    field_mask: *field_mask,
+                    highlight: false,
+                });
             }
             let mut out = combine(Lists { any, ..Lists::default() });
             out.set_highlight(*highlight);
             Some(out)
         }
+        QueryKind::Infix { needle, field_mask, highlight } => {
+            if !is_cjk_compound(needle) {
+                return None;
+            }
+            let mut out = cjk_compound_phrase_open(needle, *field_mask, true, true);
+            out.set_highlight(*highlight);
+            Some(out)
+        }
+        QueryKind::InfixTerms { needles, require_all, field_mask, highlight } => {
+            if !needles.iter().any(|n| is_cjk_compound(n)) {
+                return None;
+            }
+            let mut plain = Vec::new();
+            let mut phrases = Vec::new();
+            for needle in needles {
+                if is_cjk_compound(needle) {
+                    phrases.push(cjk_compound_phrase_open(needle, *field_mask, true, true));
+                } else {
+                    plain.push(needle.clone());
+                }
+            }
+            let mut parts = Vec::with_capacity(phrases.len() + 1);
+            if !plain.is_empty() {
+                parts.push(QueryKind::InfixTerms {
+                    needles: plain,
+                    require_all: *require_all,
+                    field_mask: *field_mask,
+                    highlight: false,
+                });
+            }
+            parts.extend(phrases);
+            let mut out = if *require_all {
+                combine(Lists { all: parts, ..Lists::default() })
+            } else {
+                combine(Lists { any: parts, ..Lists::default() })
+            };
+            out.set_highlight(*highlight);
+            Some(out)
+        }
+        QueryKind::Fuzzy { term, field_mask, highlight, .. } => {
+            if !is_cjk_compound(term) {
+                return None;
+            }
+            let mut out = cjk_compound_phrase(term, *field_mask);
+            out.set_highlight(*highlight);
+            Some(out)
+        }
         QueryKind::Combined { all, any, none, prefer, highlight } => {
-            let norm_list = |list: &[QueryKind], scored: bool| -> (Vec<QueryKind>, bool) {
+            let mut norm_list = |list: &[QueryKind], scored: bool| -> (Vec<QueryKind>, bool) {
                 let mut changed = false;
                 let out = list
                     .iter()
-                    .map(|q| match normalize_query(q, schema, scored) {
+                    .map(|q| match normalize_query(q, schema, scored, synonyms_resolved) {
                         Some(n) => {
                             changed = true;
                             n
@@ -529,14 +759,18 @@ fn normalize_query(query: &QueryKind, schema: &IndexSchema, scored: bool) -> Opt
             out.set_highlight(*highlight);
             Some(out)
         }
-        _ => None,
+        QueryKind::MatchAll => None,
     }
 }
 
 #[cold]
 #[inline(never)]
-fn normalize_cjk_and_synonyms(req: &SearchRequest, schema: &IndexSchema) -> Option<SearchRequest> {
-    let query_opt = normalize_query(&req.query, schema, true);
+fn normalize_cjk_and_synonyms(
+    req: &SearchRequest,
+    schema: &IndexSchema,
+) -> Option<(SearchRequest, bool)> {
+    let mut synonyms_resolved = false;
+    let query_opt = normalize_query(&req.query, schema, true, &mut synonyms_resolved);
     let has_compound_exclude = req.exclude_terms.iter().any(|t| is_cjk_compound(t));
     if query_opt.is_none() && !has_compound_exclude {
         return None;
@@ -583,7 +817,7 @@ fn normalize_cjk_and_synonyms(req: &SearchRequest, schema: &IndexSchema) -> Opti
             }
         }
     }
-    Some(out)
+    Some((out, synonyms_resolved))
 }
 
 /// Calls `each` with the plain words of every list, whether they are left out, and what `none` of the

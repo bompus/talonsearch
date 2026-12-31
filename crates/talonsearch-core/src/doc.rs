@@ -1,4 +1,4 @@
-use crate::analyzer::lowercase;
+use crate::analyzer::{cjk_expanded_len, is_cjk_compound, lowercase};
 use crate::clock::{Clock, Deadline};
 use crate::combined;
 use crate::keyed::KeyedSet;
@@ -936,8 +936,12 @@ impl SearchRequest {
         let different = |needles: &[String]| {
             needles.iter().map(|n| lowercase(n)).collect::<KeyedSet<_>>().len()
         };
+        let mut extra_phrase_words = 0usize;
         let (words, most, what) = match &self.query {
-            QueryKind::Terms { terms, .. } => (terms.len(), MAX_QUERY_WORDS, "words"),
+            QueryKind::Terms { terms, .. } => {
+                let count: usize = terms.iter().map(|t| cjk_expanded_len(t)).sum();
+                (count, MAX_QUERY_WORDS, "words")
+            }
             QueryKind::Phrase { terms, cjk_cont, .. } => {
                 if !cjk_cont.is_empty() && cjk_cont.len() != terms.len() {
                     return Err(format!(
@@ -946,22 +950,68 @@ impl SearchRequest {
                         terms.len()
                     ));
                 }
-                (terms.len(), MAX_PHRASE_WORDS, "words in one phrase")
+                let count: usize = terms.iter().map(|t| cjk_expanded_len(t)).sum();
+                (count, MAX_PHRASE_WORDS, "words in one phrase")
             }
-            QueryKind::InfixTerms { needles, require_all: true, .. } => {
-                (different(needles), MAX_REQUIRED_SUBSTRINGS, "substrings that must all match")
+            QueryKind::InfixTerms { needles, require_all, .. } => {
+                for needle in needles {
+                    if is_cjk_compound(needle) {
+                        extra_phrase_words += cjk_expanded_len(needle);
+                    }
+                }
+                let count = different(needles);
+                if *require_all {
+                    (count, MAX_REQUIRED_SUBSTRINGS, "substrings that must all match")
+                } else {
+                    (count, MAX_QUERY_WORDS, "substrings")
+                }
             }
-            QueryKind::InfixTerms { needles, .. } => {
-                (different(needles), MAX_QUERY_WORDS, "substrings")
+            QueryKind::Prefix { prefix, .. } => {
+                if is_cjk_compound(prefix) {
+                    let count = cjk_expanded_len(prefix);
+                    (count, MAX_PHRASE_WORDS, "words in one phrase")
+                } else {
+                    (1, MAX_QUERY_WORDS, "words")
+                }
+            }
+            QueryKind::Infix { needle, .. } => {
+                if is_cjk_compound(needle) {
+                    let count = cjk_expanded_len(needle);
+                    (count, MAX_PHRASE_WORDS, "words in one phrase")
+                } else {
+                    (1, MAX_QUERY_WORDS, "words")
+                }
+            }
+            QueryKind::Fuzzy { term, .. } => {
+                if is_cjk_compound(term) {
+                    let count = cjk_expanded_len(term);
+                    (count, MAX_PHRASE_WORDS, "words in one phrase")
+                } else {
+                    (1, MAX_QUERY_WORDS, "words")
+                }
             }
             QueryKind::Combined { .. } => {
                 (combined::words_in(&self.query)?, MAX_QUERY_WORDS, "words")
             }
             QueryKind::MatchAll => (0, MAX_QUERY_WORDS, "words"),
-            _ => (1, MAX_QUERY_WORDS, "words"),
         };
         if words > most {
             return Err(format!("invalid search: it has {words} {what}; the most is {most}"));
+        }
+        let mut excluded_words = 0usize;
+        for term in &self.exclude_terms {
+            if is_cjk_compound(term) {
+                let len = cjk_expanded_len(term);
+                extra_phrase_words += len;
+                excluded_words += len;
+            } else {
+                excluded_words += 1;
+            }
+        }
+        if extra_phrase_words > MAX_PHRASE_WORDS {
+            return Err(format!(
+                "invalid search: it has {extra_phrase_words} words in phrases; the most is {MAX_PHRASE_WORDS}"
+            ));
         }
         for tag in [&self.highlight_pre, &self.highlight_post].into_iter().flatten() {
             if tag.len() > MAX_HIGHLIGHT_TAG_BYTES {
@@ -971,7 +1021,7 @@ impl SearchRequest {
                 ));
             }
         }
-        let all = words + self.exclude_terms.len();
+        let all = words + excluded_words;
         if all > MAX_QUERY_WORDS {
             return Err(format!(
                 "invalid search: it has {all} words with the excluded ones; the most is {MAX_QUERY_WORDS}"
