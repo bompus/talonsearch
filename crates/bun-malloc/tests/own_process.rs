@@ -75,10 +75,7 @@ fn count_resident(blocks: &[usize]) -> usize {
     blocks.iter().filter(|&&it| is_resident(it)).count()
 }
 
-/// Failure-only diagnostics for a give-back deadline miss: the still-resident
-/// block addresses, and the smaps segments holding them (their flags and
-/// huge-page totals), so a CI-only failure says whether the scavenger never
-/// punched, punched into a huge-page-backed range, or the witness disagrees.
+/// Failure-only diagnostics. Purge counters record attempts, not successful discards.
 fn give_back_diagnostics(blocks: &[usize]) -> String {
     let residual: Vec<usize> = blocks.iter().copied().filter(|&it| is_resident(it)).collect();
     let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap_or_default();
@@ -113,39 +110,42 @@ fn give_back_diagnostics(blocks: &[usize]) -> String {
     }
     format!(
         "residual={residual:x?} segments={segments} AnonHugePages={total_huge} KiB {summary} \
-         pages={} pages_abandoned={} committed={}",
+         pages={} pages_abandoned={} committed={} purge_calls={} purged={}",
         statistic("pages"),
         statistic("pages_abandoned"),
         statistic("committed"),
+        statistic("purge_calls"),
+        statistic("purged"),
     )
 }
+
+const GIVE_BACK_LIMIT: Duration = Duration::from_secs(30);
 
 /// A run of consecutive zero-residency samples. It qualifies only once at least
 /// three samples in a row are zero and the run spans at least 50ms from its first
 /// zero sample, so a brief collapsed-then-recollapsed window cannot pass.
 #[derive(Default)]
 struct ZeroStreak {
-    first_at: Option<std::time::Instant>,
+    first_at: Option<Duration>,
     samples: u32,
 }
 
 impl ZeroStreak {
-    fn observe(&mut self, at: std::time::Instant, resident: usize) -> bool {
-        if resident != 0 {
+    fn observe(&mut self, elapsed: Duration, resident: usize) -> bool {
+        if resident != 0 || elapsed > GIVE_BACK_LIMIT {
             *self = Self::default();
             return false;
         }
-        let first = *self.first_at.get_or_insert(at);
+        let first = *self.first_at.get_or_insert(elapsed);
         self.samples += 1;
-        self.samples >= 3 && at.duration_since(first) >= Duration::from_millis(50)
+        self.samples >= 3 && elapsed - first >= Duration::from_millis(50)
     }
 }
 
 #[test]
 fn a_zero_streak_must_span_fifty_millis() {
     in_own_process(|| {
-        let base = std::time::Instant::now();
-        let at = |ms: u64| base + Duration::from_millis(ms);
+        let at = Duration::from_millis;
         // Zeros at 100/110/120ms span only 20ms: not sustained, however long the
         // poll has already been running.
         let mut streak = ZeroStreak::default();
@@ -154,36 +154,40 @@ fn a_zero_streak_must_span_fifty_millis() {
         assert!(!streak.observe(at(120), 0));
         // The same streak reaches 50ms at 150ms and then qualifies.
         assert!(streak.observe(at(150), 0));
-        // A lone zero at the deadline never qualifies, and a nonzero sample
-        // resets the run.
+        // A nonzero sample resets the run.
         let mut streak = ZeroStreak::default();
-        assert!(!streak.observe(at(29_999), 0));
-        assert!(!streak.observe(at(30_000), 7));
-        assert!(!streak.observe(at(30_010), 0));
-        assert!(!streak.observe(at(30_030), 0));
-        assert!(!streak.observe(at(30_050), 0));
-        assert!(streak.observe(at(30_060), 0));
+        assert!(!streak.observe(at(200), 0));
+        assert!(!streak.observe(at(210), 7));
+        assert!(!streak.observe(at(220), 0));
+        assert!(!streak.observe(at(240), 0));
+        assert!(!streak.observe(at(260), 0));
+        assert!(streak.observe(at(270), 0));
+        // The final scan must finish by the deadline, even if the poll began earlier.
+        for (first, expected) in [(29_950, true), (29_955, false)] {
+            let mut streak = ZeroStreak::default();
+            assert!(!streak.observe(at(first), 0));
+            assert!(!streak.observe(at(first + 40), 0));
+            assert_eq!(streak.observe(at(first + 50), 0), expected);
+        }
     });
 }
 
 /// Polls until no block is resident in a sustained streak (see `ZeroStreak`),
 /// within a 30s wall-clock deadline. Returns the last resident count, the
 /// highest count seen, and whether a qualifying streak was observed, for the
-/// failure message. Backing off to a 10ms poll leaves CPU for the scavenger
-/// thread it is waiting on, which a 1ms mincore scan starves on a throttled
-/// runner.
+/// failure message. Back off to a 10ms poll to limit time spent in mincore.
 fn poll_given_back(blocks: &[usize]) -> (usize, usize, bool) {
     let start = std::time::Instant::now();
     let mut resident = blocks.len();
-    let mut peak = resident;
+    let mut peak = 0;
     let mut streak = ZeroStreak::default();
     let mut delay = Duration::from_millis(1);
-    while start.elapsed() < Duration::from_secs(30) {
-        thread::sleep(delay);
+    while let Some(remaining) = GIVE_BACK_LIMIT.checked_sub(start.elapsed()) {
+        thread::sleep(delay.min(remaining));
         delay = (delay + delay).min(Duration::from_millis(10));
         resident = count_resident(blocks);
         peak = peak.max(resident);
-        if streak.observe(std::time::Instant::now(), resident) {
+        if streak.observe(start.elapsed(), resident) {
             return (resident, peak, true);
         }
     }
@@ -195,17 +199,15 @@ fn is_given_back_soon(blocks: &[usize]) -> bool {
 }
 
 /// Asserts a sustained give-back from the scavenger while this thread is parked.
-/// On a deadline miss, first recounts after a synchronous idle sweep of this
-/// thread: zero then means the scavenger thread never got to it, nonzero means
-/// the holes were never punched (or read resident again). The diagnostics ride
-/// along either way; the assertion still fails.
+/// On a deadline miss, report the purge counters and the count after a
+/// synchronous sweep. Neither can turn the missed deadline into a pass.
 fn assert_given_back_while_parked(blocks: &[usize], what: &str) {
     let (resident, peak, sustained) = poll_given_back(blocks);
     if sustained {
         return;
     }
-    let diagnostics = give_back_diagnostics(blocks);
     mi_on_thread_idle_end();
+    let diagnostics = give_back_diagnostics(blocks);
     mi_on_thread_idle();
     let after_idle_sweep = count_resident(blocks);
     panic!(
@@ -215,17 +217,19 @@ fn assert_given_back_while_parked(blocks: &[usize], what: &str) {
     );
 }
 
-/// Keeps `blocks` (16 KiB each) on ordinary pages. mincore is the witness in these
-/// tests, and a punched hole in a huge-page-backed range can collapse again within
-/// milliseconds and read resident once more, however long the scavenger is given;
-/// see the idle-thread test in allocator.rs. Advising each block's range keeps the
-/// witness at system-page granularity on any THP setting or allocator option.
-fn keep_on_ordinary_pages(blocks: &[usize]) {
-    for &block in blocks {
-        let page = block & !(page_size() - 1);
-        // SAFETY: the range is the block's own, inside its slab.
-        unsafe { libc::madvise(at(page), 16 * KIB, libc::MADV_NOHUGEPAGE) };
-    }
+/// Set the page policy before the first write. The default heap can use this
+/// arena, and the caller checks that none of its blocks came from elsewhere.
+fn ordinary_page_arena() -> core::ops::Range<usize> {
+    let (size, mut arena) = (64 * MIB, None);
+    let flags = libc::MAP_PRIVATE | libc::MAP_ANON;
+    // SAFETY: fresh anonymous mapping, left mapped for the lifetime of the child.
+    let start = unsafe { libc::mmap(at(0), size, libc::PROT_NONE, flags, -1, 0) };
+    assert_ne!(start, libc::MAP_FAILED);
+    // SAFETY: this covers only the new mapping, before handing it to the allocator.
+    assert_eq!(unsafe { libc::madvise(start, size, libc::MADV_NOHUGEPAGE) }, 0);
+    // SAFETY: the range is private, uncommitted, unpinned and zero-filled on demand.
+    assert!(unsafe { mi_manage_os_memory_ex(start, size, false, false, true, -1, false, &mut arena) });
+    start.addr()..start.addr() + size
 }
 
 #[test]
@@ -342,10 +346,13 @@ fn a_thread_does_not_take_the_pages_of_an_earlier_thread_with_its_record() {
 fn what_is_freed_in_the_swept_pages_of_a_sleeping_thread_is_given_back() {
     in_own_process(|| {
         Opt::PurgeHolesMinInterval.set(0);
+        let arena = ordinary_page_arena();
         let mut blocks = allocate(256, 16 * KIB);
+        assert!(blocks.iter().all(|block| arena.contains(block)));
         let [own, first, second] = [1, 2, 3].map(|it| one_of_each_slab(&mut blocks, it * 16 * KIB));
         for group in [&own, &first, &second] {
-            keep_on_ordinary_pages(group);
+            assert_eq!(group.len(), 64);
+            assert_eq!(count_resident(group), 64);
         }
         free(&own);
         // SAFETY: this thread allocates and frees nothing before the end.
