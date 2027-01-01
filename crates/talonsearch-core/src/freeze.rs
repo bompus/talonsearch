@@ -135,9 +135,26 @@ fn published(root: &Path) -> Option<(u64, u64)> {
     ShmReader::open(&root.join("state.shm")).ok().map(|s| s.snapshot_versions())
 }
 
-fn has_writer(root: &Path) -> bool {
-    crate::own_file::open_read_regular(&root.join("writer.lock"))
-        .is_ok_and(|f| f.try_lock_shared().is_err())
+/// Fails when that cannot be told.
+fn has_writer(root: &Path) -> io::Result<bool> {
+    let path = root.join("writer.lock");
+    let locked =
+        crate::own_file::open_read_regular(&path).and_then(|f| match f.try_lock_shared() {
+            Ok(()) => Ok(false),
+            Err(fs::TryLockError::WouldBlock) => Ok(true),
+            Err(fs::TryLockError::Error(e)) => Err(e),
+        });
+    match locked {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+        Err(e) => {
+            let why = format!(
+                "cannot tell whether a program is writing to the index, so a copy could miss its newest documents: '{}': {e}",
+                path.display()
+            );
+            Err(io::Error::new(crate::own_file::kind_of(&e), why))
+        }
+        locked => locked,
+    }
 }
 
 /// The manifest, when it was written, and which file it is.
@@ -207,12 +224,11 @@ fn try_freeze(root: &Path, to: &Path, refusals: &mut Refusals) -> io::Result<Opt
     // to a write that is about to fail. The whole log is right when no writer is left, or when the
     // writer stands between a new manifest and publishing it, as long as neither changes meanwhile.
     let length = match before {
-        Some((generation, length))
-            if generation == manifest.generation && !EngineCore::has_more_than(root, length) =>
-        {
-            Some(length)
+        Some((generation, length)) if generation == manifest.generation => {
+            let has_more = fs::metadata(root.join("l0.wal")).is_ok_and(|m| m.len() > length);
+            (!has_more || has_writer(root)?).then_some(length)
         }
-        None if has_writer(root) => return Ok(None),
+        None if has_writer(root)? => return Ok(None),
         _ => None,
     };
     let mut log = Vec::new();
@@ -292,7 +308,7 @@ fn try_freeze(root: &Path, to: &Path, refusals: &mut Refusals) -> io::Result<Opt
         {
             return Ok(None);
         }
-    } else if has_private && has_writer(root) {
+    } else if has_private && has_writer(root)? {
         // Writer is mid-rebuild of `private/`; retry once it finishes.
         return Ok(None);
     }
@@ -412,6 +428,33 @@ mod tests {
         });
         assert!(moving.unwrap_err().to_string().contains("kept changing"));
         assert_eq!(tries, 200);
+    }
+
+    /// A power loss can take the last published length back, but not the writes that were saved.
+    #[test]
+    fn a_copy_has_every_saved_write_or_fails() {
+        let dir = std::env::temp_dir().join(format!("talon_freeze_lock_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (root, to) = (dir.join("index"), dir.join("copy"));
+        let eng = TalonEngine::create_empty(&root, IndexSchema::default()).unwrap();
+        eng.upsert_batch_live(vec![doc(1, 1)]).unwrap();
+        let (generation, length) = eng.version();
+        eng.upsert_batch_live(vec![doc(2, 1)]).unwrap();
+        drop(eng);
+        drop(ShmWriter::open_or_create(&root.join("state.shm"), generation, length).unwrap());
+        assert_eq!(published(&root), Some((generation, length)));
+        // Something that cannot be opened as a file is in the place of the lock.
+        let (lock, aside) = (root.join("writer.lock"), dir.join("aside"));
+        fs::rename(&lock, &aside).unwrap();
+        fs::create_dir(&lock).unwrap();
+        let error = freeze(&root, &to).unwrap_err().to_string();
+        assert!(error.contains("could miss its newest documents"), "{error}");
+        assert!(!to.exists());
+        fs::remove_dir(&lock).unwrap();
+        fs::rename(&aside, &lock).unwrap();
+        assert_eq!(freeze(&root, &to).unwrap().documents, 2);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

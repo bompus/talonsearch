@@ -36,6 +36,7 @@ What changed for users between releases of TalonSearch.
 
 ### Fixed
 
+- A backup that cannot read the lock of an index, when that decides whether its newest documents are saved, now fails and says so. It could leave them out before.
 - On Windows, a backup now waits up to 10 seconds for a file that another program, such as a virus scanner, has open for a moment, where it stopped with an error before.
 - In `--read-only-live` mode, `/indexes` and `/health` now find new indexes even when the data directory's timestamp stays the same.
 - Ordinary multi-index searches and completions now use snapshots that were published at the same moment in this process. A search can still see a document in both indexes or neither between the two writes of a move. Requests with `include_private: true` read each index in turn instead.

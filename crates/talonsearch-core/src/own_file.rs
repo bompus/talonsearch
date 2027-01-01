@@ -11,6 +11,17 @@ fn is_missing(e: &io::Error) -> bool {
     e.kind() == ErrorKind::NotFound
 }
 
+/// The kind for an error that says more than `e`. Windows has none for a file that another program does not
+/// share (32), and a backup waits for one.
+pub(crate) fn kind_of(e: &io::Error) -> ErrorKind {
+    let refused = cfg!(windows) && e.raw_os_error() == Some(32);
+    if refused {
+        ErrorKind::PermissionDenied
+    } else {
+        e.kind()
+    }
+}
+
 fn non_regular_err(path: &Path) -> io::Error {
     let why = format!(
         "'{}' is a link or no file at all, and nothing is opened through a link; delete it, or put the file itself there",
