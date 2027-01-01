@@ -1039,15 +1039,27 @@ fn read_file_capped(path: &Path, rel_path: &str, max_bytes: u64) -> io::Result<O
 /// Percent-encodes one URL path segment or fragment identifier per RFC 3986 (leaving unreserved
 /// ASCII `A-Za-z0-9-._~` verbatim and encoding `#`, `%`, `?`, spaces, and non-ASCII bytes),
 /// borrowing `raw` with zero allocation when all bytes are unreserved.
+const fn build_unreserved_table() -> [bool; 256] {
+    let mut t = [false; 256];
+    let mut b = 0usize;
+    while b < 256 {
+        t[b] = (b as u8).is_ascii_alphanumeric() || matches!(b as u8, b'-' | b'.' | b'_' | b'~');
+        b += 1;
+    }
+    t
+}
+
+static UNRESERVED_TABLE: [bool; 256] = build_unreserved_table();
+
 fn percent_encode_component(raw: &str) -> Cow<'_, str> {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let bytes = raw.as_bytes();
-    if bytes.iter().all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~')) {
+    if bytes.iter().all(|&b| UNRESERVED_TABLE[usize::from(b)]) {
         return Cow::Borrowed(raw);
     }
     let mut out = String::with_capacity(raw.len() + 8);
     for &b in bytes {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+        if UNRESERVED_TABLE[usize::from(b)] {
             out.push(char::from(b));
         } else {
             out.push('%');
@@ -2947,29 +2959,28 @@ impl InlineTailIndex {
 
         self.candidates.clear();
         self.last_rparen = last_rparen;
-        self.last_gt = None;
-        self.last_dquote = None;
-        self.last_squote = None;
+        self.last_gt =
+            memchr::memrchr(b'>', &bytes[first_open..last_rparen]).map(|off| first_open + off);
+        self.last_dquote =
+            memchr::memrchr(b'"', &bytes[first_open..last_rparen]).map(|off| first_open + off);
+        self.last_squote =
+            memchr::memrchr(b'\'', &bytes[first_open..last_rparen]).map(|off| first_open + off);
         let mut i = first_open;
         while i < last_rparen {
-            match bytes[i] {
-                b'>' => self.last_gt = Some(i),
-                b'"' => self.last_dquote = Some(i),
-                b'\'' => self.last_squote = Some(i),
-                b']' if bytes.get(i + 1) == Some(&b'(') => {
-                    let mut k = i + 2;
-                    while k < last_rparen && matches!(bytes[k], b' ' | b'\t') {
-                        k += 1;
-                    }
-                    if k < last_rparen
-                        && !matches!(bytes[k], b')' | b'<' | b' ' | b'\t' | 0..=0x1f | 0x7f)
-                    {
-                        if let Ok(k_u32) = u32::try_from(k) {
-                            self.candidates.push(k_u32);
-                        }
+            let Some(off) = memchr::memchr(b']', &bytes[i..last_rparen]) else { break };
+            i += off;
+            if bytes.get(i + 1) == Some(&b'(') {
+                let mut k = i + 2;
+                while k < last_rparen && matches!(bytes[k], b' ' | b'\t') {
+                    k += 1;
+                }
+                if k < last_rparen
+                    && !matches!(bytes[k], b')' | b'<' | b' ' | b'\t' | 0..=0x1f | 0x7f)
+                {
+                    if let Ok(k_u32) = u32::try_from(k) {
+                        self.candidates.push(k_u32);
                     }
                 }
-                _ => {}
             }
             i += 1;
         }
@@ -2979,7 +2990,40 @@ impl InlineTailIndex {
         // linked list per paren depth so total memory stays O(candidates.len()).
         self.bare_dest_end.clear();
         self.bare_dest_end.resize(self.candidates.len(), u32::MAX);
-        if !self.candidates.is_empty() {
+        if self.candidates.len() == 1 {
+            // One candidate (the common case): resolve it with a direct depth scan,
+            // matching the linked-list resolution below for a lone depth-0 candidate.
+            let start = self.candidates[0] as usize;
+            let mut depth = 0i32;
+            let mut pos = start;
+            while pos < bytes.len() {
+                let c = bytes[pos];
+                if matches!(c, b' ' | b'\t' | 0..=0x1f | 0x7f) {
+                    if depth == 0 && matches!(c, b' ' | b'\t') {
+                        if let Ok(end_u32) = u32::try_from(pos) {
+                            self.bare_dest_end[0] = end_u32;
+                        }
+                    }
+                    break;
+                }
+                if c == b'\\' && pos + 1 < bytes.len() && bytes[pos + 1].is_ascii_punctuation() {
+                    pos += 2;
+                    continue;
+                }
+                if c == b'(' {
+                    depth += 1;
+                } else if c == b')' {
+                    if depth == 0 {
+                        if let Ok(end_u32) = u32::try_from(pos) {
+                            self.bare_dest_end[0] = end_u32;
+                        }
+                        break;
+                    }
+                    depth -= 1;
+                }
+                pos += 1;
+            }
+        } else if !self.candidates.is_empty() {
             self.next_at_depth.clear();
             self.next_at_depth.resize(self.candidates.len(), u32::MAX);
             let mut cand_idx = 0usize;
@@ -3870,6 +3914,21 @@ impl<'a> LineCursor<'a> {
     /// Consumes a CommonMark blockquote marker (`>` preceded by at most 3 spaces, followed by an
     /// optional single space column), returning `false` without mutating on mismatch.
     fn consume_blockquote(&mut self) -> bool {
+        // Fast reject: with no pending tab spaces, the marker must be the first byte after at
+        // most three spaces; a tab there falls through to the general path below.
+        if self.pending_spaces == 0 {
+            let bytes = self.line.as_bytes();
+            let mut j = self.byte_idx;
+            let mut spaces = 0usize;
+            while spaces < 3 && bytes.get(j) == Some(&b' ') {
+                j += 1;
+                spaces += 1;
+            }
+            match bytes.get(j) {
+                Some(&b'>' | &b'\t') => {}
+                _ => return false,
+            }
+        }
         let lead = self.leading_cols();
         if lead > 3 {
             return false;
@@ -3898,6 +3957,21 @@ impl<'a> LineCursor<'a> {
         interrupting_paragraph: bool,
         sibling_marker: Option<u8>,
     ) -> Option<(usize, u8)> {
+        // Fast reject like `consume_blockquote`: the marker must be the first byte after at
+        // most three spaces (a tab falls through to the general path).
+        if self.pending_spaces == 0 {
+            let bytes = self.line.as_bytes();
+            let mut j = self.byte_idx;
+            let mut spaces = 0usize;
+            while spaces < 3 && bytes.get(j) == Some(&b' ') {
+                j += 1;
+                spaces += 1;
+            }
+            match bytes.get(j).copied() {
+                Some(b'-' | b'*' | b'+' | b'0'..=b'9' | b'\t') => {}
+                _ => return None,
+            }
+        }
         let lead = self.leading_cols();
         if lead > 3 {
             return None;
@@ -4719,7 +4793,11 @@ fn parse_markdown_blocks(body_md: &str) -> ParsedMarkdown<'_> {
             }
 
             // Thematic breaks (`---`, `***`, `- - -`) take precedence over list markers.
-            if is_horizontal_rule(peek_rest.trim()) {
+            // `is_horizontal_rule` filters all whitespace itself, so only its first
+            // non-whitespace character can decide candidacy.
+            if matches!(peek_rest.trim_start().chars().next(), Some('-' | '*' | '_'))
+                && is_horizontal_rule(&peek_rest)
+            {
                 containers.truncate(open_depth);
                 flush_raw_leaf(&mut active_leaf, &mut raw_blocks, false);
                 line_consumed = true;
@@ -4985,6 +5063,10 @@ fn stream_markdown_docs_with_scratch(
     let (fm_title, fm_description, body_md) = parse_frontmatter(raw);
     let parsed = parse_markdown_blocks(body_md);
     let mut heading_buf = String::new();
+    // Stripped inline text for one heading/paragraph, collapsed in a single
+    // `append_collapsed_ws` pass over the whole text instead of per emitted chunk
+    // (collapsing is a streaming fold, so both forms produce identical output).
+    let mut strip_buf = String::new();
 
     let page_title = if fm_title.is_empty() {
         let mut found = None;
@@ -4992,9 +5074,11 @@ fn stream_markdown_docs_with_scratch(
             if let MdBlock::Heading { level: 1, text } = block {
                 heading_buf.clear();
                 let mut pending_ws = false;
+                strip_buf.clear();
                 strip_inline_markdown_into(text, &parsed.link_defs, scratch, |chunk| {
-                    append_collapsed_ws(&mut heading_buf, &mut pending_ws, chunk);
+                    strip_buf.push_str(chunk);
                 });
+                append_collapsed_ws(&mut heading_buf, &mut pending_ws, &strip_buf);
                 if !heading_buf.is_empty() {
                     found = Some(heading_buf.clone());
                     break;
@@ -5021,9 +5105,11 @@ fn stream_markdown_docs_with_scratch(
             MdBlock::Heading { level, text } => {
                 heading_buf.clear();
                 let mut pending_ws = false;
+                strip_buf.clear();
                 strip_inline_markdown_into(&text, &parsed.link_defs, scratch, |chunk| {
-                    append_collapsed_ws(&mut heading_buf, &mut pending_ws, chunk);
+                    strip_buf.push_str(chunk);
                 });
+                append_collapsed_ws(&mut heading_buf, &mut pending_ws, &strip_buf);
                 if heading_buf.is_empty() {
                     continue;
                 }
@@ -5058,9 +5144,11 @@ fn stream_markdown_docs_with_scratch(
             }
             MdBlock::Paragraph(text) => {
                 current.push_body_sep();
+                strip_buf.clear();
                 strip_inline_markdown_into(&text, &parsed.link_defs, scratch, |chunk| {
-                    append_collapsed_ws(&mut current.body, &mut current.body_pending_ws, chunk);
+                    strip_buf.push_str(chunk);
                 });
+                append_collapsed_ws(&mut current.body, &mut current.body_pending_ws, &strip_buf);
             }
         }
     }
@@ -5553,11 +5641,13 @@ struct MdInlineScratch {
     backtick_runs: Vec<(usize, usize)>,
     next_tick_of_len: FxHashMap<usize, usize>,
     raw_code_spans: FxHashMap<usize, (usize, usize)>,
-    code_spans: FxHashMap<usize, (usize, usize)>,
+    /// `(start, end, after)` sorted by `start` (inserted in scan order).
+    code_spans: Vec<(usize, usize, usize)>,
     tail_index: InlineTailIndex,
     bracket_stack: Vec<BracketFrame>,
     close_bracket: FxHashMap<usize, (usize, bool)>,
-    link_tails: FxHashMap<usize, (usize, usize)>,
+    /// `(open, close, tail_end)` sorted by `open` before passes 2 and 3.
+    link_tails: Vec<(usize, usize, usize)>,
     skip_at: FxHashMap<usize, usize>,
     star_openers: Vec<DelimRun>,
     under_openers: Vec<DelimRun>,
@@ -5565,6 +5655,12 @@ struct MdInlineScratch {
     strip_bits: Vec<u64>,
     prose: String,
     ref_label_buf: String,
+}
+
+/// `(start_or_open, mid, end)` lookup in a vector sorted by its first element.
+#[inline]
+fn sorted_span_get(v: &[(usize, usize, usize)], key: usize) -> Option<(usize, usize)> {
+    v.binary_search_by_key(&key, |e| e.0).ok().map(|idx| (v[idx].1, v[idx].2))
 }
 
 struct DelimRun {
@@ -5757,7 +5853,7 @@ fn strip_inline_markdown_into<F: FnMut(&str)>(
                 }
                 b'`' if has_backtick => {
                     if let Some(&(end, after)) = scratch.raw_code_spans.get(&i) {
-                        scratch.code_spans.insert(i, (end, after));
+                        scratch.code_spans.push((i, end, after));
                         i = after;
                     } else {
                         while i < bytes.len() && bytes[i] == b'`' {
@@ -5781,7 +5877,7 @@ fn strip_inline_markdown_into<F: FnMut(&str)>(
                             if let Some(tail_end) =
                                 parse_inline_link_tail(bytes, i + 1, &scratch.tail_index)
                             {
-                                scratch.link_tails.insert(frame.open, (i, tail_end));
+                                scratch.link_tails.push((frame.open, i, tail_end));
                                 i = tail_end;
                                 continue;
                             }
@@ -5792,14 +5888,23 @@ fn strip_inline_markdown_into<F: FnMut(&str)>(
                 _ => {
                     i += 1;
                     if !has_backtick && !has_backslash {
-                        i = memchr::memchr2(b'[', b']', &bytes[i..])
-                            .map_or(bytes.len(), |off| i + off);
+                        // A `]` with no open bracket changes nothing, so it need not stop the jump.
+                        i = if scratch.bracket_stack.is_empty() {
+                            memchr::memchr(b'[', &bytes[i..])
+                        } else {
+                            memchr::memchr2(b'[', b']', &bytes[i..])
+                        }
+                        .map_or(bytes.len(), |off| i + off);
                     } else if !has_bracket {
                         i = memchr::memchr2(b'\\', b'`', &bytes[i..])
                             .map_or(bytes.len(), |off| i + off);
                     } else {
-                        let first_off = memchr::memchr2(b'\\', b'`', &bytes[i..]);
-                        let second_off = memchr::memchr2(b'[', b']', &bytes[i..]);
+                        let first_off = memchr::memchr3(b'\\', b'`', b'[', &bytes[i..]);
+                        let second_off = if scratch.bracket_stack.is_empty() {
+                            None
+                        } else {
+                            memchr::memchr(b']', &bytes[i..])
+                        };
                         i += match (first_off, second_off) {
                             (Some(left_off), Some(right_off)) => left_off.min(right_off),
                             (Some(only_off), None) | (None, Some(only_off)) => only_off,
@@ -5810,11 +5915,18 @@ fn strip_inline_markdown_into<F: FnMut(&str)>(
             }
         }
 
+        scratch.link_tails.sort_unstable_by_key(|e| e.0);
+
         // Resolve defined reference links (`[text][ref]`, `[label][]`, shortcut `[label]`) once
         // for brackets that did not already parse as a valid inline `[text](...)` link.
+        // The sorted inline-tail prefix stays searchable while ref tails append after it.
         if need_refs {
+            let inline_tail_count = scratch.link_tails.len();
             for (&open, &(close, has_inner)) in &scratch.close_bracket {
-                if scratch.link_tails.contains_key(&open) {
+                if scratch.link_tails[..inline_tail_count]
+                    .binary_search_by_key(&open, |e| e.0)
+                    .is_ok()
+                {
                     continue;
                 }
                 let next = close + 1;
@@ -5828,7 +5940,7 @@ fn strip_inline_markdown_into<F: FnMut(&str)>(
                                     &mut scratch.ref_label_buf,
                                 )
                             {
-                                scratch.link_tails.insert(open, (close, end + 1));
+                                scratch.link_tails.push((open, close, end + 1));
                             }
                         } else if !ref_has_inner
                             && matches_defined_ref_label_buf(
@@ -5837,7 +5949,7 @@ fn strip_inline_markdown_into<F: FnMut(&str)>(
                                 &mut scratch.ref_label_buf,
                             )
                         {
-                            scratch.link_tails.insert(open, (close, end + 1));
+                            scratch.link_tails.push((open, close, end + 1));
                         }
                         continue;
                     }
@@ -5849,9 +5961,10 @@ fn strip_inline_markdown_into<F: FnMut(&str)>(
                         &mut scratch.ref_label_buf,
                     )
                 {
-                    scratch.link_tails.insert(open, (close, close + 1));
+                    scratch.link_tails.push((open, close, close + 1));
                 }
             }
+            scratch.link_tails.sort_unstable_by_key(|e| e.0);
         }
     }
 
@@ -5886,7 +5999,7 @@ fn strip_inline_markdown_into<F: FnMut(&str)>(
                     i += 2;
                 }
                 b'`' if has_code_spans => {
-                    if let Some(&(_, after)) = scratch.code_spans.get(&i) {
+                    if let Some((_, after)) = sorted_span_get(&scratch.code_spans, i) {
                         i = after;
                     } else {
                         while i < bytes.len() && bytes[i] == b'`' {
@@ -5895,7 +6008,7 @@ fn strip_inline_markdown_into<F: FnMut(&str)>(
                     }
                 }
                 b'!' if has_link_tails && bytes.get(i + 1) == Some(&b'[') => {
-                    if let Some(&(close, after)) = scratch.link_tails.get(&(i + 1)) {
+                    if let Some((close, after)) = sorted_span_get(&scratch.link_tails, i + 1) {
                         scratch.skip_at.insert(close, after);
                         i += 2;
                     } else {
@@ -5903,7 +6016,7 @@ fn strip_inline_markdown_into<F: FnMut(&str)>(
                     }
                 }
                 b'[' if has_link_tails => {
-                    if let Some(&(close, after)) = scratch.link_tails.get(&i) {
+                    if let Some((close, after)) = sorted_span_get(&scratch.link_tails, i) {
                         scratch.skip_at.insert(close, after);
                     }
                     i += 1;
@@ -5996,9 +6109,25 @@ fn strip_inline_markdown_into<F: FnMut(&str)>(
                             (None, None) => bytes.len() - i,
                         };
                     } else {
-                        while i < bytes.len() && !PASS2_SPECIAL[usize::from(bytes[i])] {
-                            i += 1;
+                        // Jump to the next byte any arm above can act on, per active feature.
+                        let mut next_off = bytes.len() - i;
+                        let first_off = if has_code_spans {
+                            memchr::memchr2(b'\\', b'`', &bytes[i..])
+                        } else {
+                            memchr::memchr(b'\\', &bytes[i..])
+                        };
+                        if let Some(off) = first_off {
+                            next_off = next_off.min(off);
                         }
+                        if has_link_tails {
+                            if let Some(off) = memchr::memchr3(b'[', b']', b'!', &bytes[i..]) {
+                                next_off = next_off.min(off);
+                            }
+                        }
+                        if let Some(off) = memchr::memchr3(b'*', b'_', b'~', &bytes[i..]) {
+                            next_off = next_off.min(off);
+                        }
+                        i += next_off;
                     }
                 }
             }
@@ -6051,9 +6180,29 @@ fn strip_inline_markdown_into<F: FnMut(&str)>(
         if !PASS2_SPECIAL[usize::from(b)] {
             i += 1;
             if has_code_spans || has_link_tails {
-                while i < bytes.len() && !PASS2_SPECIAL[usize::from(bytes[i])] {
-                    i += 1;
+                // Jump to the next byte an arm below can act on, per active feature:
+                // escapes always; backticks with code spans; links with link tails;
+                // delimiters only when some were stripped.
+                let mut next_off = bytes.len() - i;
+                let first_off = if has_code_spans {
+                    memchr::memchr2(b'\\', b'`', &bytes[i..])
+                } else {
+                    memchr::memchr(b'\\', &bytes[i..])
+                };
+                if let Some(off) = first_off {
+                    next_off = next_off.min(off);
                 }
+                if has_link_tails {
+                    if let Some(off) = memchr::memchr3(b'[', b']', b'!', &bytes[i..]) {
+                        next_off = next_off.min(off);
+                    }
+                }
+                if any_stripped {
+                    if let Some(off) = memchr::memchr3(b'*', b'_', b'~', &bytes[i..]) {
+                        next_off = next_off.min(off);
+                    }
+                }
+                i += next_off;
             } else if any_stripped {
                 // Only backslash escapes and stripped delimiters need processing here.
                 let delim_off = memchr::memchr3(b'*', b'_', b'~', &bytes[i..]);
@@ -6096,7 +6245,7 @@ fn strip_inline_markdown_into<F: FnMut(&str)>(
                 run_start = i;
             }
             b'`' if has_code_spans => {
-                if let Some(&(end, after)) = scratch.code_spans.get(&i) {
+                if let Some((end, after)) = sorted_span_get(&scratch.code_spans, i) {
                     let mut ticks = 1usize;
                     while i + ticks < bytes.len() && bytes[i + ticks] == b'`' {
                         ticks += 1;
@@ -6113,7 +6262,7 @@ fn strip_inline_markdown_into<F: FnMut(&str)>(
                 }
             }
             b'!' if has_link_tails && bytes.get(i + 1) == Some(&b'[') => {
-                if let Some(&(close, after)) = scratch.link_tails.get(&(i + 1)) {
+                if let Some((close, after)) = sorted_span_get(&scratch.link_tails, i + 1) {
                     flush_run!(i);
                     scratch.skip_at.insert(close, after);
                     i += 2;
@@ -6123,7 +6272,7 @@ fn strip_inline_markdown_into<F: FnMut(&str)>(
                 }
             }
             b'[' if has_link_tails => {
-                if let Some(&(close, after)) = scratch.link_tails.get(&i) {
+                if let Some((close, after)) = sorted_span_get(&scratch.link_tails, i) {
                     flush_run!(i);
                     scratch.skip_at.insert(close, after);
                     i += 1;
@@ -6155,9 +6304,16 @@ fn github_slug_into(heading: &str, slug: &mut String) {
     if heading.is_ascii() {
         // `trim_ascii` keeps `\x0b`, which Unicode `trim` (and the slug loop below) treats as
         // whitespace; trim the full ASCII whitespace set so edge VT cannot become a `-`.
-        let trimmed =
-            heading.trim_matches(|c| matches!(c, ' ' | '\t' | '\n' | '\x0b' | '\x0c' | '\r'));
-        for &b in trimmed.as_bytes() {
+        let bytes = heading.as_bytes();
+        let mut start = 0usize;
+        let mut end = bytes.len();
+        while start < end && is_ascii_char_ws(bytes[start]) {
+            start += 1;
+        }
+        while end > start && is_ascii_char_ws(bytes[end - 1]) {
+            end -= 1;
+        }
+        for &b in &bytes[start..end] {
             match b {
                 b'A'..=b'Z' => slug.push(char::from(b.to_ascii_lowercase())),
                 b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' => slug.push(char::from(b)),
@@ -6205,9 +6361,8 @@ struct SlugAllocator {
 
 impl SlugAllocator {
     fn allocate(&mut self, base: &str) -> String {
-        if !self.used.contains(base) {
-            let owned = base.to_owned();
-            self.used.insert(owned.clone());
+        let owned = base.to_owned();
+        if self.used.insert(owned.clone()) {
             return owned;
         }
         let counter = match self.next_suffix.get_mut(base) {

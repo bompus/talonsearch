@@ -377,6 +377,19 @@ const WINDOWS_1252: [char; 32] = [
 
 /// The sign for what follows `&`, and how long its name is.
 fn named(text: &str) -> Option<(Sign, usize)> {
+    // The common references with a semicolon, spelled so the table search below is unchanged.
+    for (prefix, sign) in [
+        ("amp;", Sign::One('&')),
+        ("lt;", Sign::One('<')),
+        ("gt;", Sign::One('>')),
+        ("quot;", Sign::One('"')),
+        ("apos;", Sign::One('\'')),
+        ("nbsp;", Sign::One('\u{a0}')),
+    ] {
+        if text.starts_with(prefix) {
+            return Some((sign, prefix.len()));
+        }
+    }
     let is_name = |b: &u8| b.is_ascii_alphanumeric();
     let len = text.bytes().take(LONGEST_NAME + 1).take_while(is_name).count();
     let sign = |value: &'static str| {
