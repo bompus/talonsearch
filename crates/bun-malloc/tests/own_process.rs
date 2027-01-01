@@ -11,6 +11,7 @@ use std::thread;
 
 use bun_malloc::*;
 use process::in_own_process;
+use process::resident::is_resident;
 
 const KIB: usize = 1024;
 const MIB: usize = 1024 * KIB;
@@ -60,15 +61,21 @@ fn page_size() -> usize {
     unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize }
 }
 
-fn is_resident(address: usize) -> bool {
-    let (page, mut state) = (at(address & !(page_size() - 1)), 0);
-    // SAFETY: the range is one page.
-    if unsafe { libc::mincore(page, 1, &raw mut state) } != 0 {
-        // With domains, free memory is unmapped.
-        let error = std::io::Error::last_os_error().raw_os_error();
-        assert_eq!(error, cfg!(bun_hardened_malloc).then_some(libc::ENOMEM));
+#[test]
+fn a_page_that_was_only_read_is_not_resident() {
+    let (size, access) = (page_size(), libc::PROT_READ | libc::PROT_WRITE);
+    let flags = libc::MAP_PRIVATE | libc::MAP_ANON;
+    // SAFETY: the mapping is new, and only this test uses it.
+    unsafe {
+        let page = libc::mmap(at(0), size, access, flags, -1, 0).cast::<u8>();
+        assert!(!is_resident(page.addr()));
+        assert_eq!(page.read_volatile(), 0);
+        assert!(!is_resident(page.addr()));
+        page.write_volatile(1);
+        assert!(is_resident(page.addr()));
+        libc::madvise(page.cast(), size, libc::MADV_DONTNEED);
+        assert!(!is_resident(page.addr()));
     }
-    state & 1 != 0
 }
 
 fn count_resident(blocks: &[usize]) -> usize {

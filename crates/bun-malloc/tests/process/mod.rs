@@ -4,6 +4,9 @@
     reason = "bun_core depends on this crate"
 )]
 
+#[cfg(target_os = "linux")]
+pub(crate) mod resident;
+
 use std::thread;
 
 pub(crate) fn in_own_process(body: impl FnOnce()) {

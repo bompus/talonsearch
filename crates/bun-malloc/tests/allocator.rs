@@ -1075,15 +1075,7 @@ mod system {
 
     #[cfg(target_os = "linux")]
     fn count_resident(blocks: &[*mut c_void]) -> usize {
-        let is_resident = |p: &&*mut c_void| {
-            let mut state = 0;
-            // SAFETY: the range is one page.
-            unsafe {
-                let page = p.map_addr(|it| it & !(libc::sysconf(libc::_SC_PAGESIZE) as usize - 1));
-                libc::mincore(page, 1, &raw mut state) == 0 && state & 1 != 0
-            }
-        };
-        blocks.iter().filter(is_resident).count()
+        blocks.iter().filter(|it| process::resident::is_resident(it.addr())).count()
     }
 
     /// Fills slabs and frees all but one block of each.

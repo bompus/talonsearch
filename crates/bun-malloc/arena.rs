@@ -1779,11 +1779,7 @@ mod tests {
     #[test]
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn a_purge_gives_back_records_and_bitmaps() {
-        let is_resident = |address: usize| {
-            let (page, mut state) = (core::ptr::without_provenance_mut(address & !4095), 0);
-            // SAFETY: the range is one page.
-            unsafe { libc::mincore(page, 1, &raw mut state) == 0 && state & 1 != 0 }
-        };
+        use crate::resident::is_resident;
         let heap = crate::mi_heap_new().unwrap();
         let blocks = (0..8000).map(|_| crate::mi_heap_malloc(heap, 16_000).addr());
         let pages = blocks.map(|it| Page::containing(it).unwrap());

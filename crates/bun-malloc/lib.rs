@@ -52,6 +52,9 @@ pub mod patient;
 mod profile;
 #[forbid(unsafe_code)]
 mod report;
+#[cfg(all(test, target_os = "linux"))]
+#[path = "tests/process/resident.rs"]
+mod resident;
 #[forbid(unsafe_code)]
 mod run;
 #[forbid(unsafe_code)]
