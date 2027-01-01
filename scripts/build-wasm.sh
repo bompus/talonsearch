@@ -2,9 +2,10 @@
 # Builds the browser engines into the TypeScript package, which loads the one that a page needs:
 #
 #   dist/talonsearch-en.wasm           documents that the page adds; English, or words as they are
-#   dist/talonsearch.wasm              the same with the word endings of all 28 languages
+#   dist/talonsearch.wasm              the same for every language: the word endings of all 28, and searches
+#                                      inside Chinese, Japanese and Korean text
 #   dist/talonsearch-bundle-en.wasm    a ready-made `.tsb` file; English, or words as they are
-#   dist/talonsearch-bundle.wasm       the same with the word endings of all 28 languages
+#   dist/talonsearch-bundle.wasm       the same for every language
 #
 # A page downloads the engine before its first search, so each is built for a small download.
 # Needs Bun and `rustup target add wasm32-unknown-unknown`.
@@ -40,11 +41,11 @@ build() {
 jobs=()
 build talonsearch-en memory &
 jobs+=($!)
-build talonsearch memory,all-stemmers &
+build talonsearch memory,all-stemmers,cjk &
 jobs+=($!)
 build talonsearch-bundle-en bundles &
 jobs+=($!)
-build talonsearch-bundle bundles,all-stemmers &
+build talonsearch-bundle bundles,all-stemmers,cjk &
 jobs+=($!)
 failed=0
 for job in "${jobs[@]}"; do

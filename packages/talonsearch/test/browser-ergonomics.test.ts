@@ -23,6 +23,7 @@ interface BrowserOpenOpts {
   workerUrl?: string | URL;
   wasmModule?: WebAssembly.Module;
   worker?: boolean;
+  cjk?: boolean;
 }
 
 interface BrowserIndexLike {
@@ -208,6 +209,9 @@ describe("browser open option validation", () => {
     await expect(
       TalonBrowserIndex.createEmpty({ worker: "no" as unknown as boolean }),
     ).rejects.toThrow("createEmpty: `worker` must be a boolean");
+    await expect(
+      TalonBrowserIndex.createEmpty({ cjk: "ja" as unknown as boolean }),
+    ).rejects.toThrow("createEmpty: `cjk` must be a boolean");
     await expect(TalonBrowserIndex.createEmpty({ wasmUrl: "" })).rejects.toThrow(
       "createEmpty: `wasmUrl` must be a non-empty string or URL",
     );

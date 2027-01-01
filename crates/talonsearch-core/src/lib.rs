@@ -1628,6 +1628,9 @@ impl TalonEngine {
 const HAS_SEGMENTS: bool = cfg!(any(not(target_family = "wasm"), feature = "web-bundles"));
 /// The same for documents in memory.
 const HAS_MEMORY: bool = cfg!(any(not(target_family = "wasm"), feature = "web-memory"));
+/// Whether Chinese, Japanese and Korean text is split into pairs of characters. Where it is not, each run of
+/// it is one word.
+pub(crate) const HAS_CJK: bool = cfg!(any(not(target_family = "wasm"), feature = "web-cjk"));
 
 impl EngineSnapshot {
     #[inline]

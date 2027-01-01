@@ -12,13 +12,16 @@ authors.workspace = true
 workspace = true
 
 [features]
-default = ["all-stemmers", "web-memory", "web-bundles"]
+default = ["all-stemmers", "web-memory", "web-bundles", "web-cjk"]
 # Includes all 28 Snowball stemmers; disabling keeps only English and `none` for smaller WASM builds.
 all-stemmers = []
 # What an index in a web page is made of: documents added there, a bundle made before, or one of the
 # two. Without one of them, a page downloads less. Other targets always have both.
 web-memory = []
 web-bundles = []
+# Splits Chinese, Japanese and Korean text into pairs of characters. Without it, a page downloads less and
+# takes each run of it as one word. Other targets always split it.
+web-cjk = []
 
 [dependencies]
 arc-swap.workspace = true

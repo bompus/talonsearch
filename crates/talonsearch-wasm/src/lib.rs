@@ -54,6 +54,13 @@ thread_local! {
     static CHANGED: RefCell<Option<Changed>> = const { RefCell::new(None) };
 }
 
+/// There only in an engine that searches inside Chinese, Japanese and Korean text. It does nothing: the page
+/// looks for it before it starts the engine.
+#[cfg(all(target_family = "wasm", feature = "cjk"))]
+#[no_mangle]
+#[expect(unsafe_code, reason = "a function for the page")]
+pub extern "C" fn splits_cjk() {}
+
 #[cfg_attr(target_family = "wasm", no_mangle)]
 #[cfg_attr(target_family = "wasm", expect(unsafe_code, reason = "a function for the page"))]
 pub extern "C" fn room(bytes: usize) -> *mut u8 {

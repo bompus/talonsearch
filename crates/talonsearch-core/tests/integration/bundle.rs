@@ -359,6 +359,40 @@ fn bundle_toc_json(bundle_bytes: &[u8]) -> Value {
     serde_json::from_slice(&bundle_bytes[24..24 + toc_len]).unwrap()
 }
 
+/// A page reads `cjk` before it loads an engine: one without these languages is smaller, and refuses the bundle.
+#[test]
+fn a_bundle_says_whether_it_has_chinese_japanese_or_korean_words() {
+    let other = "Ὅμηρος მთავრული ﬁn 𝒜 ﾞ ・ 😀 ɐ";
+    for (title, body, cjk) in [
+        ("Enamel mug", other, false),
+        ("Enamel mug", "東京タワー", true),
+        ("서울특별시", other, true),
+        ("v2ｶﾞ", other, true),
+    ] {
+        let dir = TempDir::of("bundle", "says_cjk", true);
+        let eng = TalonEngine::create_empty(&dir.0.join("src"), IndexSchema::default()).unwrap();
+        let docs = json!([{"id": 1, "title": title, "body": body}]).to_string();
+        eng.upsert_batch_live(eng.mapper().parse_docs(docs.as_bytes()).unwrap()).unwrap();
+        // Made from the documents, and then from the files of the index as they are.
+        for compacted in [false, true] {
+            if compacted {
+                eng.compact(1).unwrap();
+            }
+            let mut bytes = Vec::new();
+            eng.write_bundle(&mut bytes).unwrap();
+            assert_eq!(bundle_toc_json(&bytes)["cjk"], json!(cjk), "{title} {body} {compacted}");
+            TalonEngine::from_bundle(bytes).unwrap();
+        }
+    }
+
+    let dir = TempDir::of("bundle", "synonyms_cjk", true);
+    let schema = serde_json::from_value(json!({ "synonyms": [["tokyo", "東京"]] })).unwrap();
+    let eng = TalonEngine::create_empty(&dir.0.join("src"), schema).unwrap();
+    let mut bytes = Vec::new();
+    eng.write_bundle(&mut bytes).unwrap();
+    assert_eq!(bundle_toc_json(&bytes)["cjk"], json!(true));
+}
+
 fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
 }

@@ -29,24 +29,27 @@ pub(crate) const WORD_RULES: u32 = 13;
 /// Excludes punctuation and combining marks inside those Unicode blocks (such as `U+3099`/`U+309A`
 /// combining voiced marks, `U+30A0` double hyphen, and `U+30FB` katakana middle dot `・`) so marks
 /// stay attached to their base character and middle dots split words.
+///
+/// Always `false` in a browser engine without `web-cjk`.
 #[inline]
 pub const fn is_cjk(c: char) -> bool {
-    matches!(
-        c,
-        '\u{1100}'..='\u{115F}' // Hangul Choseong Jamo (starts an NFD Hangul syllable)
-            | '\u{3005}'..='\u{3007}' // 々, 〆, 〇
-            | '\u{3041}'..='\u{3096}' // Hiragana letters
-            | '\u{309D}'..='\u{309F}' // Hiragana iteration marks & digraph
-            | '\u{30A1}'..='\u{30FA}' // Katakana letters
-            | '\u{30FC}'..='\u{30FF}' // Katakana prolonged sound mark ー & iteration marks
-            | '\u{31F0}'..='\u{31FF}' // Katakana Phonetic Extensions
-            | '\u{3400}'..='\u{4DBF}' // CJK Unified Ideographs Extension A
-            | '\u{4E00}'..='\u{9FFF}' // CJK Unified Ideographs
-            | '\u{AC00}'..='\u{D7AF}' // Hangul Syllables
-            | '\u{F900}'..='\u{FAFF}' // CJK Compatibility Ideographs
-            | '\u{FF66}'..='\u{FF9D}' // Halfwidth Katakana letters & prolonged sound mark (excludes ﾞ/ﾟ)
-            | '\u{20000}'..='\u{3FFFF}' // CJK Unified Ideographs Extensions B–I
-    )
+    crate::HAS_CJK
+        && matches!(
+            c,
+            '\u{1100}'..='\u{115F}' // Hangul Choseong Jamo (starts an NFD Hangul syllable)
+                | '\u{3005}'..='\u{3007}' // 々, 〆, 〇
+                | '\u{3041}'..='\u{3096}' // Hiragana letters
+                | '\u{309D}'..='\u{309F}' // Hiragana iteration marks & digraph
+                | '\u{30A1}'..='\u{30FA}' // Katakana letters
+                | '\u{30FC}'..='\u{30FF}' // Katakana prolonged sound mark ー & iteration marks
+                | '\u{31F0}'..='\u{31FF}' // Katakana Phonetic Extensions
+                | '\u{3400}'..='\u{4DBF}' // CJK Unified Ideographs Extension A
+                | '\u{4E00}'..='\u{9FFF}' // CJK Unified Ideographs
+                | '\u{AC00}'..='\u{D7AF}' // Hangul Syllables
+                | '\u{F900}'..='\u{FAFF}' // CJK Compatibility Ideographs
+                | '\u{FF66}'..='\u{FF9D}' // Halfwidth Katakana letters & prolonged sound mark (excludes ﾞ/ﾟ)
+                | '\u{20000}'..='\u{3FFFF}' // CJK Unified Ideographs Extensions B–I
+        )
 }
 
 #[inline]

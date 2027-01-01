@@ -18,6 +18,7 @@ export type Question =
       schema: string | undefined;
       wasmUrl?: string;
       wasmModule?: WebAssembly.Module;
+      cjk?: boolean;
     }
   | { op: "open_bundle"; bytes: ArrayBuffer }
   /** A command that changes nothing. */
@@ -70,8 +71,11 @@ const BUNDLE_MAGIC = "TSBUNDLE";
 const BUNDLE_HEADER_BYTES = 24;
 const MAX_BUNDLE_TOC_BYTES = 16 * 1024 * 1024;
 
-/** Reads the bundle's JSON TOC header before loading WASM so English/`none` bundles pick `talonsearch-en.wasm`. */
-function bundleNeedsAllStemmers(bytes: Uint8Array): boolean {
+/**
+ * Reads the bundle's JSON TOC header before loading WASM, so that one in English or `none` without Chinese,
+ * Japanese or Korean words takes `talonsearch-bundle-en.wasm`.
+ */
+function bundleNeedsFull(bytes: Uint8Array): boolean {
   if (bytes.byteLength < BUNDLE_HEADER_BYTES) {
     return false;
   }
@@ -88,16 +92,16 @@ function bundleNeedsAllStemmers(bytes: Uint8Array): boolean {
   try {
     const toc = JSON.parse(
       decoder.decode(bytes.subarray(BUNDLE_HEADER_BYTES, BUNDLE_HEADER_BYTES + tocLen)),
-    ) as { schema?: { language?: unknown } };
+    ) as { schema?: { language?: unknown }; cjk?: unknown };
     const lang = toc.schema?.language;
-    return typeof lang === "string" && lang !== "english" && lang !== "none";
+    return toc.cjk !== false || (typeof lang === "string" && lang !== "english" && lang !== "none");
   } catch {
     return false;
   }
 }
 class Index {
   #module: WebAssembly.Module;
-  #allStemmers: boolean;
+  #full: boolean;
   readonly #customModule: boolean;
   readonly #name: string | undefined;
   readonly #readOnly: boolean;
@@ -118,14 +122,14 @@ class Index {
 
   constructor(
     module: WebAssembly.Module,
-    allStemmers: boolean,
+    full: boolean,
     customModule: boolean,
     name: string | undefined,
     schema: string,
     readOnly = false,
   ) {
     this.#module = module;
-    this.#allStemmers = allStemmers;
+    this.#full = full;
     this.#customModule = customModule;
     this.#name = name;
     this.#readOnly = readOnly;
@@ -137,17 +141,16 @@ class Index {
     schema: string | undefined,
     wasmUrl?: string,
     wasmModule?: WebAssembly.Module,
+    cjk = false,
   ): Promise<Index> {
     const customModule = wasmModule !== undefined || wasmUrl !== undefined;
-    const allStemmers = customModule || needsAllStemmers(schema);
-    const module = await resolveWasmModule({ allStemmers, wasmUrl, wasmModule }).catch(
-      (e: unknown) => {
-        throw failure("engine_stopped", `the search engine did not start: ${String(e)}`, e);
-      },
-    );
-    const index = new Index(module, allStemmers, customModule, name, schema ?? "");
+    const full = customModule || cjk || needsAllStemmers(schema);
+    const module = await resolveWasmModule({ full, wasmUrl, wasmModule }).catch((e: unknown) => {
+      throw failure("engine_stopped", `the search engine did not start: ${String(e)}`, e);
+    });
+    const index = new Index(module, full, customModule, name, schema ?? "");
     // Before anything is kept, as it checks the schema.
-    index.#engine = startEngine(module, index.#schema);
+    index.#engine = startEngine(module, index.#schema, cjk);
     if (name !== undefined) {
       await index.#openKept(name, schema);
     }
@@ -156,21 +159,21 @@ class Index {
 
   static async openBundle(buffer: ArrayBuffer): Promise<Index> {
     const bytes = new Uint8Array(buffer);
-    const allStemmers = bundleNeedsAllStemmers(bytes);
-    const module = await loadEngine("bundle", allStemmers).catch((e: unknown) => {
+    const full = bundleNeedsFull(bytes);
+    const module = await loadEngine("bundle", full).catch((e: unknown) => {
       throw failure("engine_stopped", `the search engine did not start: ${String(e)}`, e);
     });
-    const index = new Index(module, allStemmers, false, undefined, "", true);
+    const index = new Index(module, full, false, undefined, "", true);
     index.#engine = WasmEngine.fromBundle(module, bytes);
     return index;
   }
 
   async #ensureModuleForSchema(schema: string): Promise<void> {
-    if (!this.#customModule && !this.#allStemmers && needsAllStemmers(schema)) {
+    if (!this.#customModule && !this.#full && needsAllStemmers(schema)) {
       this.#module = await loadEngine("documents", true).catch((e: unknown) => {
         throw failure("engine_stopped", `the search engine did not start: ${String(e)}`, e);
       });
-      this.#allStemmers = true;
+      this.#full = true;
     }
   }
 
@@ -756,7 +759,7 @@ let opened: Promise<Index> | undefined;
 
 async function answer(asked: Asked): Promise<unknown> {
   if (asked.op === "open") {
-    opened = Index.open(asked.name, asked.schema, asked.wasmUrl, asked.wasmModule);
+    opened = Index.open(asked.name, asked.schema, asked.wasmUrl, asked.wasmModule, asked.cjk);
     await opened;
     return undefined;
   }

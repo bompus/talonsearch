@@ -1136,6 +1136,15 @@ impl TermDict {
         chunk as u32 * self.chunk_terms + self.get_chunk(chunk).terms.lower_bound(key)
     }
 
+    /// Whether a term is made of Chinese, Japanese or Korean characters.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn has_cjk(&self) -> bool {
+        let mut cache = TermStringCache::default();
+        // None of these characters comes before this one.
+        (self.lower_bound("\u{1100}".as_bytes())..self.lower_bound(&[0xff]))
+            .any(|tid| self.get_term_cached(tid, &mut cache).starts_with(crate::analyzer::is_cjk))
+    }
+
     /// The chunk that holds a term, and where in it.
     #[inline]
     fn chunk_of(&self, tid: u32) -> (&DictChunk, usize) {

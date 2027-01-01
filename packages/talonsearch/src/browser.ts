@@ -65,9 +65,14 @@ export interface BrowserOpenOptions {
   wasmModule?: WebAssembly.Module;
   /** Run the index in a web worker (`true`, default) or directly on the main thread (`false`, `createEmpty` only). */
   worker?: boolean;
+  /**
+   * Search inside Chinese, Japanese and Korean text, with a larger engine. Without it, each run of such
+   * characters is one word. An index in another language than English or `"none"` always does.
+   */
+  cjk?: boolean;
 }
 
-const OPEN_OPTIONS = ["schema", "wasmUrl", "workerUrl", "wasmModule", "worker"];
+const OPEN_OPTIONS = ["schema", "wasmUrl", "workerUrl", "wasmModule", "worker", "cjk"];
 const FEW = 1000;
 const encoder = new TextEncoder();
 
@@ -169,8 +174,10 @@ function checkBrowserOpenOptions(
   if (!opts) {
     return;
   }
-  if (opts.worker !== undefined && typeof opts.worker !== "boolean") {
-    throw new TypeError(`${call}: \`worker\` must be a boolean`);
+  for (const option of ["worker", "cjk"] as const) {
+    if (opts[option] !== undefined && typeof opts[option] !== "boolean") {
+      throw new TypeError(`${call}: \`${option}\` must be a boolean`);
+    }
   }
   if (call === "openOrCreate" && opts.worker === false) {
     throw new TypeError(
@@ -296,19 +303,18 @@ class DirectBackend implements IndexBackend {
     schema: string | undefined,
     wasmUrl: string | undefined,
     wasmModule: WebAssembly.Module | undefined,
+    cjk: boolean,
   ): Promise<DirectBackend> {
     const customModule = wasmModule !== undefined || wasmUrl !== undefined;
-    const allStemmers = customModule || needsAllStemmers(schema);
-    const module = await resolveWasmModule({ allStemmers, wasmUrl, wasmModule }).catch(
-      (e: unknown) => {
-        throw withCode(
-          new Error(`the search engine did not start: ${String(e)}`, { cause: e }),
-          "engine_stopped",
-        );
-      },
-    );
+    const full = customModule || cjk || needsAllStemmers(schema);
+    const module = await resolveWasmModule({ full, wasmUrl, wasmModule }).catch((e: unknown) => {
+      throw withCode(
+        new Error(`the search engine did not start: ${String(e)}`, { cause: e }),
+        "engine_stopped",
+      );
+    });
     const schemaText = schema ?? "";
-    const engine = startEngine(module, schemaText);
+    const engine = startEngine(module, schemaText, cjk);
     return new DirectBackend(module, schemaText, engine);
   }
 
@@ -612,7 +618,7 @@ export class TalonBrowserIndex<
     const useWorker = opts?.worker !== false;
     const backend: IndexBackend = useWorker
       ? new IndexWorker(opts?.workerUrl)
-      : await DirectBackend.open(schemaJson, resolvedWasmUrl, opts.wasmModule);
+      : await DirectBackend.open(schemaJson, resolvedWasmUrl, opts.wasmModule, opts.cjk === true);
     try {
       if (useWorker) {
         await backend.ask({
@@ -621,6 +627,7 @@ export class TalonBrowserIndex<
           schema: schemaJson,
           wasmUrl: resolvedWasmUrl,
           wasmModule: opts?.wasmModule,
+          cjk: opts?.cjk,
         });
       }
       const { fields } = (await stats(backend)).schema;

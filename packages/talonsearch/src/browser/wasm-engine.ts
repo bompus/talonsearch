@@ -49,10 +49,13 @@ export async function compileWasm(url: URL | string): Promise<WebAssembly.Module
   }
 }
 
-/** Loads the smallest engine for the work: one for documents that the page adds, or one for a `.tsb` bundle. */
+/**
+ * Loads the smallest engine for the work: one for documents that the page adds, or one for a `.tsb` bundle.
+ * `full` takes the one for every language, with Chinese, Japanese and Korean.
+ */
 export async function loadEngine(
   reads: "documents" | "bundle",
-  allStemmers: boolean,
+  full: boolean,
 ): Promise<WebAssembly.Module> {
   // Keep each `new URL(..., import.meta.url)` literal, so that bundlers emit all four `.wasm` files.
   const [fullUrl, enUrl] =
@@ -65,19 +68,19 @@ export async function loadEngine(
           new URL("../talonsearch.wasm", import.meta.url),
           new URL("../talonsearch-en.wasm", import.meta.url),
         ];
-  if (allStemmers) {
+  if (full) {
     return compileWasm(fullUrl);
   }
   try {
     return await compileWasm(enUrl);
   } catch {
-    // Fall back to the one with all languages if the host serves only that.
+    // Fall back to the one for every language if the host serves only that.
     return compileWasm(fullUrl);
   }
 }
 
 export async function resolveWasmModule(opts: {
-  allStemmers: boolean;
+  full: boolean;
   wasmUrl?: string;
   wasmModule?: WebAssembly.Module;
 }): Promise<WebAssembly.Module> {
@@ -87,11 +90,22 @@ export async function resolveWasmModule(opts: {
   if (opts.wasmUrl !== undefined) {
     return compileWasm(opts.wasmUrl);
   }
-  return loadEngine("documents", opts.allStemmers);
+  return loadEngine("documents", opts.full);
 }
 
-/** Instantiates a `WasmEngine`, wrapping non-engine startup failures with `code: "engine_stopped"`. */
-export function startEngine(module: WebAssembly.Module, schema: string): WasmEngine {
+/**
+ * Instantiates a `WasmEngine`, wrapping non-engine startup failures with `code: "engine_stopped"`. With `cjk`,
+ * the engine has to search inside Chinese, Japanese and Korean text, which one from `wasmUrl` may not do.
+ */
+export function startEngine(module: WebAssembly.Module, schema: string, cjk: boolean): WasmEngine {
+  if (cjk && !WebAssembly.Module.exports(module).some(({ name }) => name === "splits_cjk")) {
+    throw Object.assign(
+      new Error(
+        "`cjk` needs an engine that searches Chinese, Japanese and Korean text, and the one given cannot; take talonsearch.wasm",
+      ),
+      { code: "invalid_request" },
+    );
+  }
   try {
     return new WasmEngine(module, schema);
   } catch (e) {

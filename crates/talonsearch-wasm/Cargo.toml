@@ -13,12 +13,14 @@ authors.workspace = true
 workspace = true
 
 [features]
-default = ["all-stemmers", "memory", "bundles"]
+default = ["all-stemmers", "memory", "bundles", "cjk"]
 all-stemmers = ["talonsearch-core/all-stemmers"]
 # Indexes of documents that the page adds.
 memory = ["talonsearch-core/web-memory"]
 # Indexes from a `.tsb` file.
 bundles = ["talonsearch-core/web-bundles"]
+# Searches inside Chinese, Japanese and Korean text.
+cjk = ["talonsearch-core/web-cjk"]
 
 [lib]
 crate-type = ["cdylib"]

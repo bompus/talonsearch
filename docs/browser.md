@@ -78,6 +78,7 @@ Static sites and content-hashed deploys can tell `openOrCreate` or `createEmpty`
 | `workerUrl`  | `string \| URL`      | Custom URL for `browser-worker.js` when running in a web worker                                        |
 | `wasmModule` | `WebAssembly.Module` | Pre-compiled module to instantiate instead of fetching a `.wasm` file; takes precedence over `wasmUrl` |
 | `worker`     | `boolean`            | Run in a web worker (`true`, default) or directly on the main thread (`false`, `createEmpty` only)     |
+| `cjk`        | `boolean`            | Search inside [Chinese, Japanese and Korean text](#chinese-japanese-and-korean) (default `false`)      |
 
 ```ts
 import { TalonBrowserIndex } from "talonsearch/browser";
@@ -167,21 +168,38 @@ const { hits } = await docs.search("getting started", { highlight: true });
 
 ## Which engine a page downloads
 
-The package has four engines and loads the smallest one that can do the work. You choose nothing: the call and the language decide.
+The package has four engines and loads the smallest one that can do the work. The call and the language decide, and for Chinese, Japanese and Korean (CJK) text one option.
 
-| You call                       | Language                  | File                         | Download (KiB, Brotli) |
-| ------------------------------ | ------------------------- | ---------------------------- | ---------------------: |
-| `openOrCreate` / `createEmpty` | English, `"none"` or none | `talonsearch-en.wasm`        |                    533 |
-| `openOrCreate` / `createEmpty` | Any other                 | `talonsearch.wasm`           |                    622 |
-| `openBundle`                   | English or `"none"`       | `talonsearch-bundle-en.wasm` |                    585 |
-| `openBundle`                   | Any other                 | `talonsearch-bundle.wasm`    |                    673 |
+| You call                       | Language                              | File                         | Download (KiB, Brotli) |
+| ------------------------------ | ------------------------------------- | ---------------------------- | ---------------------: |
+| `openOrCreate` / `createEmpty` | English, `"none"` or none             | `talonsearch-en.wasm`        |                    504 |
+| `openOrCreate` / `createEmpty` | Any other, or with `cjk: true`        | `talonsearch.wasm`           |                    622 |
+| `openBundle`                   | English or `"none"`, no CJK words     | `talonsearch-bundle-en.wasm` |                    557 |
+| `openBundle`                   | Any other, or a bundle with CJK words | `talonsearch-bundle.wasm`    |                    674 |
 
 So the question is only where the index is made:
 
 - **`openOrCreate` or `createEmpty`** when the page or the user adds, changes or deletes documents. This engine cannot open a `.tsb` file.
 - **`openBundle`** when a build makes the index and the page only searches it. This engine cannot write.
 
-Every engine has all search features. Bundlers copy all four files, and a page downloads only the one it uses. If you serve the files yourself, serve all four. When an `-en` file is missing, the page takes the one for all languages. If you pass `wasmUrl` or `wasmModule`, take `talonsearch-en.wasm` or `talonsearch.wasm`.
+### Chinese, Japanese and Korean
+
+Pass `cjk: true` when your documents have Chinese, Japanese or Korean text that visitors search:
+
+```ts
+const products = await TalonBrowserIndex.openOrCreate("products", {
+  schema: { language: "none", fields: { name: "title" } },
+  cjk: true,
+});
+```
+
+- **With it,** searches find text inside a run of such characters, as [on a server](searching.md): `東京` finds `東京タワー`.
+- **Without it,** the smaller engine takes each run as one word, together with letters that touch it. `東京タワー` and `東京*` find `東京タワー`, but `東京` and `タワー` do not, and `rust` does not find `Rust検索`. No error says so, because the engine cannot know what visitors will look for.
+- **With a `language` other than English or `"none"`,** and in a bundle with such words, it is always on. A bundle says itself whether it has some.
+- **You can change it later.** What the browser keeps is the same with and without it.
+- **With your own `wasmUrl` or `wasmModule`,** `cjk: true` needs `talonsearch.wasm`. Opening fails with `invalid_request` when the engine cannot do it.
+
+Every engine has all other search features. Bundlers copy all four files, and a page downloads only the one it uses. If you serve the files yourself, serve all four. When an `-en` file is missing, the page takes the one for every language. If you pass `wasmUrl` or `wasmModule`, take `talonsearch-en.wasm` or `talonsearch.wasm`.
 
 ## When something goes wrong
 
@@ -209,7 +227,7 @@ How long a page needs at the next visit until all kept documents can be found, a
 |    50,000 |         0.46 |        0.58 |       0.47 |            198 |           230 |          230 |
 |   100,000 |         0.86 |        1.07 |       0.94 |            331 |           361 |          382 |
 
-- **Download:** 533 to 673 KiB with Brotli, and 686 to 879 KiB with gzip, for [the engine that the page needs](#which-engine-a-page-downloads). It compiles in under 10 ms (3.2 ms in Chromium on a fast desktop computer).
+- **Download:** 504 to 674 KiB with Brotli, and 643 to 878 KiB with gzip, for [the engine that the page needs](#which-engine-a-page-downloads). It compiles in under 10 ms (3.2 ms in Chromium on a fast desktop computer).
 - **Searches** take under 1 ms each at all these sizes, with the way to the worker and back.
 - **The first visit** takes about as long as the next ones, and the download of your documents on top.
 - **More documents:** 500,000 worked in one run, but the next visit took about 5 s and 1 GB of memory. So we suggest 100,000 at most.

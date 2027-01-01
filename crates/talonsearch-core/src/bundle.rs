@@ -6,7 +6,8 @@
 //! - `12..16`: flags (`u32`, currently `0`)
 //! - `16..20`: TOC byte length (`u32`, at most 16 MiB)
 //! - `20..24`: CRC-32 of TOC bytes (`u32`)
-//! - `24..24 + toc_len`: UTF-8 JSON [`BundleToc`] (schema, optional `id_key`, and segment entries)
+//! - `24..24 + toc_len`: UTF-8 JSON [`BundleToc`] (schema, optional `id_key`, whether there are
+//!   Chinese, Japanese or Korean words, and segment entries)
 //! - `24 + toc_len..`: contiguous raw bytes of the single compacted segment's files
 //!
 //! Every entry carries its own CRC-32 checked on [`TalonEngine::from_bundle`], so truncated or
@@ -29,7 +30,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Weak};
 
 #[cfg(not(target_family = "wasm"))]
-use crate::analyzer::WORD_RULES;
+use crate::analyzer::{is_cjk, WORD_RULES};
 #[cfg(not(target_family = "wasm"))]
 use crate::checked::Checked;
 #[cfg(not(target_family = "wasm"))]
@@ -75,7 +76,15 @@ struct BundleToc {
     schema: IndexSchema,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     id_key: Option<IdKey>,
+    /// Whether the words of the documents or the synonyms have Chinese, Japanese or Korean characters, so
+    /// that a page loads an engine that can search them. A bundle that does not say may have some.
+    #[serde(default = "may_have_cjk")]
+    cjk: bool,
     entries: Vec<BundleEntry>,
+}
+
+const fn may_have_cjk() -> bool {
+    true
 }
 
 fn invalid_data(msg: impl Into<String>) -> io::Error {
@@ -263,6 +272,7 @@ impl<W: Write> Write for HashingWriter<'_, W> {
 fn write_bundle_sources(
     schema: &IndexSchema,
     id_key: Option<IdKey>,
+    cjk: bool,
     mut sources: Vec<BundleSource<'_>>,
     documents: usize,
     out: &mut impl Write,
@@ -310,6 +320,7 @@ fn write_bundle_sources(
     let toc = BundleToc {
         schema: schema.clone(),
         id_key: schema.fields.has_text_ids().then_some(id_key).flatten(),
+        cjk: cjk || schema.synonyms.groups().concat().iter().any(|word| word.contains(is_cjk)),
         entries,
     };
     let toc_bytes = serde_json::to_vec(&toc).map_err(io::Error::other)?;
@@ -376,6 +387,7 @@ fn write_segment_dir(
     unlink_consumed: bool,
     out: &mut impl Write,
 ) -> io::Result<BundleStats> {
+    let cjk = crate::checked::whole(|| Ok(MmapSegment::open(seg_dir)?.dict().has_cjk()))?;
     let mut sources = Vec::with_capacity(SEGMENT_FILES.len());
     for &name in SEGMENT_FILES {
         let path = seg_dir.join(name);
@@ -395,7 +407,7 @@ fn write_segment_dir(
             Err(e) => return Err(e),
         }
     }
-    write_bundle_sources(schema, id_key, sources, documents, out)
+    write_bundle_sources(schema, id_key, cjk, sources, documents, out)
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -625,6 +637,7 @@ impl EngineCore {
                 return write_bundle_sources(
                     &self.schema,
                     None,
+                    snap.segments[0].dict().has_cjk(),
                     sources,
                     snap.meta.doc_count as usize,
                     out,
@@ -705,6 +718,12 @@ impl TalonEngine {
         }
         if toc.schema.fields.has_text_ids() && toc.id_key.is_none() {
             return Err(invalid_data("bundle with `text_id` is missing `id_key`"));
+        }
+        if !crate::HAS_CJK && toc.cjk {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "this bundle has Chinese, Japanese or Korean text, which this engine cannot search; talonsearch-bundle.wasm can",
+            ));
         }
         if toc.entries.is_empty() {
             return Err(invalid_data("bundle contains no segment files"));

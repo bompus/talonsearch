@@ -1,25 +1,31 @@
 {
   "engines": {
     "talonsearch-en.wasm": {
-      "brotli": 545923,
-      "gzip": 701533,
-      "raw": 1701850
+      "brotli": 516020,
+      "gzip": 658838,
+      "raw": 1571452
     },
     "talonsearch.wasm": {
-      "brotli": 636430,
-      "gzip": 832488,
-      "raw": 2104211
+      "brotli": 636647,
+      "gzip": 832728,
+      "raw": 2104667
     },
     "talonsearch-bundle-en.wasm": {
-      "brotli": 598719,
-      "gzip": 767921,
-      "raw": 1840639
+      "brotli": 570000,
+      "gzip": 725886,
+      "raw": 1718069
     },
     "talonsearch-bundle.wasm": {
-      "brotli": 689371,
-      "gzip": 899914,
-      "raw": 2243110
+      "brotli": 689950,
+      "gzip": 899262,
+      "raw": 2243777
     }
   },
-  "grew": []
+  "grew": [
+    {
+      "date": "2027-01-01",
+      "engines": ["talonsearch.wasm", "talonsearch-bundle.wasm"],
+      "why": "the engines for every language also say whether they search Chinese, Japanese and Korean"
+    }
+  ]
 }

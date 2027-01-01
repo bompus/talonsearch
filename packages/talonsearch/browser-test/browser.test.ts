@@ -161,6 +161,7 @@ const TEXT_ID_BUNDLE = buildBundle({ fields: { slug: "text_id", name: "title", b
 const GERMAN_BUNDLE = buildBundle({ language: "german" }, [
   { id: 1, title: "Häuser und Gärten", body: "Größere Städte" },
 ]);
+const JAPANESE_BUNDLE = buildBundle(undefined, [{ id: 1, title: "東京タワー" }]);
 const CORRUPT_BUNDLE = (() => {
   const copy = PRODUCTS_BUNDLE.slice();
   copy[copy.length - 1] = (copy.at(-1) ?? 0) ^ 0xff;
@@ -181,6 +182,7 @@ const site = serve({
   "/products.tsb": PRODUCTS_BUNDLE,
   "/text-ids.tsb": TEXT_ID_BUNDLE,
   "/german.tsb": GERMAN_BUNDLE,
+  "/japanese.tsb": JAPANESE_BUNDLE,
   "/corrupt.tsb": CORRUPT_BUNDLE,
 });
 afterAll(() => {
@@ -959,6 +961,47 @@ describe.each(wanted)("%s", (name) => {
       return out;
     });
     expect(completions).toEqual(["cancel"]);
+  });
+
+  test("searches inside Japanese text when a page asks for it, and in a bundle that has some", async () => {
+    const page = await tab();
+    const engines: string[] = [];
+    page.on("request", (request) => {
+      if (request.url().endsWith(".wasm")) {
+        engines.push(request.url().split("/").at(-1) ?? "");
+      }
+    });
+    const doc = { id: 1, title: "東京タワー" };
+    const counts = await page.evaluate(async (doc) => {
+      const found: number[] = [];
+      const count = async (index: Awaited<ReturnType<typeof window.T.createEmpty>>) => {
+        found.push((await index.search("東京")).total_hits);
+        index.close();
+      };
+      for (const opts of [{}, { cjk: true }, { cjk: true, worker: false }]) {
+        const index = await window.T.createEmpty(opts);
+        await index.upsert(doc);
+        await count(index);
+      }
+      // What is kept depends on neither, so a page can change its mind.
+      for (const cjk of [false, true]) {
+        const index = await window.T.openOrCreate("japanese", { cjk });
+        if (!cjk) {
+          await index.upsert(doc);
+        }
+        await count(index);
+      }
+      await window.T.deleteIndex("japanese");
+      await count(await window.T.openBundle("/japanese.tsb"));
+      return found;
+    }, doc);
+    expect(counts).toEqual([0, 1, 1, 0, 1, 1]);
+    // Firefox and WebKit do not report what a worker loads.
+    if (name === "chromium" && engines.length > 1) {
+      expect(new Set(engines)).toEqual(
+        new Set(["talonsearch-en.wasm", "talonsearch.wasm", "talonsearch-bundle.wasm"]),
+      );
+    }
   });
 
   test("opens pre-built read-only bundles from URL, Uint8Array, and ArrayBuffer", async () => {
