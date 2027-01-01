@@ -1136,13 +1136,27 @@ impl TermDict {
         chunk as u32 * self.chunk_terms + self.get_chunk(chunk).terms.lower_bound(key)
     }
 
-    /// Whether a term is made of Chinese, Japanese or Korean characters.
+    /// Whether a term is made of Chinese, Japanese or Korean characters. Keeps none of what it unpacks.
     #[cfg(not(target_family = "wasm"))]
-    pub(crate) fn has_cjk(&self) -> bool {
-        let mut cache = TermStringCache::default();
+    pub(crate) fn has_cjk(&self) -> io::Result<bool> {
         // None of these characters comes before this one.
-        (self.lower_bound("\u{1100}".as_bytes())..self.lower_bound(&[0xff]))
-            .any(|tid| self.get_term_cached(tid, &mut cache).starts_with(crate::analyzer::is_cjk))
+        let first = "\u{1100}".as_bytes();
+        let chunks = self.num_chunks as usize;
+        for at in 0..chunks {
+            if at + 1 < chunks && self.chunk_first_key(at + 1) <= first {
+                continue;
+            }
+            let terms = self.read_chunk(at)?.terms;
+            let mut found = false;
+            terms.for_each_bytes_in_blocks(0, terms.block_count(), 0, usize::MAX, |_, term| {
+                found |= std::str::from_utf8(term)
+                    .is_ok_and(|term| term.starts_with(crate::analyzer::is_cjk));
+            });
+            if found {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The chunk that holds a term, and where in it.
@@ -1390,6 +1404,32 @@ mod tests {
         assert_eq!(opened.decoded_chunk_count(), 1);
 
         let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn looking_for_cjk_keeps_no_chunk() {
+        // Khmer comes after the first of the characters that count, and is none of them.
+        let khmer = (0..3500).map(|i| format!("ខ្មែរ{i:05}"));
+        for (more, has) in [
+            (None, false),
+            (Some("\u{1100}"), true),
+            (Some("東京"), true),
+            (Some("\u{3ffff}"), true),
+            (Some("zebra東"), false),
+        ] {
+            let mut names: Vec<String> = khmer.clone().chain(more.map(str::to_owned)).collect();
+            names.sort();
+            let terms: Vec<_> = (names.iter().enumerate())
+                .map(|(i, s)| (s.as_str(), TermMeta::new_pulsed(i as u32, 1, 0), [1, 0, 0, 0]))
+                .collect();
+            let bytes = build_dicts(&terms, &[], &[], None).0.serialize_zstd().unwrap();
+            let tmp = std::env::temp_dir().join(format!("talon_cjk_{}.zst", std::process::id()));
+            std::fs::write(&tmp, &bytes).unwrap();
+            let opened = TermDict::open(Checked::unchecked(&tmp).unwrap()).unwrap();
+            assert_eq!(opened.has_cjk().unwrap(), has, "{more:?}");
+            assert_eq!(opened.decoded_chunk_count(), 0);
+            let _ = std::fs::remove_file(&tmp);
+        }
     }
 
     #[test]

@@ -387,7 +387,7 @@ fn write_segment_dir(
     unlink_consumed: bool,
     out: &mut impl Write,
 ) -> io::Result<BundleStats> {
-    let cjk = crate::checked::whole(|| Ok(MmapSegment::open(seg_dir)?.dict().has_cjk()))?;
+    let cjk = crate::checked::whole(|| MmapSegment::open(seg_dir)?.dict().has_cjk())?;
     let mut sources = Vec::with_capacity(SEGMENT_FILES.len());
     for &name in SEGMENT_FILES {
         let path = seg_dir.join(name);
@@ -637,7 +637,7 @@ impl EngineCore {
                 return write_bundle_sources(
                     &self.schema,
                     None,
-                    snap.segments[0].dict().has_cjk(),
+                    snap.segments[0].dict().has_cjk()?,
                     sources,
                     snap.meta.doc_count as usize,
                     out,
