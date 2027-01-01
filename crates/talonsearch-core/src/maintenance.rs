@@ -433,6 +433,7 @@ impl EngineCore {
         let meta = self.flush(num_threads).map(|(_, meta)| meta)?;
         if let Some(priv_eng) = &self.private {
             let _ = priv_eng.load().flush_l0(num_threads)?;
+            self.refresh_private_companion_stamp();
         }
         Ok(meta)
     }
@@ -797,6 +798,7 @@ impl EngineCore {
         }
         if let Some(priv_eng) = &self.private {
             let _ = priv_eng.load().compact_tiered(num_threads)?;
+            self.refresh_private_companion_stamp();
         }
         if picked.is_empty() {
             return Ok(flushed);
@@ -824,6 +826,7 @@ impl EngineCore {
         }
         if let Some(priv_eng) = &self.private {
             let _ = priv_eng.load().compact(num_threads)?;
+            self.refresh_private_companion_stamp();
         }
         Ok(self.snap.load().meta.clone())
     }

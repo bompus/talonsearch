@@ -171,20 +171,20 @@ fn try_freeze(root: &Path, to: &Path) -> io::Result<Option<Frozen>> {
     if fs::symlink_metadata(&priv_src).is_ok_and(|m| m.is_dir())
         && priv_src.join("manifest.json").exists()
     {
-        let expected_sync = (manifest.generation, whole as u64);
-        if crate::read_private_sync(&priv_src) != Some(expected_sync) {
+        // The stamp must cover exactly the primary version being frozen, and the frozen
+        // copy carries that same stamp (companion evidence included) verbatim.
+        let expected_sync = crate::read_private_sync(&priv_src);
+        if expected_sync.map(|s| s.primary) != Some((manifest.generation, whole as u64)) {
             return Ok(None);
         }
+        let expected_sync = expected_sync.unwrap();
         let priv_before = published(&priv_src);
         let priv_frozen = freeze(&priv_src, &to.join("private"))?;
         priv_docs = Some(priv_frozen.documents);
         for f in priv_frozen.files {
             files.push(Path::new("private").join(f));
         }
-        let mut sync_bytes = [0u8; 16];
-        sync_bytes[..8].copy_from_slice(&expected_sync.0.to_le_bytes());
-        sync_bytes[8..].copy_from_slice(&expected_sync.1.to_le_bytes());
-        fs::write(to.join("private").join(crate::PRIVATE_SYNC_FILE), sync_bytes)?;
+        crate::write_private_sync(&to.join("private"), expected_sync)?;
         let sync_rel = Path::new("private").join(crate::PRIVATE_SYNC_FILE);
         if !files.contains(&sync_rel) {
             files.push(sync_rel);

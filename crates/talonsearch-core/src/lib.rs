@@ -484,22 +484,43 @@ pub fn is_index_dir(dir: &Path) -> bool {
 }
 
 /// File inside `private/` recording the primary `(generation, wal_offset)` that the companion index
-/// has been synced up to. Any mismatch on reopen triggers a clean rebuild of `private/` from primary.
+/// has been synced up to, plus the companion `(generation, wal_offset)` that incorporated it.
+/// Any mismatch on reopen triggers a clean rebuild of `private/` from primary: the companion
+/// half identifies the companion content the stamp claims, so a companion WAL that lost its
+/// last append (or gained an unstamped delete) cannot pass under a surviving stamp.
 pub(crate) const PRIVATE_SYNC_FILE: &str = "primary.sync";
 
-pub(crate) fn read_private_sync(priv_dir: &Path) -> Option<(u64, u64)> {
-    let bytes = own_file::read_regular(&priv_dir.join(PRIVATE_SYNC_FILE)).ok()?;
-    let arr: [u8; 16] = bytes.try_into().ok()?;
-    Some((
-        u64::from_le_bytes(arr[..8].try_into().ok()?),
-        u64::from_le_bytes(arr[8..].try_into().ok()?),
-    ))
+/// One completed primary write as evidenced in `private/`: the primary version covered and
+/// the companion version that incorporated it. `companion` is `None` only for the legacy
+/// 16-byte stamp written before companion evidence existed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PrivateStamp {
+    pub(crate) primary: (u64, u64),
+    pub(crate) companion: Option<(u64, u64)>,
 }
 
-fn write_private_sync(priv_dir: &Path, generation: u64, wal_offset: u64) -> std::io::Result<()> {
-    let mut bytes = [0u8; 16];
-    bytes[..8].copy_from_slice(&generation.to_le_bytes());
-    bytes[8..].copy_from_slice(&wal_offset.to_le_bytes());
+pub(crate) fn read_private_sync(priv_dir: &Path) -> Option<PrivateStamp> {
+    let bytes = own_file::read_regular(&priv_dir.join(PRIVATE_SYNC_FILE)).ok()?;
+    let le = |b: &[u8]| -> Option<u64> { Some(u64::from_le_bytes(b.try_into().ok()?)) };
+    match bytes.len() {
+        32 => Some(PrivateStamp {
+            primary: (le(&bytes[..8])?, le(&bytes[8..16])?),
+            companion: Some((le(&bytes[16..24])?, le(&bytes[24..32])?)),
+        }),
+        16 => {
+            Some(PrivateStamp { primary: (le(&bytes[..8])?, le(&bytes[8..16])?), companion: None })
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn write_private_sync(priv_dir: &Path, stamp: PrivateStamp) -> std::io::Result<()> {
+    let mut bytes = [0u8; 32];
+    bytes[..8].copy_from_slice(&stamp.primary.0.to_le_bytes());
+    bytes[8..16].copy_from_slice(&stamp.primary.1.to_le_bytes());
+    let companion = stamp.companion.unwrap_or((0, 0));
+    bytes[16..24].copy_from_slice(&companion.0.to_le_bytes());
+    bytes[24..32].copy_from_slice(&companion.1.to_le_bytes());
     let tmp = priv_dir.join("primary.sync.tmp");
     own_file::check_regular_if_present(&tmp)?;
     let _ = fs::remove_file(&tmp);
@@ -689,7 +710,7 @@ pub struct IndexSizes {
 }
 
 /// A pending maintenance advance of the private stamp: `(before, after)` primary versions.
-type PrivateSyncPending = Option<((u64, u64), (u64, u64))>;
+type PrivateSyncPending = Option<(PrivateStamp, PrivateStamp)>;
 
 /// Everything an open index does. Reached through [`TalonEngine`].
 pub struct EngineCore {
@@ -719,7 +740,7 @@ pub struct EngineCore {
     private: Option<ArcSwap<TalonEngine>>,
     /// Last primary `(generation, wal_offset)` confirmed committed into `private/`. Serializes
     /// updates to `private/primary.sync` so `sync_wal` and maintenance never stamp ahead of it.
-    private_synced: Mutex<Option<(u64, u64)>>,
+    private_synced: Mutex<Option<PrivateStamp>>,
     /// A content-preserving maintenance advance whose companion sync failed transiently:
     /// `(before, after)` to finish confirming once a later sync succeeds, instead of
     /// leaving hydrated searches retrying for good.
@@ -1321,8 +1342,14 @@ impl TalonEngine {
         } else {
             None
         };
-        let private_synced =
-            if private.is_some() && writable { Some(primary_version) } else { None };
+        let private_synced = if private.is_some() && writable {
+            Some(PrivateStamp {
+                primary: primary_version,
+                companion: private.as_ref().map(|p| p.load().version()),
+            })
+        } else {
+            None
+        };
 
         let private_companion = if bundle::is_private_companion_dir(root_dir) {
             Some(true)
@@ -1375,9 +1402,15 @@ impl TalonEngine {
         let full_schema = schema.full_view();
         if priv_dir.join("manifest.json").exists() {
             if let Ok(existing) = Self::open(&priv_dir) {
+                // The stamp must evidence exactly this companion: its primary half covers
+                // the current primary version and its companion half is the recovered
+                // companion version. A companion WAL that lost (or gained) its last
+                // append in a crash recovers to a different version and rebuilds here.
+                let expected =
+                    PrivateStamp { primary: primary_version, companion: Some(existing.version()) };
                 if existing.schema().differs_in(&full_schema).is_none()
                     && existing.sizes().documents == primary_docs
-                    && read_private_sync(&priv_dir) == Some(primary_version)
+                    && read_private_sync(&priv_dir) == Some(expected)
                 {
                     return Ok(existing);
                 }
@@ -1400,7 +1433,10 @@ impl TalonEngine {
                 eng.upsert_batch_live(batch)?;
             }
         }
-        write_private_sync(&priv_dir, primary_version.0, primary_version.1)?;
+        write_private_sync(
+            &priv_dir,
+            PrivateStamp { primary: primary_version, companion: Some(eng.version()) },
+        )?;
         Ok(eng)
     }
 
@@ -1436,7 +1472,7 @@ impl EngineSnapshot {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Covered {
     /// The stamp itself (`None` when no completed pair was ever recorded).
-    Stamp(Option<(u64, u64)>),
+    Stamp(Option<PrivateStamp>),
     /// The in-memory stamp lock is held by a concurrent sync; unverified this attempt.
     Contended,
 }
@@ -1689,13 +1725,16 @@ impl EngineCore {
             // can never be stamped into `primary.sync`.
             let committed = *self.private_synced.lock();
             priv_eng.load().sync_wal()?;
-            if let Some((generation, wal_offset)) = committed {
+            if let Some(stamp) = committed {
                 if !self.root_dir.as_os_str().is_empty() {
                     let synced = self.private_synced.lock();
-                    if *synced == Some((generation, wal_offset)) {
-                        let mut bytes = [0u8; 16];
-                        bytes[..8].copy_from_slice(&generation.to_le_bytes());
-                        bytes[8..].copy_from_slice(&wal_offset.to_le_bytes());
+                    if *synced == Some(stamp) {
+                        let mut bytes = [0u8; 32];
+                        bytes[..8].copy_from_slice(&stamp.primary.0.to_le_bytes());
+                        bytes[8..16].copy_from_slice(&stamp.primary.1.to_le_bytes());
+                        let companion = stamp.companion.unwrap_or((0, 0));
+                        bytes[16..24].copy_from_slice(&companion.0.to_le_bytes());
+                        bytes[24..32].copy_from_slice(&companion.1.to_le_bytes());
                         write_atomic_durable(
                             &self.root_dir.join("private"),
                             PRIVATE_SYNC_FILE,
@@ -1707,20 +1746,50 @@ impl EngineCore {
             // The companion synced above, so a maintenance advance that failed on a
             // transient companion sync error can now be confirmed.
             self.finish_pending_private_sync();
+            self.refresh_private_companion_stamp();
         }
         Ok(())
     }
 
+    /// The companion snapshot's published `(generation, wal_offset)` right now.
+    fn private_companion_version(&self) -> Option<(u64, u64)> {
+        self.private.as_ref().map(|priv_eng| priv_eng.load().version())
+    }
+
     pub(crate) fn record_private_sync(&self, generation: u64, wal_offset: u64) {
-        if self.private.is_some() {
+        if let Some(companion) = self.private_companion_version() {
+            let stamp =
+                PrivateStamp { primary: (generation, wal_offset), companion: Some(companion) };
+            // Hold the lock across the file publication too: searches only ever try-lock,
+            // so this serialization costs them a retry, never a blocked deadline, and
+            // concurrent stamp writers cannot remove each other's temporary file.
             let mut synced = self.private_synced.lock();
-            *synced = Some((generation, wal_offset));
-            drop(synced);
+            *synced = Some(stamp);
             // A completed document write supersedes any pending maintenance advance.
             *self.private_sync_pending.lock() = None;
             if !self.root_dir.as_os_str().is_empty() {
-                let _ = write_private_sync(&self.root_dir.join("private"), generation, wal_offset);
+                let _ = write_private_sync(&self.root_dir.join("private"), stamp);
             }
+        }
+    }
+
+    /// Re-stamps the companion half of the evidence after the companion's own
+    /// content-preserving maintenance (its flush or merge bumps its generation without
+    /// changing content, which the stamp would otherwise lag until the next write).
+    /// Only when the stamp still covers the current primary version.
+    pub(crate) fn refresh_private_companion_stamp(&self) {
+        let Some(companion) = self.private_companion_version() else {
+            return;
+        };
+        let primary = self.version();
+        let mut synced = self.private_synced.lock();
+        if synced.map(|s| s.primary) != Some(primary) {
+            return;
+        }
+        let stamp = PrivateStamp { primary, companion: Some(companion) };
+        *synced = Some(stamp);
+        if !self.root_dir.as_os_str().is_empty() {
+            let _ = write_private_sync(&self.root_dir.join("private"), stamp);
         }
     }
 
@@ -1737,10 +1806,16 @@ impl EngineCore {
         if *synced != Some(before) {
             return;
         }
+        // The companion may have flushed (its own generation bump) since `before` was
+        // stamped; the advance confirms the companion version as it stands now, after
+        // the sync above. The content did not change across either bump.
+        let after = PrivateStamp {
+            primary: after.primary,
+            companion: self.private_companion_version().or(after.companion),
+        };
         *synced = Some(after);
-        drop(synced);
         if !self.root_dir.as_os_str().is_empty() {
-            let _ = write_private_sync(&self.root_dir.join("private"), after.0, after.1);
+            let _ = write_private_sync(&self.root_dir.join("private"), after);
         }
     }
 
@@ -1751,22 +1826,32 @@ impl EngineCore {
         let Some(priv_eng) = &self.private else {
             return;
         };
-        if *self.private_synced.lock() != Some(before) {
-            return;
-        }
+        let before_stamp = {
+            let synced = self.private_synced.lock();
+            match *synced {
+                Some(stamp) if stamp.primary == before => stamp,
+                _ => return,
+            }
+        };
+        let after_stamp = PrivateStamp { primary: after, companion: before_stamp.companion };
         if priv_eng.load().sync_wal().is_err() {
             // Transient: remember the advance so the next successful sync finishes it
             // instead of leaving the stamp behind the published generation for good.
-            *self.private_sync_pending.lock() = Some((before, after));
+            *self.private_sync_pending.lock() = Some((before_stamp, after_stamp));
             return;
         }
+        // The companion may have flushed (its own generation bump) since `before` was
+        // stamped; confirm the companion version as it stands after the sync above.
+        let after_stamp = PrivateStamp {
+            primary: after_stamp.primary,
+            companion: self.private_companion_version().or(after_stamp.companion),
+        };
         let mut synced = self.private_synced.lock();
-        if *synced == Some(before) {
-            *synced = Some(after);
-            drop(synced);
+        if *synced == Some(before_stamp) {
+            *synced = Some(after_stamp);
             *self.private_sync_pending.lock() = None;
             if !self.root_dir.as_os_str().is_empty() {
-                let _ = write_private_sync(&self.root_dir.join("private"), after.0, after.1);
+                let _ = write_private_sync(&self.root_dir.join("private"), after_stamp);
             }
         }
     }
@@ -2272,18 +2357,24 @@ impl EngineCore {
     fn delete_batch_locked(&self, doc_ids: &[u64]) -> std::io::Result<usize> {
         self.before_write()?;
         let cur = self.snap.load();
-        // Delete primary first, like batch writes publish: the stamp only advances after
-        // the companion too, so while either side is ahead, pair pinning refuses the
-        // mismatch instead of serving one side's answer. A failed primary append leaves
-        // both sides untouched; a failed companion append after it fails closed here.
-        let new_off = cur.l0.delete_batch(doc_ids)?;
-        self.publish_wal_mutation(&cur, new_off, doc_ids);
+        // Delete from `private/` before primary: primary stays the commit point, so a
+        // failed delete leaves the document readable (and rollback callers whole). The
+        // stamp still names the pre-delete companion version, and pair verification
+        // requires the companion snapshot to equal it, so readers fail closed on the
+        // companion-only deletion until a reopen rebuilds `private/` from primary.
         if let Some(priv_eng) = &self.private {
-            if let Err(e) = priv_eng.load().delete_batch_live(doc_ids) {
-                self.half_published.store(true, Ordering::Release);
+            priv_eng.load().delete_batch_live(doc_ids)?;
+        }
+        let new_off = match cur.l0.delete_batch(doc_ids) {
+            Ok(off) => off,
+            Err(e) => {
+                if self.private.is_some() {
+                    self.half_published.store(true, Ordering::Release);
+                }
                 return Err(e);
             }
-        }
+        };
+        self.publish_wal_mutation(&cur, new_off, doc_ids);
         self.record_private_sync(cur.generation, new_off);
         self.flush_soon_if_full();
         self.merge_soon_if_dirty_large();
@@ -2685,15 +2776,24 @@ impl EngineCore {
     /// Whether `priv_snap` demonstrably includes everything the companion had published when
     /// the covered stamp was read. For a live-reader companion that means its snapshot matches
     /// the versions its `state.shm` publishes (the reader-side revalidation `load_at_one_moment`
-    /// applies per index), undamaged. For the writer's own companion handle the ordering is
-    /// in-process: the companion snapshot is stored before `record_private_sync` advances the
-    /// stamp, so a snapshot loaded after the stamp was read includes it.
-    fn private_snap_covers(priv_eng: &TalonEngine, priv_snap: &EngineSnapshot) -> bool {
+    /// applies per index), undamaged, and its version is exactly the companion version the
+    /// stamp evidences (a legacy stamp without one falls back to the SHM check alone). For
+    /// the writer's own companion handle the ordering is in-process: the companion snapshot
+    /// is stored before `record_private_sync` advances the stamp, so a snapshot loaded after
+    /// the stamp was read includes it.
+    fn private_snap_covers(
+        priv_eng: &TalonEngine,
+        priv_snap: &EngineSnapshot,
+        stamp: Option<PrivateStamp>,
+    ) -> bool {
         match &priv_eng.shm_reader {
             Some(shm) => {
                 !priv_snap.wal_damaged
                     && !priv_snap.wal_unpublished
                     && (priv_snap.generation, priv_snap.wal_offset) == shm.snapshot_versions()
+                    && stamp
+                        .and_then(|s| s.companion)
+                        .is_none_or(|c| c == (priv_snap.generation, priv_snap.wal_offset))
             }
             None => true,
         }
@@ -2706,9 +2806,9 @@ impl EngineCore {
     /// passes only for an in-memory index (no write recorded yet, nothing to cover); on
     /// disk it means the companion has not published a completed pair (e.g. still
     /// rebuilding), so pinning must not accept.
-    fn pair_stamp_ok(&self, covered: Option<(u64, u64)>, primary: &EngineSnapshot) -> bool {
+    fn pair_stamp_ok(&self, covered: Option<PrivateStamp>, primary: &EngineSnapshot) -> bool {
         match covered {
-            Some(c) => (primary.generation, primary.wal_offset) == c,
+            Some(stamp) => (primary.generation, primary.wal_offset) == stamp.primary,
             None => self.root_dir.as_os_str().is_empty(),
         }
     }
@@ -2716,14 +2816,18 @@ impl EngineCore {
     /// Whether `primary`'s content is what its `(generation, wal_offset)` labels claim. A
     /// live reader's labels come from `state.shm` even when the content was loaded from a
     /// newer manifest the writer has not published yet (`load_reader_snapshot`), so for
-    /// readers the manifest generation on disk must match the label. A damaged WAL prefix
-    /// never proves coverage.
+    /// readers the manifest generation on disk must match the label, and the snapshot must
+    /// also match the versions its own `state.shm` currently publishes: a snapshot retained
+    /// after a failed refresh lags them even when a stale stamp still equals it. A damaged
+    /// WAL prefix never proves coverage.
     fn primary_provenance_ok(&self, primary: &EngineSnapshot) -> bool {
         if primary.wal_damaged || primary.wal_unpublished {
             return false;
         }
-        if self.shm_reader.is_some() {
-            Self::read_manifest(&self.root_dir).is_ok_and(|m| m.generation == primary.generation)
+        if let Some(shm) = &self.shm_reader {
+            (primary.generation, primary.wal_offset) == shm.snapshot_versions()
+                && Self::read_manifest(&self.root_dir)
+                    .is_ok_and(|m| m.generation == primary.generation)
         } else {
             true
         }
@@ -2833,14 +2937,14 @@ impl EngineCore {
             // Identity is rechecked after the loads, before caching: a directory replaced
             // mid-capture invalidates stamp/manifest evidence read along the way.
             let identity_same = identity.is_none() || self.pair_identity(priv_eng) == identity;
-            let stamp_ok = match covered {
-                Covered::Stamp(stamp) => self.pair_stamp_ok(stamp, &primary),
-                Covered::Contended => false,
+            let (stamp_ok, covered_stamp) = match covered {
+                Covered::Stamp(stamp) => (self.pair_stamp_ok(stamp, &primary), stamp),
+                Covered::Contended => (false, None),
             };
             if identity_same
                 && covered == self.private_covered_version()
                 && stamp_ok
-                && Self::private_snap_covers(priv_eng, &priv_snap)
+                && Self::private_snap_covers(priv_eng, &priv_snap, covered_stamp)
                 && self.primary_provenance_ok(&primary)
             {
                 let pair = (priv_snap, primary);
@@ -6317,10 +6421,13 @@ mod tests {
         let after = eng.version();
         assert_ne!(before, after, "flush must bump the generation");
         eng.sync_wal().unwrap();
-        assert_eq!(read_private_sync(&dir.join("private")), Some(after));
+        let companion = eng.private.as_ref().unwrap().load().version();
+        let after_stamp = PrivateStamp { primary: after, companion: Some(companion) };
+        assert_eq!(read_private_sync(&dir.join("private")), Some(after_stamp));
         // Simulate the stamp lagging at `before` while primary published `after`.
-        *eng.private_synced.lock() = Some(before);
-        write_private_sync(&dir.join("private"), before.0, before.1).unwrap();
+        let lag_stamp = PrivateStamp { primary: before, companion: Some(companion) };
+        *eng.private_synced.lock() = Some(lag_stamp);
+        write_private_sync(&dir.join("private"), lag_stamp).unwrap();
         let req = SearchRequest {
             query: QueryKind::Terms {
                 terms: vec!["secretterm".into()],
@@ -6337,12 +6444,12 @@ mod tests {
         maintenance::tests::fail_sync_after(0);
         eng.advance_private_sync(before, after);
         maintenance::tests::clear_sync_failures();
-        assert_eq!(read_private_sync(&dir.join("private")), Some(before));
+        assert_eq!(read_private_sync(&dir.join("private")), Some(lag_stamp));
         // ...and the next successful sync finishes confirming it.
         eng.sync_wal().unwrap();
         assert_eq!(
             read_private_sync(&dir.join("private")),
-            Some(after),
+            Some(after_stamp),
             "successful sync must finish the pending advance"
         );
         assert_eq!(eng.search(&req).unwrap().hits.len(), 1);
@@ -6351,8 +6458,65 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Power loss can keep the new primary WAL and stamp while the companion loses its
+    /// last append. Reopen must rebuild the companion (the stamp's companion half no
+    /// longer matches the recovered companion) instead of pairing the old companion
+    /// content with the new primary document.
+    #[test]
+    fn include_private_reopen_rebuilds_companion_that_lost_its_last_append() {
+        let dir = std::env::temp_dir().join(format!("talon_priv_lost_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let schema: IndexSchema = serde_json::from_value(serde_json::json!({
+            "fields": { "title": "title", "notes": "private" }
+        }))
+        .unwrap();
+        let eng = TalonEngine::create_empty(&dir, schema).unwrap();
+        let doc = |title: &str, notes: &str| {
+            let payload = format!(r#"[{{"id":1,"title":"{title}","notes":"{notes}"}}]"#);
+            eng.mapper().parse_docs(payload.as_bytes()).unwrap()
+        };
+        eng.upsert_batch_live(doc("Old Title", "oldterm")).unwrap();
+        let priv_wal = dir.join("private").join("l0.wal");
+        let companion_len_before = fs::metadata(&priv_wal).unwrap().len();
+        eng.upsert_batch_live(doc("Replacement Title", "newterm")).unwrap();
+        drop(eng);
+        // The crash image: companion WAL truncated to its preceding complete write,
+        // primary WAL and stamp keep the replacement.
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&priv_wal)
+            .unwrap()
+            .set_len(companion_len_before)
+            .unwrap();
+        let reopened = TalonEngine::open(&dir).unwrap();
+        let req = |term: &str| SearchRequest {
+            query: QueryKind::Terms {
+                terms: vec![term.into()],
+                require_all: true,
+                field_mask: FieldMask::All,
+                highlight: false,
+            },
+            include_docs: true,
+            include_private: true,
+            ..Default::default()
+        };
+        for resp in [reopened.search(&req("oldterm")), reopened.search_unclamped(&req("oldterm"))] {
+            let resp = resp.unwrap();
+            assert_eq!(resp.hits.len(), 0, "removed term must not hit: {resp:?}");
+        }
+        for resp in [reopened.search(&req("newterm")), reopened.search_unclamped(&req("newterm"))] {
+            let resp = resp.unwrap();
+            assert_eq!(resp.hits.len(), 1, "rebuilt companion must find the replacement: {resp:?}");
+            assert_eq!(resp.hits[0].doc.as_ref().unwrap().title, "Replacement Title");
+        }
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// A failed primary delete append (the second WAL append of the delete) must not let a
-    /// live reader report the still-present document as a completed zero-hit result.
+    /// live reader report the still-present document as a completed zero-hit result, and
+    /// primary stays the commit point: the document is still there after the error and
+    /// after reopening (which rebuilds the companion the failed delete touched).
     #[test]
     fn include_private_failed_delete_never_reports_missing_document() {
         let dir = std::env::temp_dir().join(format!("talon_priv_del_{}", std::process::id()));
@@ -6381,7 +6545,7 @@ mod tests {
         // Writes during the delete on this thread: make_room, first append, the other
         // engine's make_room, second append. Fail the second append.
         maintenance::tests::fail_write_after(3);
-        let deleted = eng.delete_live(1);
+        let deleted = eng.write_batch_live(vec![], &[1]);
         maintenance::tests::clear_write_failures();
         assert!(deleted.is_err(), "delete must fail on the injected second append");
         for resp in [reader.search(&req), reader.search_unclamped(&req)] {
@@ -6396,6 +6560,12 @@ mod tests {
             }
         }
         drop((reader, eng));
+        // Primary is the commit point: the failed delete never landed there, and the
+        // reopen rebuilds the companion (its version no longer matches the stamp).
+        let reopened = TalonEngine::open(&dir).unwrap();
+        assert_eq!(reopened.search(&req).unwrap().hits.len(), 1, "document must survive");
+        assert_eq!(reopened.search_unclamped(&req).unwrap().hits.len(), 1, "document must survive");
+        drop(reopened);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -6435,11 +6605,15 @@ mod tests {
         eng.upsert_batch_live(doc("New Title", "newsecret")).unwrap();
         let wal = dir.join("l0.wal");
         fs::set_permissions(&wal, fs::Permissions::from_mode(0o000)).unwrap();
-        let via_search = reader.search(&req("newsecret"));
-        let via_unclamped = reader.search_unclamped(&req("newsecret"));
+        // A privileged runner (root) still reads the file; the failure cannot be induced
+        // this way there (the bundle tests guard the same technique the same way).
+        if fs::File::open(&wal).is_err() {
+            let via_search = reader.search(&req("newsecret"));
+            let via_unclamped = reader.search_unclamped(&req("newsecret"));
+            assert!(via_search.is_err(), "stale primary must fail closed: {via_search:?}");
+            assert!(via_unclamped.is_err(), "stale primary must fail closed: {via_unclamped:?}");
+        }
         fs::set_permissions(&wal, fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(via_search.is_err(), "stale primary must fail closed: {via_search:?}");
-        assert!(via_unclamped.is_err(), "stale primary must fail closed: {via_unclamped:?}");
         let resp = reader.search(&req("newsecret")).unwrap();
         assert_eq!(resp.hits.len(), 1);
         assert_eq!(resp.hits[0].doc.as_ref().unwrap().title, "New Title");
@@ -6515,7 +6689,11 @@ mod tests {
                 [0],
         );
         eng.private.as_ref().unwrap().load().upsert_live(stale_doc).unwrap();
-        write_private_sync(&dir.join("private"), old_ver.0, old_ver.1).unwrap();
+        write_private_sync(
+            &dir.join("private"),
+            PrivateStamp { primary: old_ver, companion: None },
+        )
+        .unwrap();
         drop(eng);
 
         let reopened = TalonEngine::open(&dir).unwrap();
@@ -6560,19 +6738,23 @@ mod tests {
                 [0],
         );
         eng.private.as_ref().unwrap().load().upsert_live(stale_doc).unwrap();
-        *eng.private_synced.lock() = Some(old_ver);
-        write_private_sync(&dir.join("private"), old_ver.0, old_ver.1).unwrap();
+        let lag_stamp = PrivateStamp {
+            primary: old_ver,
+            companion: Some(eng.private.as_ref().unwrap().load().version()),
+        };
+        *eng.private_synced.lock() = Some(lag_stamp);
+        write_private_sync(&dir.join("private"), lag_stamp).unwrap();
 
         eng.sync_wal().unwrap();
         assert_eq!(
             read_private_sync(&dir.join("private")),
-            Some(old_ver),
+            Some(lag_stamp),
             "sync_wal must not stamp primary.sync ahead of private_synced"
         );
         eng.flush_l0(1).unwrap();
         assert_eq!(
             read_private_sync(&dir.join("private")),
-            Some(old_ver),
+            Some(lag_stamp),
             "flush_l0 must not advance primary.sync when private/ was already lagging"
         );
         drop(eng);
@@ -6682,7 +6864,11 @@ mod tests {
         assert_eq!(search_priv("v1secret"), 1);
 
         // Force writer reopen to rebuild `private/` (replacing `private/state.shm`).
-        write_private_sync(&dir.join("private"), 999, 999).unwrap();
+        write_private_sync(
+            &dir.join("private"),
+            PrivateStamp { primary: (999, 999), companion: None },
+        )
+        .unwrap();
         drop(writer);
         let writer = TalonEngine::open(&dir).unwrap();
         let d2 =
