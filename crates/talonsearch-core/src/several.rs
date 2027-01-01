@@ -18,14 +18,14 @@ use std::sync::Arc;
 /// The most indexes in one search.
 pub const MAX_INDEXES: usize = 64;
 
-/// Snapshots taken at one moment: the searched views, the primary views when the searched views
-/// are private companions, and their full-view schema when active.
+/// Snapshots taken as one published state: the searched views, the primary views when they are
+/// wanted for hydration, and their full-view schema when active.
 type Captured = (Vec<Arc<EngineSnapshot>>, Option<Vec<Arc<EngineSnapshot>>>, Option<IndexSchema>);
 
 /// Indexes with the same settings that are searched together, each under a name.
 ///
-/// A search finds what one index with all their documents finds, captured at one moment for the
-/// whole search. How rare a word is, which words a
+/// A search finds what one index with all their documents finds, captured as one published state
+/// across the indexes in this process. How rare a word is, which words a
 /// prefix, a part or a typo stands for, and how a word is corrected or completed is decided by all of
 /// them together. An ID that two of them have counts as two documents.
 ///
@@ -83,25 +83,40 @@ impl<'a> SeveralIndexes<'a> {
 
     /// What each index has now, plus the companion full-view schema when `include_private` is active.
     ///
-    /// Capture is atomic across indexes: every engine's `write_lock` is held while its snapshot is
-    /// taken, so a document moved between indexes cannot be taken twice or missed, and scores are
-    /// computed over one moment. Locks are taken in a fixed global order — primary indexes before
-    /// private companions, then by creation sequence — because a write to an index nests its
-    /// companion's write lock under its own, and two captures over overlapping sets must not
-    /// disagree on order. An engine named twice is locked once. Companion resolution and reader
-    /// refresh finish before any lock is taken (they take `write_lock` themselves), and nothing
-    /// else is locked while the write locks are held: capture is only `ArcSwap` loads, released
-    /// before the search runs on the pinned snapshots. When `include_private` is active the
-    /// primary snapshots are taken in the same locked moment, for hydration.
-    fn now(&self, include_private: bool) -> io::Result<Captured> {
-        // Kept alive until capture ends so a companion engine cannot stop while its core is locked.
+    /// Capture is optimistic and never waits for a writer: load every snapshot, read each
+    /// primary's companion-sync stamp, load every snapshot again, and accept the first set only
+    /// if every `Arc` is identical. The first set stays alive during validation, so its
+    /// addresses cannot be reused, and every publish stores a freshly allocated snapshot — an
+    /// identical `Arc` therefore means nothing published to that index between its two loads.
+    /// The moment of the last first-pass load then had every first-pass snapshot published at
+    /// once, which is the state the search runs on. For a private pair the stamp is read
+    /// between the passes and must equal the captured primary: it is recorded only after the
+    /// companion publish for that primary completes, so an accepted pair belongs to one
+    /// completed write. A primary marked half-published after its companion resolution fails
+    /// the capture closed instead of accepting such a pair. Readers refreshed once, companion
+    /// before its primary, keep the ordering a live reader needs: its companion cannot advance
+    /// past the primary it hydrates from. The primary is refreshed only when `want_primaries`.
+    /// Retries are bounded by `clock`, whose time starts here, before any refresh or load.
+    ///
+    /// This is one published state for handles in this process. A move made of two separate
+    /// writes can still be observed between them — in neither index, or in both if inserted
+    /// first — because those are published states too. Handles in other processes publish
+    /// independently and are not captured at one moment.
+    fn now(
+        &self,
+        include_private: bool,
+        want_primaries: bool,
+        clock: &Clock,
+    ) -> io::Result<Captured> {
+        crate::clock::Ticks::new(clock).look();
+        // Kept alive until capture ends so a companion engine cannot stop while it is read.
         let mut companions: Vec<Option<Arc<TalonEngine>>> = Vec::with_capacity(self.engines.len());
         let mut targets: Vec<Arc<crate::EngineCore>> = Vec::with_capacity(self.engines.len());
         for &engine in &self.engines {
             let priv_eng = if include_private { engine.private_engine()? } else { None };
             let target: &crate::EngineCore = priv_eng.as_deref().map_or(engine, |p| p);
             target.maybe_refresh_reader()?;
-            if include_private {
+            if want_primaries {
                 engine.maybe_refresh_reader()?;
             }
             targets.push(match &priv_eng {
@@ -111,21 +126,64 @@ impl<'a> SeveralIndexes<'a> {
             companions.push(priv_eng);
         }
         let priv_schema = if include_private { Some(targets[0].schema().clone()) } else { None };
-        let mut locked: Vec<Arc<crate::EngineCore>> = Vec::new();
-        for core in targets.iter().chain(self.engines.iter().map(|e| &e.core)) {
-            if !locked.iter().any(|held| held.seq == core.seq) {
-                locked.push(Arc::clone(core));
-            }
-        }
-        locked.sort_by_key(|core| (core.private_companion == Some(true), core.seq));
-        let _held: Vec<_> = locked.iter().map(|core| core.write_lock.lock()).collect();
-        let snaps = targets.iter().map(|core| core.snap.load_full()).collect();
-        let primaries = if include_private {
-            Some(self.engines.iter().map(|e| e.snap.load_full()).collect())
-        } else {
-            None
+        let load_all = || {
+            let snaps: Vec<Arc<EngineSnapshot>> =
+                targets.iter().map(|core| core.snap.load_full()).collect();
+            let primaries: Vec<Option<Arc<EngineSnapshot>>> = if include_private {
+                self.engines.iter().map(|e| Some(e.snap.load_full())).collect()
+            } else {
+                vec![None; self.engines.len()]
+            };
+            (snaps, primaries)
         };
-        Ok((snaps, primaries, priv_schema))
+        loop {
+            crate::clock::Ticks::new(clock).look();
+            let first = load_all();
+            let stamps: Vec<Option<(u64, u64)>> = if include_private {
+                self.engines.iter().map(|e| *e.private_synced.lock()).collect()
+            } else {
+                Vec::new()
+            };
+            let second = load_all();
+            if include_private {
+                for (i, &engine) in self.engines.iter().enumerate() {
+                    if companions[i].is_some()
+                        && engine.half_published.load(std::sync::atomic::Ordering::Acquire)
+                    {
+                        return Err(io::Error::other(crate::private_out_of_sync()));
+                    }
+                }
+            }
+            let same = first.0.iter().zip(&second.0).all(|(a, b)| Arc::ptr_eq(a, b))
+                && first.1.iter().zip(&second.1).all(|(a, b)| match (a, b) {
+                    (Some(x), Some(y)) => Arc::ptr_eq(x, y),
+                    (None, None) => true,
+                    _ => false,
+                });
+            let synced =
+                stamps.iter().zip(&first.1).all(|(stamp, primary)| match (stamp, primary) {
+                    (Some(stamp), Some(primary)) => {
+                        *stamp == (primary.generation, primary.wal_offset)
+                    }
+                    _ => true,
+                });
+            if same && synced {
+                let (snaps, primaries) = first;
+                let primaries: Option<Vec<Arc<EngineSnapshot>>> = if want_primaries {
+                    Some(
+                        primaries
+                            .into_iter()
+                            .map(|p| p.expect("loaded whenever include_private is active"))
+                            .collect(),
+                    )
+                } else {
+                    None
+                };
+                return Ok((snaps, primaries, priv_schema));
+            }
+            #[cfg(not(target_family = "wasm"))]
+            std::thread::yield_now();
+        }
     }
 
     /// Like [`crate::EngineCore::search`]. Each hit names its index. Equal scores come in the order of a single
@@ -140,8 +198,11 @@ impl<'a> SeveralIndexes<'a> {
         }
         whole(|| {
             let use_private = req.include_private && self.schema().fields.has_private();
-            // Companion and primary snapshots come from the same locked moment (see `now`).
-            let (now, primaries, priv_schema) = self.now(use_private)?;
+            // One clock for capture and execution, so both share the request's time budget.
+            let clock = req.clock();
+            // Companion and primary snapshots are validated as one completed pair (see `now`).
+            let (now, primaries, priv_schema) =
+                self.now(use_private, use_private && req.include_docs, &clock)?;
             let primary_now = if use_private && req.include_docs { primaries } else { None };
             let keys = self.mapper().has_string_ids();
             let req = &*self.with_number(req);
@@ -153,13 +214,8 @@ impl<'a> SeveralIndexes<'a> {
                 Cow::Borrowed(req)
             };
             let schema = priv_schema.as_ref().unwrap_or_else(|| self.schema());
-            let mut found = execute_spelled(
-                &self.parts(&now, &effective.clock()),
-                schema,
-                &effective,
-                keys,
-                false,
-            )?;
+            let mut found =
+                execute_spelled(&self.parts(&now, &clock), schema, &effective, keys, false)?;
             if let Some(primaries) = primary_now {
                 let clock = req.clock();
                 let ticks = crate::clock::Ticks::new(&clock);
@@ -227,9 +283,9 @@ impl<'a> SeveralIndexes<'a> {
         self.schema().check_customer_filter(&req.filter)?;
         whole(|| {
             let use_private = req.include_private && self.schema().fields.has_private();
-            let (now, _primaries, priv_schema) = self.now(use_private)?;
-            let limit = req.limit.clamp(1, MAX_COMPLETIONS);
             let clock = req.clock();
+            let (now, _primaries, priv_schema) = self.now(use_private, false, &clock)?;
+            let limit = req.limit.clamp(1, MAX_COMPLETIONS);
             let parts = self.parts(&now, &clock);
             let schema = priv_schema.as_ref().unwrap_or_else(|| self.schema());
             let completions = complete(&parts, schema, &req.q, &req.filter, limit)?;

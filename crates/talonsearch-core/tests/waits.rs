@@ -63,8 +63,72 @@ fn searches_in_memory_go_on_beside_writes_and_other_searches() {
         start(Box::new(searches.clone()), true);
     }
     start(Box::new(searches), false);
-    let (writer, few) = (Arc::clone(&engine), docs(0..5));
-    start(Box::new(move || assert_eq!(writer.upsert(few.clone()).unwrap(), 5)), false);
+    // At least 64 documents: a batch that large is prepared in parallel under the write lock.
+    let (writer, few) = (Arc::clone(&engine), docs(0..100));
+    start(Box::new(move || assert_eq!(writer.upsert(few.clone()).unwrap(), 100)), false);
+    drop(done);
+    std::thread::sleep(Duration::from_secs(3));
+    over.store(true, Ordering::Relaxed);
+    let end: Result<(), _> = all_done.recv_timeout(Duration::from_secs(60));
+    assert_eq!(end, Err(mpsc::RecvTimeoutError::Disconnected), "they wait for each other");
+    drop(engine);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The same beside a writer preparing batches of at least 64 documents, with every search on a
+/// pool of one worker: capture must never make that worker wait for the writer's parallel work.
+#[test]
+fn searches_on_a_one_worker_pool_complete_beside_a_large_batch_writer() {
+    let dir = std::env::temp_dir().join(format!("talon_waits_one_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let schema =
+        serde_json::from_value(json!({ "fields": { "title": "title", "tags": "filter" } }))
+            .unwrap();
+    let engine = Arc::new(TalonEngine::create_empty(&dir, schema).unwrap());
+    let docs = |ids: std::ops::Range<usize>| {
+        let docs = serde_json::Value::from_iter(
+            ids.map(|id| json!({ "id": id, "title": "mug", "tags": [id % 4] })),
+        );
+        engine.mapper().docs_from_value(docs).unwrap()
+    };
+    engine.upsert(docs(0..500)).unwrap();
+    let asked = json!({ "query": "mug", "search_timeout_ms": 0 });
+    let asked: SearchBody = serde_json::from_value(asked).unwrap();
+    let asked = asked.into_search_request(engine.mapper()).unwrap();
+    let batch = docs(0..100);
+
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+    let over = Arc::new(AtomicBool::new(false));
+    let (done, all_done) = mpsc::channel();
+    {
+        let (engine, batch, over, done) =
+            (Arc::clone(&engine), batch.clone(), Arc::clone(&over), done.clone());
+        pool.spawn(move || {
+            while !over.load(Ordering::Relaxed) {
+                assert_eq!(engine.upsert(batch.clone()).unwrap(), 100);
+            }
+            drop(done);
+        });
+    }
+    {
+        let (engine, asked, over, done) =
+            (Arc::clone(&engine), asked.clone(), Arc::clone(&over), done.clone());
+        std::thread::spawn(move || {
+            while !over.load(Ordering::Relaxed) {
+                let twice = SeveralIndexes::new(vec![("a", &engine), ("b", &engine)]).unwrap();
+                assert_eq!(twice.search(&asked).unwrap().hits.len(), asked.limit);
+            }
+            drop(done);
+        });
+    }
+    for _ in 0..20 {
+        let (engine, asked, done) = (Arc::clone(&engine), asked.clone(), done.clone());
+        pool.spawn(move || {
+            let twice = SeveralIndexes::new(vec![("a", &engine), ("b", &engine)]).unwrap();
+            assert_eq!(twice.search(&asked).unwrap().hits.len(), asked.limit);
+            drop(done);
+        });
+    }
     drop(done);
     std::thread::sleep(Duration::from_secs(3));
     over.store(true, Ordering::Relaxed);

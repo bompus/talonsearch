@@ -190,15 +190,12 @@ use std::fs::{self, File};
 use std::io::{Cursor, ErrorKind, Write};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
 /// So many documents never go into memory at once, not even from several writers together: a table there
 /// has room for 2^24.
 pub const HUGE_BATCH_DOCS: usize = 1 << 18;
-
-/// Creation order of every engine, for locking several engines' `write_lock`s in one fixed order.
-static NEXT_ENGINE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Default worker thread count derived from host parallelism (never hardcoded to 4).
 pub fn default_threads() -> usize {
@@ -695,8 +692,6 @@ pub struct EngineCore {
     sync: Mutex<Option<ingest::SyncState>>,
     snap: ArcSwap<EngineSnapshot>,
     write_lock: Mutex<()>,
-    /// This engine's creation sequence, unique in the process (see `NEXT_ENGINE_SEQ`).
-    seq: u64,
     _writer_flock: Option<File>,
     shm_writer: Option<ShmWriter>,
     shm_reader: Option<ShmReader>,
@@ -1024,7 +1019,6 @@ impl TalonEngine {
             schema,
             snap: ArcSwap::from_pointee(snapshot),
             write_lock: Mutex::new(()),
-            seq: NEXT_ENGINE_SEQ.fetch_add(1, Ordering::Relaxed),
             _writer_flock: None,
             shm_writer: None,
             shm_reader: None,
@@ -1324,7 +1318,6 @@ impl TalonEngine {
             schema,
             snap: ArcSwap::from_pointee(snapshot),
             write_lock: Mutex::new(()),
-            seq: NEXT_ENGINE_SEQ.fetch_add(1, Ordering::Relaxed),
             _writer_flock: writer_flock,
             shm_writer,
             shm_reader,
@@ -1417,6 +1410,11 @@ impl EngineSnapshot {
     fn check_ids(&self) -> std::io::Result<()> {
         self.segments().iter().try_for_each(|seg| seg.check_ids())
     }
+}
+
+/// Why a private view refuses to answer after a write failed halfway through publishing it.
+pub(crate) fn private_out_of_sync() -> &'static str {
+    "private index is out of sync after a failed write; reopen the index to rebuild it"
 }
 
 impl EngineCore {
@@ -1694,19 +1692,24 @@ impl EngineCore {
 
     /// Advances `primary.sync` across a primary-only generation bump (flush/merge) only when
     /// `private/` was already synced with `before`, ensuring a diverged `private/` is never
-    /// stamped current.
+    /// stamped current. A stamp past `before` in the same generation also counts: the writes it
+    /// covers completed their companion half before recording it, and this call runs under the
+    /// write lock, so no companion write is in flight while it is decided.
     pub(crate) fn advance_private_sync(&self, before: (u64, u64), after: (u64, u64)) {
         let Some(priv_eng) = &self.private else {
             return;
         };
-        if *self.private_synced.lock() != Some(before) {
+        let through_before = |synced: &Option<(u64, u64)>| {
+            synced.is_some_and(|(generation, wal)| generation == before.0 && wal >= before.1)
+        };
+        if !through_before(&self.private_synced.lock()) {
             return;
         }
         if priv_eng.load().sync_wal().is_err() {
             return;
         }
         let mut synced = self.private_synced.lock();
-        if *synced == Some(before) {
+        if through_before(&synced) {
             *synced = Some(after);
             if !self.root_dir.as_os_str().is_empty() {
                 let _ = write_private_sync(&self.root_dir.join("private"), after.0, after.1);
@@ -2474,9 +2477,7 @@ impl EngineCore {
             return Ok(None);
         };
         if self.half_published.load(Ordering::Acquire) {
-            return Err(std::io::Error::other(
-                "private index is out of sync after a failed write; reopen the index to rebuild it",
-            ));
+            return Err(std::io::Error::other(private_out_of_sync()));
         }
         let cur = slot.load_full();
         let priv_shm = self.root_dir.join("private").join("state.shm");

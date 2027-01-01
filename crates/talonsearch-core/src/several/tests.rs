@@ -510,11 +510,11 @@ fn several_indexes_answer_as_one_with_their_segments() {
         several[3].upsert_batch_live(live).unwrap();
 
         let all = SeveralIndexes::new(NAMES.into_iter().zip(&several).collect()).unwrap();
-        let (now, _, _) = all.now(false).unwrap();
+        let clock = Clock::new(Some(0), None);
+        let (now, _, _) = all.now(false, false, &clock).unwrap();
         let segments: Vec<_> = now.iter().flat_map(|s| &s.segments).cloned().collect();
         let tombstones: Vec<_> = now.iter().flat_map(|s| &s.tombstones).cloned().collect();
         let l0: &L0Memtable = &now[3].l0;
-        let clock = Clock::new(Some(0), None);
         let one = [Part::new(None, &segments, &tombstones, l0, &clock)];
         for _ in 0..150 {
             let req = rng.request();
@@ -779,70 +779,275 @@ fn pages_over_several_indexes_have_each_text_id_once() {
     }
 }
 
-/// A document moved from one index to another while a multi-index search captures its snapshots
-/// is found exactly once: capture holds every index's write lock, so the move's delete from the
-/// first index cannot land between the snapshots. Holding the second index's write lock pauses
-/// capture after the first index is locked (engines lock in creation order, not list order).
+/// A move made of two separate writes is seen between them, in both orders; while such moves
+/// run concurrently, capture only ever returns one published state across the indexes: never
+/// both indexes for a delete-first move, and never a score from a state that did not exist.
 #[test]
-fn a_move_during_capture_is_found_once_in_either_list_order() {
-    for reversed in [false, true] {
-        let dir = TempDir::of("several", "move_during_capture", false);
-        let schema = IndexSchema::default();
-        let (a, b) = (dir.create("a", &schema), dir.create("b", &schema));
-        let doc = |id: u64, title: &str| DocInput {
-            id,
-            title: title.to_owned(),
-            body: "common filler words here".to_owned(),
-            ..DocInput::default()
-        };
-        let moving = doc(7, "quixotic lantern");
-        a.upsert_batch_live(vec![moving.clone(), doc(1, "common one"), doc(2, "common two")])
-            .unwrap();
-        b.upsert_batch_live(vec![doc(10, "common ten"), doc(11, "common eleven")]).unwrap();
-        let several = if reversed {
-            SeveralIndexes::new(vec![("b", &b), ("a", &a)]).unwrap()
-        } else {
-            SeveralIndexes::new(vec![("a", &a), ("b", &b)]).unwrap()
-        };
-        let req = parse_query("quixotic", 10);
-        let baseline = several.search(&req).unwrap();
-        assert_eq!(baseline.total_hits, 1);
-        assert_eq!(baseline.hits[0].index.as_deref(), Some("a"));
+fn a_two_write_move_is_seen_between_its_writes_and_never_torn() {
+    let dir = TempDir::of("several", "move_between_writes", false);
+    let schema = IndexSchema::default();
+    let (a, b) = (dir.create("a", &schema), dir.create("b", &schema));
+    let doc = |id: u64, title: &str| DocInput {
+        id,
+        title: title.to_owned(),
+        body: "common filler words here".to_owned(),
+        ..DocInput::default()
+    };
+    let moving = doc(7, "quixotic lantern");
+    a.upsert_batch_live(vec![moving.clone(), doc(1, "common one"), doc(2, "common two")]).unwrap();
+    b.upsert_batch_live(vec![doc(10, "common ten"), doc(11, "common eleven")]).unwrap();
+    let several = SeveralIndexes::new(vec![("a", &a), ("b", &b)]).unwrap();
+    let req = parse_query("quixotic", 10);
+    let score_in_a = several.search(&req).unwrap().hits[0].score.to_bits();
 
-        let mut captured = false;
-        let found = std::thread::scope(|threads| {
-            // Pause capture mid-way: it holds `a`'s write lock and waits for `b`'s.
-            let held_b = b.write_lock.lock();
-            let searching = threads.spawn(|| several.search(&req));
-            for _ in 0..5000 {
-                if a.write_lock.try_lock().is_none() {
-                    captured = true;
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
-            let (about_to_move, ready) = std::sync::mpsc::channel();
-            let (a, b, moving) = (&a, &b, &moving);
-            threads.spawn(move || {
-                about_to_move.send(()).unwrap();
+    // Delete first, then insert: between the writes the document is in neither index.
+    a.delete_live(7).unwrap();
+    assert_eq!(several.search(&req).unwrap().total_hits, 0);
+    b.upsert_batch_live(vec![moving.clone()]).unwrap();
+    let in_b = several.search(&req).unwrap();
+    assert_eq!(in_b.total_hits, 1);
+    assert_eq!(in_b.hits[0].index.as_deref(), Some("b"));
+    let score_in_b = in_b.hits[0].score.to_bits();
+
+    // Insert first, then delete: between the writes it is in both, counting as two documents.
+    a.upsert_batch_live(vec![moving.clone()]).unwrap();
+    assert_eq!(several.search(&req).unwrap().total_hits, 2);
+    b.delete_live(7).unwrap();
+    assert_eq!(several.search(&req).unwrap().total_hits, 1);
+
+    // Concurrent delete-first moves in both directions: each answer is one published state.
+    let done = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|threads| {
+        threads.spawn(|| {
+            for _ in 0..40 {
                 a.delete_live(7).unwrap();
                 b.upsert_batch_live(vec![moving.clone()]).unwrap();
-            });
-            ready.recv().unwrap();
-            drop(held_b);
-            searching.join().unwrap()
+                b.delete_live(7).unwrap();
+                a.upsert_batch_live(vec![moving.clone()]).unwrap();
+            }
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
         });
-        assert!(captured, "capture never held a's write lock; snapshots are not taken atomically");
-        let found = found.unwrap();
-        assert_eq!(found.total_hits, 1, "{found:?}");
-        assert_eq!(found.hits.len(), 1, "{found:?}");
-        assert_eq!(found.hits[0].id, 7);
-        assert_eq!(found.hits[0].index.as_deref(), Some("a"), "{found:?}");
-        assert_eq!(found.hits[0].score.to_bits(), baseline.hits[0].score.to_bits());
-        let settled = several.search(&req).unwrap();
-        assert_eq!(settled.total_hits, 1);
-        assert_eq!(settled.hits[0].index.as_deref(), Some("b"));
+        while !done.load(std::sync::atomic::Ordering::Relaxed) {
+            let found = several.search(&req).unwrap();
+            assert!(found.total_hits <= 1, "{found:?}");
+            if found.total_hits == 1 {
+                let hit = &found.hits[0];
+                let want = match hit.index.as_deref() {
+                    Some("a") => score_in_a,
+                    Some("b") => score_in_b,
+                    other => panic!("unexpected index {other:?}"),
+                };
+                assert_eq!(hit.score.to_bits(), want, "{found:?}");
+            }
+        }
+    });
+}
+
+/// Capture never waits for a writer: beside a writer paused mid-ingest under its write lock,
+/// search and complete answer from the pre-write snapshots promptly, even with a 20 ms limit.
+#[test]
+fn capture_does_not_wait_for_a_blocked_writer() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = TempDir::of("several", "capture_blocked_writer", false);
+    let schema = IndexSchema::default();
+    let (a, b) = (dir.create("a", &schema), dir.create("b", &schema));
+    let doc =
+        |id: u64, title: &str| DocInput { id, title: title.to_owned(), ..DocInput::default() };
+    a.upsert_batch_live(vec![doc(7, "quixotic lantern")]).unwrap();
+    b.upsert_batch_live(vec![doc(8, "common filler")]).unwrap();
+    let several = SeveralIndexes::new(vec![("a", &a), ("b", &b)]).unwrap();
+
+    let paused = std::sync::Arc::new(AtomicBool::new(false));
+    let release = std::sync::Arc::new(AtomicBool::new(false));
+    let hook: crate::maintenance::Hook = {
+        let (paused, release) = (std::sync::Arc::clone(&paused), std::sync::Arc::clone(&release));
+        std::sync::Arc::new(move |core, at, _| {
+            if at == "before the manifest"
+                && !core.root_dir.ends_with("private")
+                && !paused.swap(true, Ordering::Relaxed)
+            {
+                while !release.load(Ordering::Relaxed) {
+                    std::thread::yield_now();
+                }
+            }
+        })
+    };
+    *a.crash_test.lock() = Some(hook);
+
+    let mut req = parse_query("quixotic", 10);
+    req.search_timeout_ms = Some(20);
+    let (search_tx, search_rx) = std::sync::mpsc::channel();
+    let (complete_tx, complete_rx) = std::sync::mpsc::channel();
+    std::thread::scope(|threads| {
+        threads.spawn(|| {
+            a.ingest_segment_from_docs(&[doc(9, "later quixotic")], 1).unwrap();
+        });
+        for _ in 0..5000 {
+            if paused.load(Ordering::Relaxed) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(paused.load(Ordering::Relaxed), "writer never reached the pause");
+
+        let (tx, req, several) = (&search_tx, &req, &several);
+        threads.spawn(move || {
+            let _ = tx.send(several.search(req));
+        });
+        match search_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(Ok(found)) => {
+                assert_eq!(found.total_hits, 1, "{found:?}");
+                assert_eq!(found.hits[0].index.as_deref(), Some("a"));
+            }
+            Ok(Err(e)) => panic!("search beside a blocked writer failed: {e}"),
+            Err(_) => {
+                release.store(true, Ordering::Relaxed);
+                panic!("search waited for the blocked writer");
+            }
+        }
+
+        let tx = &complete_tx;
+        threads.spawn(move || {
+            let _ = tx.send(several.complete(&CompleteRequest::new("quix")));
+        });
+        match complete_rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            Ok(Ok(done)) => assert!(done.completions.iter().any(|w| w == "quixotic"), "{done:?}"),
+            Ok(Err(e)) => panic!("complete beside a blocked writer failed: {e}"),
+            Err(_) => {
+                release.store(true, Ordering::Relaxed);
+                panic!("complete waited for the blocked writer");
+            }
+        }
+        release.store(true, Ordering::Relaxed);
+    });
+    *a.crash_test.lock() = None;
+}
+
+fn private_schema() -> IndexSchema {
+    serde_json::from_value(json!({ "fields": { "title": "title", "notes": "private" } })).unwrap()
+}
+
+/// A private hit is always hydrated from the primary of the same completed write: while a
+/// writer alternates a document's title and private term, no answer pairs one write's private
+/// term with the other write's title.
+#[test]
+fn private_hits_hydrate_from_the_same_completed_write() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = TempDir::of("several", "private_pair", false);
+    let eng = dir.create("a", &private_schema());
+    let docs = |title: &str, notes: &str| {
+        eng.mapper()
+            .parse_docs(format!(r#"[{{"id":1,"title":"{title}","notes":"{notes}"}}]"#).as_bytes())
+            .unwrap()
+    };
+    eng.upsert_batch_live(docs("First Title", "oldterm")).unwrap();
+    let several = SeveralIndexes::new(vec![("a", &eng)]).unwrap();
+    let done = AtomicBool::new(false);
+    std::thread::scope(|threads| {
+        threads.spawn(|| {
+            let mut flip = false;
+            while !done.load(Ordering::Relaxed) {
+                flip = !flip;
+                let next = if flip {
+                    docs("Second Title", "newterm")
+                } else {
+                    docs("First Title", "oldterm")
+                };
+                eng.upsert_batch_live(next).unwrap();
+            }
+        });
+        for _ in 0..150 {
+            for (term, title) in [("oldterm", "First Title"), ("newterm", "Second Title")] {
+                let mut req = parse_query(term, 10);
+                req.include_private = true;
+                req.include_docs = true;
+                req.search_timeout_ms = Some(0);
+                let found = several.search(&req).unwrap();
+                if let Some(hit) = found.hits.first() {
+                    assert_eq!(
+                        hit.doc.as_ref().expect("a private hit must hydrate").title,
+                        title,
+                        "{term}: {found:?}"
+                    );
+                }
+            }
+        }
+        done.store(true, Ordering::Relaxed);
+    });
+}
+
+/// A private capture that started while a write was publishing returns the out-of-sync error
+/// when that write fails its companion half, instead of accepting the torn pair.
+#[cfg(unix)]
+#[test]
+fn a_private_capture_waiting_on_a_failed_write_returns_out_of_sync() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = TempDir::of("several", "private_half_published", false);
+    let eng = dir.create("a", &private_schema());
+    let docs = |title: &str, notes: &str| {
+        eng.mapper()
+            .parse_docs(format!(r#"[{{"id":1,"title":"{title}","notes":"{notes}"}}]"#).as_bytes())
+            .unwrap()
+    };
+    // In a segment, so the writer's flush is a no-op and the pause lands in its ingest.
+    eng.ingest_segment_from_docs(&docs("First Title", "oldterm"), 1).unwrap();
+
+    let paused = std::sync::Arc::new(AtomicBool::new(false));
+    let release = std::sync::Arc::new(AtomicBool::new(false));
+    let hook: crate::maintenance::Hook = {
+        let (paused, release) = (std::sync::Arc::clone(&paused), std::sync::Arc::clone(&release));
+        std::sync::Arc::new(move |core, at, _| {
+            if at == "before the manifest"
+                && core.root_dir.ends_with("private")
+                && !paused.swap(true, Ordering::Relaxed)
+            {
+                while !release.load(Ordering::Relaxed) {
+                    std::thread::yield_now();
+                }
+            }
+        })
+    };
+    {
+        let companion = eng.private.as_ref().unwrap().load_full();
+        *companion.crash_test.lock() = Some(hook);
     }
+    let several = SeveralIndexes::new(vec![("a", &eng)]).unwrap();
+    let private_dir = dir.0.join("a").join("private");
+
+    let next = docs("Second Title", "newterm");
+    let mut req = parse_query("oldterm", 10);
+    req.include_private = true;
+    req.include_docs = true;
+    req.search_timeout_ms = Some(0);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let received = std::thread::scope(|threads| {
+        let (next, eng) = (&next, &eng);
+        threads.spawn(move || {
+            eng.ingest_segment_from_docs(next, 1).unwrap_err();
+        });
+        for _ in 0..5000 {
+            if paused.load(Ordering::Relaxed) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(paused.load(Ordering::Relaxed), "writer never reached the companion pause");
+
+        let (tx, req) = (&tx, &req);
+        threads.spawn(move || {
+            let _ = tx.send(several.search(req));
+        });
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        std::fs::set_permissions(&private_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        release.store(true, Ordering::Relaxed);
+        rx.recv_timeout(std::time::Duration::from_secs(10))
+    });
+    std::fs::set_permissions(&private_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let err = received
+        .expect("private capture timed out instead of failing closed")
+        .expect_err("a capture waiting on the failed write must not accept its pair");
+    assert!(err.to_string().contains("out of sync"), "{err}");
 }
 
 fn refused(indexes: Vec<(&str, &TalonEngine)>) -> String {
