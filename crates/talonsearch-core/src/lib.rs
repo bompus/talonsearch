@@ -5164,6 +5164,61 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// A year-0 document sits in no chunk year list (`DocPacker::add` lists only nonzero
+    /// years; it joins the year-0 bitmap through `add_rest`), so the zonemap must still say
+    /// 0 for a segment holding one. Otherwise a `year_max` below its other years would skip
+    /// the segment and lose it.
+    #[test]
+    fn zonemap_bounds_include_year_zero_documents() {
+        let dir = std::env::temp_dir().join(format!("talon_zonemap_year0_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let eng = TalonEngine::open_or_create(&dir, IndexSchema::default()).unwrap();
+        let docs: Vec<DocInput> = vec![
+            DocInput { id: 1, year: 0, title: "sharedword yearless".into(), ..DocInput::default() },
+            DocInput { id: 2, year: 2010, title: "sharedword dated".into(), ..DocInput::default() },
+        ];
+        eng.ingest_segment_from_docs(&docs, 1).unwrap();
+        assert_eq!(eng.segment_count(), 1);
+        let mut written = Vec::new();
+        for entry in fs::read_dir(&dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir()
+                && entry.file_name().to_string_lossy().starts_with("seg_")
+                && path.join("meta.json").exists()
+            {
+                let meta: SegmentMeta =
+                    serde_json::from_slice(&fs::read(path.join("meta.json")).unwrap()).unwrap();
+                if meta.doc_count > 0 {
+                    written.push(meta);
+                }
+            }
+        }
+        assert_eq!(written.len(), 1);
+        assert_eq!(written[0].year_min, Some(0));
+        assert_eq!(written[0].year_max, Some(2010));
+
+        // search: a year range ending below 2010 still finds the year-0 document.
+        let mut req = parse_query("sharedword", 100);
+        req.filter.year_max = Some(2005);
+        let hits: Vec<u64> = eng.search(&req).unwrap().hits.into_iter().map(|h| h.id).collect();
+        assert_eq!(hits, vec![1]);
+        // searchIds: the ids path skips the same way and must not lose it either.
+        let mut found = eng.search_ids(&req, None).unwrap();
+        let mut ids = Vec::new();
+        while found.left() > 0 {
+            found.read_numbers(&mut ids);
+        }
+        assert_eq!(ids, vec![1]);
+        // And a range starting after 2010 finds nothing, in both paths.
+        let mut req = parse_query("sharedword", 100);
+        req.filter.year_min = Some(2011);
+        assert_eq!(eng.search(&req).unwrap().total_hits, 0);
+        assert_eq!(eng.search_ids(&req, None).unwrap().total(), 0);
+        drop(eng);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_file_of_deleted_documents_is_what_was_written_whatever_an_older_one_holds() {
         let dir = std::env::temp_dir().join(format!("talon_tombs_{}", std::process::id()));

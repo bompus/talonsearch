@@ -1799,14 +1799,22 @@ fn write_segment(
     let sum = |field: usize| lens.iter().map(|len| u64::from(len[field])).sum::<u64>();
     let (sum_t, sum_c, sum_b, sum_h) = (sum(0), sum(1), sum(2), sum(3));
 
-    // Zonemap bounds over the documents written here: every chunk lists each document under its
-    // own year, so the chunk year keys span the segment's years exactly.
-    let (year_min, year_max) = chunks
-        .iter()
-        .flat_map(|ch| ch.years.keys())
-        .fold((None::<u32>, None::<u32>), |(lo, hi), &y| {
-            (Some(lo.map_or(y, |lo| lo.min(y))), Some(hi.map_or(y, |hi| hi.max(y))))
-        });
+    // Zonemap bounds over the documents written here. Chunk year keys span the nonzero years
+    // (`DocPacker::add` lists only those; year-0 documents join the year-0 bitmap in
+    // `roaring.bin` through `add_rest`), so a chunk whose year lists cover fewer documents
+    // than it holds has year-0 documents and 0 folds into both bounds.
+    let (year_min, year_max) = chunks.iter().fold((None::<u32>, None::<u32>), |(lo, hi), ch| {
+        let fold = |(lo, hi): (Option<u32>, Option<u32>), y: &u32| {
+            (Some(lo.map_or(*y, |lo| lo.min(*y))), Some(hi.map_or(*y, |hi| hi.max(*y))))
+        };
+        let covered: usize = ch.years.values().map(Vec::len).sum();
+        let (lo, hi) = ch.years.keys().fold((lo, hi), fold);
+        if covered < ch.doc_ids.len() {
+            fold((lo, hi), &0)
+        } else {
+            (lo, hi)
+        }
+    });
 
     let avgdl_title = (sum_t as f32) / (global_docs.max(1) as f32);
     let avgdl_code = (sum_c as f32) / (global_docs.max(1) as f32);
