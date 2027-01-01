@@ -226,30 +226,94 @@ index 25faa649..8c6b7be1 100644
      }
  }
 diff --git a/src/malloc/tests/own_process.rs b/src/malloc/tests/own_process.rs
-index bcbf9f68..9a0f68a0 100644
+index bcbf9f6..ea9fa53 100644
 --- a/src/malloc/tests/own_process.rs
 +++ b/src/malloc/tests/own_process.rs
-@@ -75,10 +75,16 @@ fn count_resident(blocks: &[usize]) -> usize {
+@@ -74,11 +74,48 @@ fn count_resident(blocks: &[usize]) -> usize {
+     blocks.iter().filter(is_resident).count()
  }
  
- fn is_given_back_soon(blocks: &[usize]) -> bool {
--    (0..10_000).any(|_| {
-+    // Deadline by wall clock: under runner load each mincore scan stretches, and the
-+    // scavenger thread needs real time and CPU to run.
++/// Polls until no block is resident, sampled three times over at least 50ms so a
++/// single recollapsed page cannot pass or fail the test, within a 30s wall-clock
++/// deadline. Returns the last resident count and the highest count seen, for the
++/// failure message. Backing off to a 10ms poll leaves CPU for the scavenger thread
++/// it is waiting on, which a 1ms mincore scan starves on a throttled runner.
++fn poll_given_back(blocks: &[usize]) -> (usize, usize) {
 +    let start = std::time::Instant::now();
++    let (mut resident, mut zero_samples) = (blocks.len(), 0);
++    let mut peak = resident;
++    let mut delay = Duration::from_millis(1);
 +    while start.elapsed() < Duration::from_secs(30) {
-         thread::sleep(Duration::from_millis(1));
--        count_resident(blocks) == 0
--    })
-+        if count_resident(blocks) == 0 {
-+            return true;
++        thread::sleep(delay);
++        delay = (delay + delay).min(Duration::from_millis(10));
++        resident = count_resident(blocks);
++        peak = peak.max(resident);
++        if resident == 0 {
++            zero_samples += 1;
++            if zero_samples >= 3 && start.elapsed() >= Duration::from_millis(50) {
++                break;
++            }
++        } else {
++            zero_samples = 0;
 +        }
 +    }
-+    false
++    (resident, peak)
++}
++
+ fn is_given_back_soon(blocks: &[usize]) -> bool {
+-    (0..10_000).any(|_| {
+-        thread::sleep(Duration::from_millis(1));
+-        count_resident(blocks) == 0
+-    })
++    poll_given_back(blocks).0 == 0
++}
++
++/// Keeps `blocks` (16 KiB each) on ordinary pages. mincore is the witness in these
++/// tests, and a punched hole in a huge-page-backed range can collapse again within
++/// milliseconds and read resident once more, however long the scavenger is given;
++/// see the idle-thread test in allocator.rs. Advising each block's range keeps the
++/// witness at system-page granularity on any THP setting or allocator option.
++fn keep_on_ordinary_pages(blocks: &[usize]) {
++    for &block in blocks {
++        let page = block & !(page_size() - 1);
++        // SAFETY: the range is the block's own, inside its slab.
++        unsafe { libc::madvise(at(page), 16 * KIB, libc::MADV_NOHUGEPAGE) };
++    }
  }
  
  #[test]
-@@ -212,13 +218,26 @@ fn what_is_freed_in_the_swept_pages_of_a_sleeping_thread_is_given_back() {
+@@ -197,13 +234,28 @@ fn what_is_freed_in_the_swept_pages_of_a_sleeping_thread_is_given_back() {
+         Opt::PurgeHolesMinInterval.set(0);
+         let mut blocks = allocate(256, 16 * KIB);
+         let [own, first, second] = [1, 2, 3].map(|it| one_of_each_slab(&mut blocks, it * 16 * KIB));
++        for group in [&own, &first, &second] {
++            keep_on_ordinary_pages(group);
++        }
+         free(&own);
+         // SAFETY: this thread allocates and frees nothing before the end.
+         assert!(unsafe { mi_on_thread_idle_start() });
+-        assert!(is_given_back_soon(&own));
++        let (resident, peak) = poll_given_back(&own);
++        assert_eq!(
++            resident,
++            0,
++            "{resident} of {} own blocks still resident (peak {peak}) after scavenger deadline",
++            own.len()
++        );
+         for blocks in [first, second] {
+             on_another_thread(|| free(&blocks));
+-            assert!(is_given_back_soon(&blocks));
++            let (resident, peak) = poll_given_back(&blocks);
++            assert_eq!(
++                resident,
++                0,
++                "{resident} of {} remotely freed blocks still resident (peak {peak}) after scavenger deadline",
++                blocks.len()
++            );
+         }
+         mi_on_thread_idle_end();
+     });
+@@ -212,13 +264,26 @@ fn what_is_freed_in_the_swept_pages_of_a_sleeping_thread_is_given_back() {
  #[test]
  fn what_is_freed_in_a_swept_orphan_is_given_back() {
      in_own_process(|| {
