@@ -333,7 +333,11 @@ impl EngineManifest {
     /// Reads what `manifest.json` of the index in `root_dir` has. Every name in it is one that an index gives
     /// a file of its own, and no segment is a link, so what it names is in this folder and may be deleted.
     fn read(root_dir: &Path, raw: &[u8]) -> std::io::Result<Self> {
-        let manifest = Self::parse(root_dir, raw)?;
+        let wrong = |e: String| std::io::Error::new(ErrorKind::InvalidData, e);
+        let manifest: Self = serde_json::from_slice(raw).map_err(|e| wrong(e.to_string()))?;
+        // Verify the seal before any structural validation: a damaged manifest whose
+        // edited bytes also fail name checks must surface as typed damage, not as a
+        // plain InvalidData that refresh paths treat as retryable.
         if manifest.hash != 0 {
             let computed = manifest.sealed_hash()?;
             if computed != manifest.hash {
@@ -352,14 +356,22 @@ impl EngineManifest {
                 .into());
             }
         }
+        Self::check_segment_names(root_dir, &manifest)?;
         Ok(manifest)
     }
 
     /// Parses and structurally checks a manifest without verifying its sealed hash.
-    /// Callers that skip verification must have verified these exact bytes themselves.
+    /// Callers that skip verification must have verified these exact bytes themselves;
+    /// structural validation still runs on this path.
     fn parse(root_dir: &Path, raw: &[u8]) -> std::io::Result<Self> {
         let wrong = |e: String| std::io::Error::new(ErrorKind::InvalidData, e);
         let manifest: Self = serde_json::from_slice(raw).map_err(|e| wrong(e.to_string()))?;
+        Self::check_segment_names(root_dir, &manifest)?;
+        Ok(manifest)
+    }
+
+    fn check_segment_names(root_dir: &Path, manifest: &Self) -> std::io::Result<()> {
+        let wrong = |e: String| std::io::Error::new(ErrorKind::InvalidData, e);
         for ManifestSegment { name, tombstone_file } in &manifest.segments {
             let deletions = tombstone_file.as_deref().filter(|name| !is_tombstone_name(name));
             if let Some(name) = deletions.or((!is_segment_name(name)).then_some(name)) {
@@ -378,7 +390,7 @@ impl EngineManifest {
                 )));
             }
         }
-        Ok(manifest)
+        Ok(())
     }
 
     fn effective_next_seg_id(&self) -> u64 {
@@ -7349,6 +7361,8 @@ mod tests {
                 .unwrap();
             eng.upsert_batch_live(docs).unwrap();
             eng.flush_l0(1).unwrap();
+            eng.mark_complete(name).unwrap();
+            eng.flush_l0(1).unwrap();
             let reader = TalonEngine::open_read_only_live(&dir).unwrap();
             (dir, eng, reader)
         };
@@ -7365,6 +7379,11 @@ mod tests {
             include_private: true,
             ..Default::default()
         };
+        assert_ne!(
+            fs::read(dir1.join("manifest.json")).unwrap(),
+            fs::read(dir2.join("manifest.json")).unwrap(),
+            "the two heads must differ, or the cache test proves nothing"
+        );
         assert_eq!(reader1.search(&req).unwrap().hits.len(), 1, "prime reader one");
         assert_eq!(reader2.search(&req).unwrap().hits.len(), 1, "prime reader two");
         let before = sealed_hash_calls();

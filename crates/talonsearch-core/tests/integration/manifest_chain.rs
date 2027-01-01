@@ -151,6 +151,21 @@ fn a_live_reader_reports_a_damaged_head_instead_of_serving_stale_results() {
         talonsearch_core::is_damaged(&error),
         "live reader must surface the damaged head, got: {error}"
     );
+
+    // A damaged head whose edit also breaks a segment name still surfaces as damage
+    // (the seal verifies before structural validation), naming its generation.
+    let mut seg_head = manifest(&dir.0);
+    let seg_generation = seg_head["generation"].as_u64().unwrap();
+    assert!(seg_head["segments"].as_array().is_some_and(|segs| !segs.is_empty()));
+    seg_head["segments"][0]["name"] = Value::from("seg_x");
+    std::fs::write(dir.0.join("manifest.json"), serde_json::to_vec_pretty(&seg_head).unwrap())
+        .unwrap();
+    let error = reader.search_parsed("chain", 10).unwrap_err();
+    assert!(
+        talonsearch_core::is_damaged(&error),
+        "segment-name damage must surface as damaged, got: {error}"
+    );
+    assert!(error.to_string().contains(&format!("generation {seg_generation}")), "{error}");
     drop((reader, eng));
 }
 
