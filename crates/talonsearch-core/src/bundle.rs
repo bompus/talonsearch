@@ -783,6 +783,7 @@ impl TalonEngine {
             maintenance: Maintenance::new(1),
             half_published: AtomicBool::new(false),
             complete: Mutex::new(None),
+            complete_is_unsure: AtomicBool::new(false),
             writes_from: Mutex::new(None),
             private: None,
             private_synced: Arc::new(Mutex::new(None)),

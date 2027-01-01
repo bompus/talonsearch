@@ -641,7 +641,7 @@ impl EngineCore {
         self.sync_wal()?;
         let _w = self.write_lock.lock();
         self.ensure_writable()?;
-        if !self.is_complete(source) {
+        if !self.is_complete(source) || self.complete_is_unsure.load(Ordering::Relaxed) {
             self.record_complete(Some(source))?;
         }
         Ok(())
@@ -659,8 +659,9 @@ impl EngineCore {
         self.ensure_writable()?;
         self.snap.load().check_ids()?;
         let complete = self.complete.lock().clone();
-        if complete.is_some() && complete != *self.writes_from.lock() {
-            self.record_complete(None)?;
+        let stays = complete.filter(|source| self.writes_from.lock().as_ref() == Some(source));
+        if self.complete_is_unsure.load(Ordering::Relaxed) || stays != *self.complete.lock() {
+            self.record_complete(stays.as_deref())?;
         }
         Ok(())
     }
@@ -676,8 +677,15 @@ impl EngineCore {
         // Same generation, amended in place: it keeps its place in the chain, resealed over the
         // same predecessor.
         let prev_hash = manifest.prev_hash;
-        Self::write_manifest_atomic(&self.root_dir, &manifest, prev_hash)?;
+        if let Err(e) = Self::write_manifest_atomic(&self.root_dir, &manifest, prev_hash) {
+            // This can fail after the file is in its place.
+            if Self::read_manifest(&self.root_dir).map_or(true, |m| m.complete == complete) {
+                self.complete_is_unsure.store(true, Ordering::Relaxed);
+            }
+            return Err(e);
+        }
         *self.complete.lock() = complete;
+        self.complete_is_unsure.store(false, Ordering::Relaxed);
         Ok(())
     }
 

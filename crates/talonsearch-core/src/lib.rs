@@ -334,8 +334,10 @@ impl EngineManifest {
     /// Reads what `manifest.json` of the index in `root_dir` has. Every name in it is one that an index gives
     /// a file of its own, and no segment is a link, so what it names is in this folder and may be deleted.
     fn read(root_dir: &Path, raw: &[u8]) -> std::io::Result<Self> {
-        let wrong = |e: String| std::io::Error::new(ErrorKind::InvalidData, e);
-        let mut manifest: Self = serde_json::from_slice(raw).map_err(|e| wrong(e.to_string()))?;
+        let mut manifest: Self = serde_json::from_slice(raw).map_err(|e| {
+            // It is replaced as a whole, so another try reads the same.
+            checked::Damaged::new(format!("{}: {e}", root_dir.join("manifest.json").display()))
+        })?;
         // Verify the seal before any structural validation: a damaged manifest whose
         // edited bytes also fail name checks must surface as typed damage, not as a
         // plain InvalidData that refresh paths treat as retryable.
@@ -851,6 +853,9 @@ pub struct EngineCore {
     half_published: AtomicBool,
     /// What the manifest says. Changes under `write_lock`.
     complete: Mutex<Option<String>>,
+    /// The sync after a change of `complete` failed, so a power loss can leave what any of the last manifests
+    /// said. The next one that is synced ends this.
+    complete_is_unsure: AtomicBool,
     /// See `write_from`.
     writes_from: Mutex<Option<String>>,
     /// Companion full-view index holding `private` text fields alongside public ones, only present
@@ -1196,6 +1201,7 @@ impl TalonEngine {
             maintenance: Maintenance::new(1),
             half_published: AtomicBool::new(false),
             complete: Mutex::new(None),
+            complete_is_unsure: AtomicBool::new(false),
             writes_from: Mutex::new(None),
             private,
             private_synced: Arc::clone(&shared_stamp),
@@ -1509,6 +1515,7 @@ impl TalonEngine {
             maintenance: Maintenance::new(next_seg_id),
             half_published: AtomicBool::new(false),
             complete: Mutex::new(manifest.complete),
+            complete_is_unsure: AtomicBool::new(false),
             writes_from: Mutex::new(None),
             private,
             private_synced: shared_stamp,
@@ -2391,6 +2398,10 @@ impl EngineCore {
                 Ok(None) => {}
             }
         }
+        // A manifest is replaced as a whole, so one that cannot be understood stays so.
+        if let Some(e) = last_err.take_if(|e| e.kind() == ErrorKind::InvalidData) {
+            return Err(e);
+        }
         if strict {
             return Err(last_err.unwrap_or_else(|| {
                 std::io::Error::other(
@@ -2650,6 +2661,7 @@ impl EngineCore {
             }
             return Err(e);
         }
+        self.complete_is_unsure.store(false, Ordering::Relaxed);
         built.keep();
         next.written.keep();
         self.crash_point("after the manifest", Some(cur));
@@ -7013,6 +7025,154 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn a_live_reader_says_that_it_cannot_read_a_newer_manifest() {
+        let dir = std::env::temp_dir().join(format!("talon_cut_manifest_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let eng = TalonEngine::create_empty(&dir, IndexSchema::default()).unwrap();
+        let docs = |id: u64| vec![DocInput { id, title: "mug".into(), ..DocInput::default() }];
+        eng.upsert_batch_live(docs(1)).unwrap();
+        let reader = TalonEngine::open_read_only_live(&dir).unwrap();
+        eng.upsert_batch_live(docs(2)).unwrap();
+        eng.flush_l0(1).unwrap();
+        let path = dir.join("manifest.json");
+        let whole = fs::read(&path).unwrap();
+        fs::write(&path, &whole[..whole.len() / 2]).unwrap();
+        let error = reader.search(&parse_query("mug", 10)).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidData);
+        assert!(error.to_string().contains("manifest.json"), "{error}");
+        fs::write(&path, whole).unwrap();
+        assert_eq!(reader.search(&parse_query("mug", 10)).unwrap().hits.len(), 2);
+        drop((reader, eng));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The same for the private index, which the other searches do not need.
+    #[test]
+    fn a_live_reader_says_that_it_cannot_read_a_newer_private_manifest() {
+        let dir = std::env::temp_dir().join(format!("talon_cut_private_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let fields = serde_json::json!({ "fields": { "title": "title", "notes": "private" } });
+        let eng = TalonEngine::create_empty(&dir, serde_json::from_value(fields).unwrap()).unwrap();
+        let add = |json: &[u8]| eng.upsert_batch_live(eng.mapper().parse_docs(json).unwrap());
+        add(br#"[{"id":1,"title":"Mug","notes":"old"}]"#).unwrap();
+        let reader = TalonEngine::open_read_only_live(&dir).unwrap();
+        add(br#"[{"id":2,"title":"Mug","notes":"new"}]"#).unwrap();
+        eng.private.as_ref().unwrap().load().flush_l0(1).unwrap();
+        let path = dir.join("private").join("manifest.json");
+        let whole = fs::read(&path).unwrap();
+        fs::write(&path, &whole[..whole.len() / 2]).unwrap();
+        let public = parse_query("mug", 10);
+        let private = SearchRequest { include_private: true, ..parse_query("new", 10) };
+        let batch = reader.search_now().unwrap();
+        assert_eq!(batch(&public).unwrap().hits.len(), 2);
+        assert!(is_damaged(&batch(&private).unwrap_err()));
+        assert_eq!(reader.first_hits(public, None).unwrap().0.len(), 2);
+        assert!(is_damaged(&reader.search(&private).unwrap_err()));
+        drop(batch);
+        drop((reader, eng));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The record is in its place when the sync of the directory fails, and then the index gets another write.
+    #[test]
+    fn a_record_that_failed_halfway_does_not_outlive_another_write() {
+        let dir = std::env::temp_dir().join(format!("talon_half_record_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let eng = TalonEngine::create_empty(&dir, IndexSchema::default()).unwrap();
+        let docs = |id: u64| vec![DocInput { id, title: "mug".into(), ..DocInput::default() }];
+        eng.write_from("table");
+        eng.upsert_batch_live(docs(1)).unwrap();
+        // The first is that of the log.
+        maintenance::tests::fail_sync_after(1);
+        assert!(eng.mark_complete("table").is_err());
+        maintenance::tests::clear_sync_failures();
+        let on_disk = || EngineCore::read_manifest(&dir).unwrap().complete;
+        assert_eq!(on_disk().as_deref(), Some("table"));
+        assert!(!eng.is_complete("table"));
+        eng.write_from("other");
+        eng.upsert_batch_live(docs(2)).unwrap();
+        assert_eq!(on_disk(), None);
+        drop(eng);
+        assert!(!TalonEngine::open(&dir).unwrap().is_complete("table"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// As long as the manifest cannot be replaced, there is no new record to erase. One that only failed its sync
+    /// counts also when there was another before.
+    #[test]
+    fn a_record_that_was_not_written_does_not_stop_other_writes() {
+        let dir = std::env::temp_dir().join(format!("talon_no_record_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let eng = TalonEngine::create_empty(&dir, IndexSchema::default()).unwrap();
+        let docs = |id: u64| vec![DocInput { id, title: "mug".into(), ..DocInput::default() }];
+        let on_disk = || EngineCore::read_manifest(&dir).unwrap().complete;
+        eng.upsert_batch_live(docs(1)).unwrap();
+        // The new manifest is written there first.
+        let blocked = dir.join("manifest.json.tmp");
+        fs::create_dir(&blocked).unwrap();
+        assert!(eng.mark_complete("table").is_err());
+        eng.write_from("other");
+        eng.upsert_batch_live(docs(2)).unwrap();
+        fs::remove_dir(&blocked).unwrap();
+        assert_eq!(on_disk(), None);
+
+        eng.write_from("first");
+        eng.mark_complete("first").unwrap();
+        // The first is that of the log.
+        maintenance::tests::fail_sync_after(1);
+        assert!(eng.mark_complete("second").is_err());
+        // After a power loss the record can be that of before, which a write of the second makes wrong.
+        eng.write_from("second");
+        maintenance::tests::fail_sync_after(0);
+        assert!(eng.upsert_batch_live(docs(3)).is_err());
+        maintenance::tests::clear_sync_failures();
+        assert!(eng.get_doc(3).unwrap().is_none());
+        eng.mark_complete("first").unwrap();
+        assert_eq!(on_disk().as_deref(), Some("first"));
+        maintenance::tests::fail_sync_after(1);
+        assert!(eng.mark_complete("second").is_err());
+        maintenance::tests::clear_sync_failures();
+        assert_eq!(on_disk().as_deref(), Some("second"));
+        // A write of the source that is still recorded brings its record back.
+        eng.write_from("first");
+        eng.upsert_batch_live(docs(3)).unwrap();
+        assert_eq!(on_disk().as_deref(), Some("first"));
+        drop(eng);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// After a power loss the record can be that of any change that was not synced, not only of the last.
+    #[test]
+    fn no_write_goes_before_a_record_that_is_sure() {
+        let dir = std::env::temp_dir().join(format!("talon_unsure_record_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let eng = TalonEngine::create_empty(&dir, IndexSchema::default()).unwrap();
+        let docs = |id: u64| vec![DocInput { id, title: "mug".into(), ..DocInput::default() }];
+        let on_disk = || EngineCore::read_manifest(&dir).unwrap().complete;
+        eng.upsert_batch_live(docs(1)).unwrap();
+        for source in ["first", "second"] {
+            maintenance::tests::fail_sync_after(1);
+            assert!(eng.mark_complete(source).is_err());
+        }
+        eng.write_from("second");
+        maintenance::tests::fail_sync_after(0);
+        assert!(eng.delete_batch_live(&[1]).is_err());
+        maintenance::tests::clear_sync_failures();
+        assert!(eng.get_doc(1).unwrap().is_some());
+
+        // Erasing it can fail halfway too, and then the same record must be written again.
+        eng.mark_complete("first").unwrap();
+        maintenance::tests::fail_sync_after(0);
+        assert!(eng.delete_batch_live(&[1]).is_err());
+        maintenance::tests::clear_sync_failures();
+        assert_eq!(on_disk(), None);
+        eng.mark_complete("first").unwrap();
+        assert_eq!(on_disk().as_deref(), Some("first"));
+        drop(eng);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// The companion's own maintenance can complete autonomously (its background
     /// flush or merge thread), publishing a new companion generation with identical
     /// documents. The stamp's companion evidence must advance at that publication
@@ -7790,7 +7950,7 @@ mod tests {
                 serde_json::from_slice(&fs::read(&priv_manifest).unwrap()).unwrap();
             edited["next_seg_id"] =
                 serde_json::Value::from(edited["next_seg_id"].as_u64().unwrap() + 1);
-            fs::write(&priv_manifest, serde_json::to_vec_pretty(&edited).unwrap()).unwrap();
+            let edited = serde_json::to_vec_pretty(&edited).unwrap();
             let req = SearchRequest {
                 query: QueryKind::Terms {
                     terms: vec!["v2secret".into()],
@@ -7801,16 +7961,20 @@ mod tests {
                 include_private: true,
                 ..Default::default()
             };
-            let error = reader.search(&req).unwrap_err();
-            assert!(is_damaged(&error), "damaged rebuilt companion must propagate: {error}");
-            let public = parse_query("two", 10);
-            {
-                let batch = reader.search_now().unwrap();
-                assert_eq!(batch(&public).unwrap().hits[0].id, 2);
-                assert!(is_damaged(&batch(&req).unwrap_err()));
+            let half = edited[..edited.len() / 2].to_vec();
+            for damaged in [edited, half] {
+                fs::write(&priv_manifest, damaged).unwrap();
+                let error = reader.search(&req).unwrap_err();
+                assert!(is_damaged(&error), "damaged rebuilt companion must propagate: {error}");
+                let public = parse_query("two", 10);
+                {
+                    let batch = reader.search_now().unwrap();
+                    assert_eq!(batch(&public).unwrap().hits[0].id, 2);
+                    assert!(is_damaged(&batch(&req).unwrap_err()));
+                }
+                assert_eq!(reader.first_hits(public.clone(), None).unwrap().0[0].id, 2);
+                assert!(is_damaged(&reader.first_hits(req.clone(), None).err().unwrap()));
             }
-            assert_eq!(reader.first_hits(public, None).unwrap().0[0].id, 2);
-            assert!(is_damaged(&reader.first_hits(req, None).err().unwrap()));
             drop((reader, writer));
             let _ = fs::remove_dir_all(&dir);
             return;
