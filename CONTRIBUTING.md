@@ -93,6 +93,8 @@ TALONSEARCH_BUN_ZSTD="$(bun native/bun-zstd/build.ts)" cargo test --workspace --
 - New behavior and edge cases have tests.
 - Keep `unsafe` blocks minimal and annotated with `#[expect(unsafe_code, reason = "...")]`.
 
+Contributions are licensed under the MIT license in `LICENSE`.
+
 ## How changes land
 
 The maintainer lands pull requests, and your commits keep you as their author.

@@ -4,84 +4,68 @@ What changed for users between releases of TalonSearch.
 
 ## Unreleased
 
-### Added
-
-- **Disjunctive (`any` / `all`) filter clauses:** filters now support `"any": [FilterA, FilterB]` (OR across branches) and `"all": [FilterA, FilterB]` (AND across nested groups) alongside top-level fields, evaluated via Roaring bitmap union inside a single search and validated recursively in `talonsearch/handler`.
-- **Primary `id` filtering and scored `searchIds`:** filters now accept the index's primary `id` / `text_id` field (`{ "id": 42 }`, `{ "id": [1, 2, 3] }`, `{ "id": { "not": [1, 2] } }`) across single-index, multi-index (`SeveralIndexes`), `complete`, `searchIds`, SQLite, and HTTP without duplicating the ID into a second field. `searchIds` / `/indexes/:name/ids` also accept `include_scores: true` (and optional `typed_words_first`) to return matching IDs ranked by descending BM25F relevance alongside a parallel `scores` array.
-- **Zero-IPC `state.shm` writer health and staleness metadata:** bytes `[24..64]` of the 64-byte `state.shm` header now carry seqlock-protected `writer_state` (`unknown` / `ready` / `filling` / `stale`), `heartbeat_ms`, `last_sync_ms`, `source_lsn` (serialized as a lossless decimal string in JSON), and `health_seq` slots (`TalonEngine::set_writer_health` / `update_writer_health` / `writer_health`, surfaced as optional `writer_health` in `stats` JSON across TypeScript, Python, PHP, Go, and `GET /indexes/:name/stats`, omitted when unset). `talonsearch serve` (including headless `"http": "none"`) and its PostgreSQL/MySQL CDC and timer sync loops publish live fill, ready, heartbeat, cursor, and stale transitions directly into `state.shm`.
-- **Server-side `group_by` / result collapsing:** collapse matching hits by any `filter`, `number`, `date`, or `customer` field via `"group_by": "field"` or `"group_by": { "field": "...", "limit": 1..10 }` across L0, segments, and `SeveralIndexes` (and `GET` `group_by`/`group_limit` in `talonsearchd` and `talonsearch/handler`, plus TS, Python, PHP, and Go clients), returning exact distinct-group `total_hits`, group-level `offset`/`limit` pagination, `group_total`, and hydrated `group_hits` sub-hits while treating missing/`null` values as singleton groups.
-- **`heading` searchable field tier:** schema fields marked `"heading"` (or `"heading html"`) add a fourth BM25F ranking tier between `title` and `code` (`title` 3.0 > `heading` 2.75 > `code` 2.5 > `text` 1.0) using the fourth 2-bit position slot and a dedicated field-presence bit in postings, with full `@heading` / `@<field>` query scoping, per-query and schema `weights`, highlighting, `explain` (`tf_heading`), `searchIds`, `complete`, `export`, and automatic `talonsearch upgrade` from earlier index formats.
-- **Snippets and titles that are safe to show as HTML:** with `highlight: true`, `&`, `<`, `>`, `"` and `'` of a document are escaped in `snippet` and `highlighted_title`, and only the marks are HTML. `highlight_escape_html: false` gives the text as it is.
-- **Heterogeneous multi-index `POST /msearch`:** top-level `POST /msearch` batches up to 128 independent searches across indexes with different schemas, languages, ID types, filters, and `include_private` settings in one HTTP round-trip (`{ "requests": [...] }` or bare JSON array where each item names its own `"index"`), exposed as `msearchIndexes` (TypeScript, PHP), `msearch_indexes` (Python), and `MSearchIndexes` (Go) on `TalonHttpClient`.
-- **Mixed-length tokens in `infix_terms`:** needles in `infix_terms` queries that are 1 UTF-8 byte after case and accent folding (such as `"a"` in `["a", "queen"]`, `"i"` and `"9"` in `["i", "9"]`, or `"é"` folding to `"e"`) fall back to exact-stem word matching instead of forcing zero hits, while needles of two or more UTF-8 bytes after folding (including multibyte characters like `"中"`) continue to expand through the infix dictionary across single-index search, `searchIds`, `SeveralIndexes`, `combined` queries, highlighting, and `no_hits` explanations.
-- **Schema-enforced `require_customer_filter`:** indexes with a `customer` field can set `"require_customer_filter": true` in their schema to require a customer filter on every search, `searchIds`, and `complete` operation (including `msearch`, multi-index searches, and SQLite/FFI/WASM reads) and reject requests that omit it while still allowing full-index syncs. Direct stored-document reads by ID (`getDoc` / `getDocs`, `GET /indexes/:name/documents/:id`, `POST /indexes/:name/documents/get`) remain unscoped and require application-level customer authorization.
-- **Pre-built single-file read-only browser bundles (`.tsb`):** export any index once at build time via `talonsearch bundle <index> <file>` (or `TalonEngine::write_bundle` / `TalonNativeIndex.writeBundle`) and load it directly in browsers with `TalonBrowserIndex.openBundle(urlOrBytes)` (or in Rust with `TalonEngine::from_bundle`) with zero re-indexing, CRC-32 integrity checks on every entry, and read-only write protection.
-- **`default_operator: "and"`:** text searches (`search`, `searchIds`, `searchIndexes`, HTTP `GET`/`POST`, `talonsearch/handler`) accept `default_operator: "and"` (default `"or"`) to require every space-separated or punctuation-split word unless separated by `OR` / `|`.
-- **`prefix_last_term: true`:** opt-in search-as-you-type prefix matching on a trailing plain word (`>= 2` letters, no trailing space) across text searches (`search`, `searchIds`, `searchIndexes`, HTTP `GET`/`POST`, `talonsearch/handler`, and all clients), keeping exact/stemmed matches (and synonyms) ranked ahead of prefix-only matches without triggering `allow_typos` or `suggest_spelling` while the partial tail matches a dictionary prefix, and automatically falling back to `allow_typos` / `suggest_spelling` when the trailing prefix matches zero dictionary words.
-- **Role-scoped `private` text fields:** schema fields marked `"private"` or `"private html"` live in an isolated companion view excluded from default search, BM25 rarity, `allow_typos`, `did_you_mean`, `complete`, `no_hits`, and public `include_docs` unless the caller opts in with `include_private: true` (and in `talonsearch/handler`, only server-side `authorize()` can enable `include_private: true`).
-- **Hybrid `every` + HTTP document writes (`allow_writes: true`):** polled `source` configs (`every`, or `query` without `follow`) accept `"allow_writes": true` so applications can push real-time `POST`/`PATCH`/`DELETE /documents` updates while `talonsearch serve` reconciles against the database on its timer (preserving concurrent HTTP writes across in-progress syncs while keeping `/sync` and index deletion config-owned).
-- **Structured `source.where` filtering on `table` CDC sources:** `table` sources (without `follow`) accept an optional `"where"` JSON object mapping column names to scalar equality, array `IN`, `{"not": value | [values]}` (NULL passes unless paired with `"exists": true`), and `{"exists": true | false}` conditions. Initial copies and `talonsearch check` push down `IS NULL` / `IS NOT NULL` checks to SQL and apply exact Rust predicate evaluation identically across initial copy, resync, and live PostgreSQL WAL / MySQL binlog row changes (skipping excluded inserts, deleting rows that leave the subset, and upserting rows that enter it; JSON columns support `exists` only, the document ID column requires an immediate single-column `PRIMARY KEY` or `UNIQUE` index, value predicates on live MySQL/MariaDB tables require UTF-8 or ASCII text columns and exclude `BINARY`/`VARBINARY`/`BLOB`, `BIT`, `UUID`/`INET4`/`INET6`/spatial `GEOMETRY*`, `ZEROFILL`, `FLOAT`/`DOUBLE`/`REAL`, and `YEAR` columns, and live MySQL/MariaDB `where` tables exclude `VIRTUAL GENERATED` predicate or mapped columns, tables with `VECTOR` or MariaDB `COMPRESSED` columns, and, on MariaDB and MySQL < 9.6, foreign-key predicate, document-ID, `soft_delete`, or mapped columns with `SET NULL`/`CASCADE`/`SET DEFAULT` actions and tables with `ON DELETE CASCADE` foreign keys).
-- **Possessive `'s` / `’s` stripping:** trailing possessive `'s` and `’s` are stripped across tokenization, phrase matching, and highlighting so `children's shoes` and `children shoes` match each other without emitting a stray `s` token. Existing indexes upgrade cleanly via `talonsearch upgrade` or automatic startup upgrade.
-- **Browser loader ergonomics and query `AbortSignal`:** `TalonBrowserIndex.openOrCreate` and `createEmpty` accept `wasmUrl`, `workerUrl`, `wasmModule` (pre-compiled `WebAssembly.Module`), and `worker: false` (main-thread mode for `createEmpty`; refused on `openOrCreate` because IndexedDB persistence runs in a web worker), and browser queries (`search`, `searchStructured`, `msearch`, `searchIds`, `complete`) accept `signal?: AbortSignal` to reject aborted calls immediately without stopping the worker.
-- **OpenAPI 3.1.0 specification (`docs/openapi.yaml`):** machine-readable schema for every `talonsearchd` HTTP route, query parameter, request/response payload (including packed binary `/ids`), and error response.
-- **Atomic index aliases (`talonsearchd` and HTTP clients):** persistent named aliases (`GET /aliases`, `PUT /aliases/:name`, `DELETE /aliases/:name`, plus `listAliases` / `setAlias` / `deleteAlias` across the TypeScript, Python, PHP, and Go HTTP clients) resolve transparently across `/indexes/:name/...`, `POST /search`, `POST /msearch`, and `POST /complete` for zero-downtime schema migrations and re-indexing, while blocking name collisions, alias chaining, and deleting referenced indexes.
-- **`talonsearch index-site` CLI subcommand:** index static HTML and Markdown directories into a new TalonSearch index (`--out`), NDJSON (`--ndjson`), or JSON (`--json`) in one command, with `--base-url`, repeatable `--exclude`, `--language`, `--sections` / `--no-sections` heading splitting, code-block extraction, and symlink/ignore-attribute safety.
-- **CJK character bigram tokenization:** contiguous Chinese, Japanese (Kanji, Hiragana, Katakana, halfwidth Katakana), and Korean (Hangul) runs are tokenized into overlapping 2-character bigrams (single unigram for 1-character runs) and split at CJK/non-CJK boundaries across indexing, querying, phrase matching, synonyms, autocomplete, and highlighting so sub-terms like `東京`, `検索`, or `서울` match compound runs like `東京タワー`, `検索エンジン`, `Rust検索エンジンv2`, and `서울특별시`. Existing indexes upgrade cleanly via `talonsearch upgrade` or automatic startup upgrade.
-
-### Changed
-
-- **Hash-chained manifest generations (format 13):** each `manifest.json` now carries `prev_hash` (the hash of the generation before it) and `hash` (an XXH64 over the manifest's generation, segment list and other fields), and a manifest whose fields no longer hash to the stored value is refused at open with an error naming its generation, instead of being read as a plausible other generation. This evidences accidental corruption and edits that do not reseal; it is not a signature. Existing indexes upgrade cleanly via `talonsearch upgrade` or automatic startup upgrade, and gain the chain from the upgraded generation on.
-- **Smaller indexes (segment v2.3):** position blocks whose positions set no CJK continuation bit now store plain logical positions instead of the widened form, position streams pack their sub-128 tail at its true length when that is fewer bytes than varints (chosen per block at flush and merge), and document IDs bitpack at the ID range's width instead of 4 bytes each, shrinking a 100,000-document index by about 2.3 MB (back below the v0.1.0 size). Existing indexes upgrade cleanly via `talonsearch upgrade` or automatic startup upgrade.
-- **Smaller browser WebAssembly downloads:** `talonsearch/browser` has an engine for documents that the page adds (`talonsearch-en.wasm`, 504 KiB with Brotli, or `talonsearch.wasm`, 622 KiB, with the word endings of 28 languages and searches inside Chinese, Japanese and Korean text) and one for `.tsb` bundles (`talonsearch-bundle-en.wasm`, 557 KiB, or `talonsearch-bundle.wasm`, 674 KiB). `openOrCreate`, `createEmpty` and `openBundle` load the right one by themselves, and `cjk: true` asks for Chinese, Japanese and Korean in documents that the page adds. If you serve the files yourself, serve all four. Local WASM builds no longer require `clang`.
-
-### Fixed
-
-- A backup, an export or a bundle that starts while a program opens the index again after a power loss now waits for the saved writes which that program finds. It could leave them out before. It waits for a large write in progress too, for up to 5 minutes.
-- A program that has an index open only to read it now gives an error when it cannot read or understand a newer `manifest.json`. It went on with the documents of before, and said nothing.
-- When a failed disk sync left the record that an index holds everything its source has, a later write from elsewhere now erases that record.
-- A backup, an export, or a program that opens an index only to read it now fails and says so when it cannot read the lock of the index, and that decides whether the newest documents are saved. It could leave them out before.
-- **Document 0 right after the greatest ID:** when document `18446744073709551615` was directly followed by document `0` in one segment, both were saved under wrong IDs (0 and 1). A request for document 0 then returned the other document, also when that belonged to another customer. New segments keep both IDs. If an index can have been given both of these IDs, build it again from its source, also when the source has deleted one of them since. The index itself does not show the greatest ID, and an upgrade or a copy keeps the wrong ones.
-- On Windows, a backup now waits up to 10 seconds for a file that another program, such as a virus scanner, has open for a moment, where it stopped with an error before.
-- In `--read-only-live` mode, `/indexes` and `/health` now find new indexes even when the data directory's timestamp stays the same.
-- Ordinary multi-index searches and completions now use snapshots that were published at the same moment in this process. A search can still see a document in both indexes or neither between the two writes of a move. Requests with `include_private: true` read each index in turn instead.
-- **`include_private` searches now hydrate from one generation:** `search` and `search_unclamped` with `include_private: true` and `include_docs: true` pin the private and primary snapshots before searching, so hits, scores, and hydrated document text all come from the same pair of generations even when a write publishes between the private sub-search and hydration.
-- Single, batch (`msearch`), paged and multi-index searches with `include_private` and `include_docs` now verify that, in each index, private matches and returned documents belong to the same completed write. If a concurrent update prevents verification, the search fails with the code `index_busy` (`503` over HTTP), and the caller can send it again. When another try cannot help, because a file is damaged or cannot be read or a writer stopped in the middle, the error says what to do. The time limit of a single search with `include_private` now covers all of it, where each part had its own before.
-- **MariaDB Galera binlog following & `talonsearch check` diagnostics:** MariaDB Galera nodes with `log_bin = ON` and `wsrep_on = ON` are no longer falsely refused when `log_slave_updates = OFF` (MariaDB's wsrep applier unconditionally enables binlogging for Galera writesets; async replicas and MySQL/Percona Galera still require `log_slave_updates = ON`), and `talonsearch check` now runs server-setting and replication-grant checks for live `table` sources up front just as it does for `follow`.
-- **SQLite extension on SQLite `< 3.46.0`:** disable `LIMIT`/`OFFSET` pushdown before SQLite 3.46.0 so queries combining `MATCH` with same-table column comparisons (such as `WHERE docs MATCH 'mug' AND price >= in_stock LIMIT 7`) no longer drop matching rows on older system SQLite builds (including Ubuntu 24.04's SQLite 3.45.1).
-
-## 0.1.1 - 2026-12-29
-
-First published release (supersedes `v0.1.0`, whose release workflow failed in CI before publishing).
-
-### Fixed
-
-- Allow `clippy::manual_is_multiple_of` at the workspace level so CI lint checks stay consistent across Rust 1.90+ toolchains.
-- Handle zero-length and missing repairable segment files without calling `Mmap` on empty mappings, fixing `InvalidInput` errors on Windows.
+The first release that you can install. If you built the code of the tag `v0.1.0` yourself, run `talonsearch upgrade`, or start the server: both build an older index again from its own texts. One that ever had both the ID 0 and the ID 18446744073709551615 has to be filled again from your own data, as `v0.1.0` could mix those two up.
 
 ### Added
 
-- **Search:** words in all their forms, exact phrases, parts of words, prefixes, typos, excluded words, one field only, and any mix of these, ranked by how well a document matches and how close the words are.
-- **Limits:** a search is stopped after 2 seconds, or after `search_timeout_ms`, with an error and never with a part of its hits. A server also refuses an answer with more than 16 MiB of texts.
-- **Search help:** the title and the best part of the text with their matches marked, facets, sorting, paging, field weights and synonyms.
+**Search**
+
+- **Words in all their forms:** also exact phrases, parts of words, prefixes, typos, excluded words, one field only, and any mix of these, ranked by how well a document matches and how close the words are.
 - **Languages:** word forms for 28 languages, or none with `"language": "none"`.
-- **The form as typed first:** with `"typed_words_first": true`, documents with `running` count more in a search for `running` than those with only `runs`. A search can turn it off with `typed_words_first: false`.
-- **Accents:** they make no difference. `Jose` finds `José` and `José` finds `Jose`, also as the start or a part of a word, in a phrase or with a typo, and in every language. Results are shown as they were written.
-- **Filters, counts and sorting:** by your own texts, numbers, dates and yes/no values. A search by one customer ranks by that customer's documents alone, and one whose customer has no value is refused.
-- **Spelling:** `allow_typos` also finds words like the ones typed, and those with a space too many or too few, `suggest_spelling` gives a "Did you mean", and `complete` finishes the word that someone is typing.
+- **Chinese, Japanese and Korean:** `東京` finds `東京タワー`, and `서울` finds `서울특별시`.
+- **Accents and possessives:** `Jose` finds `José`, and `children's shoes` finds `children shoes`, and the other way round.
+- **All words or any:** `default_operator: "and"` needs every word, where any word is enough otherwise.
+- **While someone types:** `complete` finishes a word, and `prefix_last_term: true` searches with the word that is not finished yet.
+- **Spelling:** `allow_typos` also finds words like the ones typed, and `suggest_spelling` gives a "Did you mean".
+- **The form as typed first:** with `typed_words_first`, documents with `running` count more in a search for `running` than those with only `runs`.
+- **Headings:** a field marked `"heading"` counts more than text and less than a title.
+- **Parts of words together:** `infix_terms` also takes needles of one letter, which match as whole words.
+
+**Results**
+
+- **Help for the reader:** the title and the best part of the text with their matches marked, facets, sorting, paging, field weights and synonyms.
+- **Safe to show as HTML:** the text of documents around the marks is escaped. `highlight_escape_html: false` gives it as it is.
+- **One hit per group:** `group_by` puts the hits with the same value together, with up to 10 from each group.
+- **All matching IDs in one call:** `searchIds` gives your database every ID that a search matches, and with `include_scores: true` the best first with their scores.
 - **Answers about a search:** `explain` says why it found nothing, `profile` where its time went, and `strict_syntax` what is wrong with how it was written.
-- **All matching IDs in one call:** `searchIds` gives your database every ID that a search matches, to filter, sort and page itself.
-- **Your own fields:** one list names each field and says what it is, such as `"name": "title"` or `"price": "number"`. Documents come back as they were sent. IDs are whole numbers, or texts such as UUIDs. A field that holds HTML is searched as a reader sees it. TypeScript knows from the list what a search can ask.
-- **Writes:** `upsert`, `update`, `delete`, and `sync`, which makes an index match its source. `persist` waits until earlier writes survive a power loss. A rejected document is named by position and ID.
-- **In your process:** libraries for TypeScript (Bun and Node.js), Python, PHP and Go, without other dependencies. Other processes can read an index while one writes to it.
-- **In an Android app:** a Kotlin package with the same calls, for phones with ARM64 or x86-64 from Android 7.0, also those with memory pages of 16 KB.
-- **In the browser:** `talonsearch/browser` runs the engine in a web page without a server, in Chromium, Firefox and Safari's engine. It has the calls of the other clients, and the browser keeps the documents for the next visit.
-- **As a server:** the same over HTTP, on TCP or a Unix socket, with several indexes, batches of searches, `GET /health`, `GET /metrics` for Prometheus and `GET /slow` for slow searches. Web pages of other sites get no answer, unless `cors_origin` or `allowed_hosts` lets them.
-- **Several indexes together:** `POST /search` and `POST /complete` search up to 64 indexes of a server as if they were one, and each hit names its index. `searchIndexes` and `completeIndexes` do it in TypeScript, Python, PHP and Go, also in process.
-- **From a database:** `talonsearch serve` fills indexes from PostgreSQL, MySQL or MariaDB and follows their changes, also when another server takes over. PostgreSQL can be followed at a standby. A document can come from several tables, such as a WordPress post with its custom fields and tags, or a product with its variants: a view or a query joins them and is read every minute, or its tables are followed and a change is found within a second. Without `http` and `http_unix` it only does that, for programs that open the indexes themselves.
+- **Limits:** a search stops after 2 seconds, or after `search_timeout_ms`, with an error and never with a part of its hits. A server also refuses an answer with more than 16 MiB of texts.
+
+**Fields, filters and access**
+
+- **Your own fields:** one list names each field and says what it is, such as `"name": "title"` or `"price": "number"`. IDs are whole numbers, or texts such as UUIDs. A field that holds HTML is searched as a reader sees it.
+- **Filters:** by your own texts, numbers, dates and yes/no values, and by `id`. `any` and `all` combine them.
+- **Customers kept apart:** a search by one customer ranks by that customer's documents alone. With `"require_customer_filter": true`, an index refuses every search that names none. Reading a document by its ID is not covered, so check the customer yourself there.
+- **Private fields:** a field marked `"private"` stays out of every search and suggestion, and of the documents that a search returns, unless the caller sets `include_private: true`. Reading a document by its ID returns all its fields.
+
+**Documents**
+
+- **Writes:** `upsert`, `update`, `delete`, and `sync`, which makes an index match its source. `persist` waits until earlier writes survive a power loss.
+- **Backups:** `backup`, `list-backups` and `restore`, while an index is being served. A backup, an export or a bundle has every saved document, or fails and says why.
+- **Damage is noticed:** checksums cover the files of an index, and an error names the damaged one.
+- **Your documents back:** `talonsearch export`, and `StoredDocs` in Rust, get every document out of an index, also of one that this version cannot search.
+- **New versions:** an index that an earlier version made is built again from its own texts when the server starts, with `talonsearch upgrade`, or with `upgrade` in a client. The old one stays until the new one is whole.
+
+**Where it runs**
+
+- **In your process:** libraries for TypeScript (Bun and Node.js), Python, PHP and Go, without other dependencies. Other processes can read an index while one writes to it, and see whether its writer is up to date.
 - **In SQLite:** an extension with `CREATE VIRTUAL TABLE ... USING talonsearch(...)`, where each field in its list is a column to read, write, compare and sort by.
-- **On a web page:** `talonsearch/handler` makes a search route, with an `authorize` function that adds each visitor's filters.
+- **In the browser:** `talonsearch/browser` runs the engine in a web page without a server, and the browser keeps the documents for the next visit. A page downloads 504 KiB for English documents, or 622 KiB for 28 languages and, with `cjk: true`, for searches inside Chinese, Japanese and Korean text.
+- **Ready-made files for the browser:** `talonsearch bundle` writes an index to one `.tsb` file, and `openBundle` searches it in a web page without building it again.
+- **For static sites:** `talonsearch index-site` makes an index of a folder of HTML and Markdown.
+- **On a web page with a server:** `talonsearch/handler` makes a search route, with an `authorize` function that adds each visitor's filters.
+- **In an Android app:** a Kotlin package with the same calls, for phones with ARM64 or x86-64 from Android 7.0.
+- **As a server:** the same over HTTP, on TCP or a Unix socket, with `GET /health`, `GET /metrics` for Prometheus and `GET /slow` for slow searches. `docs/openapi.yaml` describes every route.
+- **Several indexes together:** `POST /search` and `POST /complete` search up to 64 indexes as if they were one. `POST /msearch` runs up to 128 searches in one request, each in an index of its own.
+- **Names for indexes:** an alias points at an index, so that you can build a new one and switch to it at once.
+
+**From a database**
+
+- **PostgreSQL, MySQL and MariaDB:** `talonsearch serve` fills indexes from them and follows their changes, also when another server takes over. PostgreSQL can be followed at a standby, and MariaDB in a Galera cluster.
+- **Documents from several tables:** a view or a query joins them and is read every minute, or the tables are followed and a change is found within a second.
+- **Only some rows:** `where` picks the rows of a table that go into the index, also as they change.
+- **Direct writes too:** with `"allow_writes": true`, your program can write to an index that is also filled on a timer.
+
+**Tools**
+
 - **`talonsearch` command:** `init`, `check`, `import`, `export`, `upgrade`, `sync`, `serve`, `search` and `ids`, set up by one `talonsearch.json`. `import` reads JSON, JSONL and CSV, also packed with zstd.
-- **Backups:** `backup`, `list-backups` and `restore`, while an index is being served.
-- **New versions:** an index that an earlier version made is built again from its own texts when `talonsearch serve` or `talonsearchd` starts, with `talonsearch upgrade`, or with `upgrade` in a client. The old one stays until the new one is whole.
-- **Your documents back:** `talonsearch export`, and `StoredDocs` in Rust, get every document out of an index, also of one that an earlier version made and this one cannot search.
 - **Ready to install:** the engine is in the npm package and in the Python wheels for Linux, macOS and Windows. The server is also a Docker image, `ghcr.io/bompus/talonsearch`, for x86-64 and ARM. Archives have the programs, and the library that PHP and Go load.
