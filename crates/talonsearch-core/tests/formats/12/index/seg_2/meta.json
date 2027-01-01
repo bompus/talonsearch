@@ -1,0 +1,17 @@
+{
+  "doc_count": 60,
+  "avgdl_title": 5.0,
+  "avgdl_code": 0.0,
+  "avgdl_body": 0.0,
+  "avgdl_heading": 0.0,
+  "unique_stems": 64,
+  "unique_surfaces": 64,
+  "docstore_block_size": 8,
+  "raw_bytes": 5571,
+  "word_rules": 12,
+  "has_sums": true,
+  "year_min": 0,
+  "year_max": 0,
+  "first_term": "1",
+  "last_term": "oeuf"
+}
