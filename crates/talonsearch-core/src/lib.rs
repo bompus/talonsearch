@@ -2584,6 +2584,75 @@ impl EngineCore {
         Ok(())
     }
 
+    /// The primary `(generation, wal_offset)` the companion has confirmed it includes: the
+    /// `private/primary.sync` stamp on disk (readable by writer and live-reader processes
+    /// alike), or the in-memory stamp for an in-memory index. `None` only before the first
+    /// write (fresh or legacy indexes that were never stamped).
+    fn private_covered_version(&self) -> Option<(u64, u64)> {
+        if self.root_dir.as_os_str().is_empty() {
+            *self.private_synced.lock()
+        } else {
+            read_private_sync(&self.root_dir.join("private"))
+                .or_else(|| *self.private_synced.lock())
+        }
+    }
+
+    /// Whether `priv_snap` demonstrably includes everything the companion had published when
+    /// the covered stamp was read. For a live-reader companion that means its snapshot matches
+    /// the versions its `state.shm` publishes (the reader-side revalidation `load_at_one_moment`
+    /// applies per index), undamaged. For the writer's own companion handle the ordering is
+    /// in-process: the companion snapshot is stored before `record_private_sync` advances the
+    /// stamp, so a snapshot loaded after the stamp was read includes it.
+    fn private_snap_covers(priv_eng: &TalonEngine, priv_snap: &EngineSnapshot) -> bool {
+        match &priv_eng.shm_reader {
+            Some(shm) => {
+                !priv_snap.wal_damaged
+                    && (priv_snap.generation, priv_snap.wal_offset) == shm.snapshot_versions()
+            }
+            None => true,
+        }
+    }
+
+    /// Pins a `(private, primary)` snapshot pair from the same completed write.
+    ///
+    /// Writer publish order is primary first, companion second (`write_batch_locked`,
+    /// `ingest_segment_locked`), with `private_covered_version` advancing only after the
+    /// companion has incorporated the write (`record_private_sync` / `advance_private_sync`).
+    /// So the stamp is a seqlock version for the pair: read it, load both snapshots, read it
+    /// again. The pair is consistent only if the stamp did not move, the primary snapshot is
+    /// at or before the stamped version (the writer has not published past what the companion
+    /// includes), and the private snapshot includes the stamp. A writer paused or still
+    /// running between its primary publish and its stamp advance makes every check fail, and
+    /// the loop retries until the write completes; the stamp is on disk, so this holds for
+    /// cross-process live readers too, not just in-process handles. Bounded so a writer that
+    /// died mid-write fails closed instead of spinning forever.
+    fn pin_private_pair(
+        &self,
+        priv_eng: &Arc<TalonEngine>,
+    ) -> std::io::Result<(Arc<EngineSnapshot>, Arc<EngineSnapshot>)> {
+        for attempt in 0..5_000 {
+            let covered = self.private_covered_version();
+            priv_eng.maybe_refresh_reader()?;
+            let priv_snap = priv_eng.snap.load_full();
+            self.maybe_refresh_reader()?;
+            let primary = self.snap.load_full();
+            if covered == self.private_covered_version()
+                && covered.is_none_or(|c| (primary.generation, primary.wal_offset) <= c)
+                && Self::private_snap_covers(priv_eng, &priv_snap)
+            {
+                return Ok((priv_snap, primary));
+            }
+            if attempt < 100 {
+                std::thread::yield_now();
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+        }
+        Err(std::io::Error::other(
+            "private index kept changing while pinning a consistent snapshot",
+        ))
+    }
+
     /// An error when it needs a stored document that cannot be read: for a snippet, `include_docs` or a
     /// text ID. Other searches are not affected.
     pub fn search(&self, req: &SearchRequest) -> std::io::Result<SearchResponse> {
@@ -2591,14 +2660,11 @@ impl EngineCore {
         whole(|| {
             if req.include_private {
                 if let Some(priv_eng) = self.private_engine()? {
-                    // Pin private and primary back-to-back, like `search_now`, so hits,
-                    // scores and hydrated docs all come from one pair of generations.
-                    priv_eng.maybe_refresh_reader()?;
-                    let priv_snap = priv_eng.snap.load_full();
-                    self.maybe_refresh_reader()?;
-                    let primary = self.snap.load_full();
                     let keys = self.mapper.has_string_ids();
                     let mut resp = if req.include_docs {
+                        // Pin a pair known to belong to the same completed write, so hits,
+                        // scores and hydrated docs agree. Only this path touches primary.
+                        let (priv_snap, primary) = self.pin_private_pair(&priv_eng)?;
                         let allow_first = req.clock().used_bytes() == 0;
                         let inner = SearchRequest { include_docs: false, ..req.clone() };
                         let mut found = execute_search_multi(
@@ -2619,6 +2685,8 @@ impl EngineCore {
                         )?;
                         found
                     } else {
+                        priv_eng.maybe_refresh_reader()?;
+                        let priv_snap = priv_eng.snap.load_full();
                         execute_search_multi(
                             &priv_snap.segments,
                             &priv_snap.tombstones,
@@ -2727,14 +2795,11 @@ impl EngineCore {
         whole(|| {
             if req.include_private {
                 if let Some(priv_eng) = self.private_engine()? {
-                    // Pin private and primary back-to-back, like `search_now`, so hits,
-                    // scores and hydrated docs all come from one pair of generations.
-                    priv_eng.maybe_refresh_reader()?;
-                    let priv_snap = priv_eng.snap.load_full();
-                    self.maybe_refresh_reader()?;
-                    let primary = self.snap.load_full();
                     let keys = self.mapper.has_string_ids();
                     let mut resp = if req.include_docs {
+                        // Pin a pair known to belong to the same completed write, so hits,
+                        // scores and hydrated docs agree. Only this path touches primary.
+                        let (priv_snap, primary) = self.pin_private_pair(&priv_eng)?;
                         let allow_first = req.clock().used_bytes() == 0;
                         let inner = SearchRequest { include_docs: false, ..req.clone() };
                         let mut found = crate::query::execute_search_multi_unclamped(
@@ -2755,6 +2820,8 @@ impl EngineCore {
                         )?;
                         found
                     } else {
+                        priv_eng.maybe_refresh_reader()?;
+                        let priv_snap = priv_eng.snap.load_full();
                         crate::query::execute_search_multi_unclamped(
                             &priv_snap.segments,
                             &priv_snap.tombstones,
@@ -5384,6 +5451,190 @@ mod tests {
         );
         *eng.crash_test.lock() = None;
         drop(eng);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Pauses segment ingestion right after the primary generation is published but before the
+    /// companion ingests the batch. Neither search flavor may return the old companion's hit
+    /// hydrated with the replacement document: each must wait for (and then use) the pair from
+    /// the completed write.
+    #[test]
+    fn include_private_pair_survives_paused_segment_ingest() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let dir = std::env::temp_dir().join(format!("talon_priv_pause_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let schema: IndexSchema = serde_json::from_value(serde_json::json!({
+            "fields": { "title": "title", "notes": "private" }
+        }))
+        .unwrap();
+        let eng = TalonEngine::create_empty(&dir, schema).unwrap();
+        let doc = |title: &str, notes: &str| {
+            let payload = format!(r#"[{{"id":1,"title":"{title}","notes":"{notes}"}}]"#);
+            eng.mapper().parse_docs(payload.as_bytes()).unwrap()
+        };
+        eng.upsert_batch_live(doc("Old Title", "oldterm")).unwrap();
+        eng.flush_l0(1).unwrap();
+        #[cfg(unix)]
+        let reader = TalonEngine::open_read_only_live(&dir).unwrap();
+        #[cfg(unix)]
+        let priv_arc = eng.private.as_ref().unwrap().load_full();
+
+        // Round 1: `search` querying the term the replacement batch removes.
+        // Round 2: `search_unclamped` querying the term round 1's batch removed.
+        // Round 3: same, through a live-reader handle (pair pinning must hold across handles,
+        // whose only shared state is the on-disk stamps).
+        #[allow(unused_mut, reason = "the not(unix) retain below mutates it")]
+        let mut rounds = [
+            ("Replacement Title", "newterm", "oldterm", false, false),
+            ("Final Title", "finalterm", "newterm", true, false),
+            ("Third Title", "thirdterm", "finalterm", true, true),
+        ]
+        .into_iter()
+        .collect::<Vec<_>>();
+        #[cfg(not(unix))]
+        rounds.retain(|&(_, _, _, _, via_reader)| !via_reader);
+        for (title, notes, stale_term, unclamped, via_reader) in rounds {
+            let replacement = doc(title, notes);
+            // (paused, released) gate the hook waits on.
+            let gate = Arc::new((std::sync::Mutex::new((false, false)), std::sync::Condvar::new()));
+            let paused_once = std::sync::atomic::AtomicBool::new(false);
+            let hook_gate = Arc::clone(&gate);
+            // Writer-handle rounds pause right after the primary snapshot is stored. The
+            // reader round pauses the companion's own commit instead: by then the primary
+            // manifest and `state.shm` are published too, so the reader can see the new
+            // primary while the companion is still behind.
+            let pause_at = if via_reader { "before the manifest" } else { "after the log" };
+            let hook: maintenance::Hook = Arc::new(move |_core, at, _| {
+                if at == pause_at && !paused_once.swap(true, Ordering::SeqCst) {
+                    let mut state = hook_gate.0.lock().unwrap();
+                    state.0 = true;
+                    hook_gate.1.notify_all();
+                    while !state.1 {
+                        state = hook_gate.1.wait(state).unwrap();
+                    }
+                }
+            });
+            #[cfg(unix)]
+            let target: Arc<EngineCore> =
+                if via_reader { Arc::clone(&priv_arc.core) } else { Arc::clone(&eng.core) };
+            #[cfg(not(unix))]
+            let target: Arc<EngineCore> = Arc::clone(&eng.core);
+            *target.crash_test.lock() = Some(hook);
+            let req = SearchRequest {
+                query: QueryKind::Terms {
+                    terms: vec![stale_term.into()],
+                    require_all: true,
+                    field_mask: FieldMask::All,
+                    highlight: false,
+                },
+                include_docs: true,
+                include_private: true,
+                ..Default::default()
+            };
+            let eng = &eng;
+            #[cfg(unix)]
+            let reader = &reader;
+            let outcome = std::thread::scope(|scope| {
+                let writer = scope.spawn(|| eng.ingest_segment_from_docs(&replacement, 1));
+                {
+                    let mut state = gate.0.lock().unwrap();
+                    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                    while !state.0 {
+                        assert!(std::time::Instant::now() < deadline, "writer never paused");
+                        state = gate.1.wait_timeout(state, Duration::from_millis(100)).unwrap().0;
+                    }
+                }
+                let (res_tx, res_rx) = mpsc::channel();
+                let searcher = scope.spawn(move || {
+                    #[cfg(unix)]
+                    let resp = if via_reader {
+                        reader.search_unclamped(&req)
+                    } else if unclamped {
+                        eng.search_unclamped(&req)
+                    } else {
+                        eng.search(&req)
+                    };
+                    #[cfg(not(unix))]
+                    let resp =
+                        if unclamped { eng.search_unclamped(&req) } else { eng.search(&req) };
+                    let _ = res_tx.send(resp);
+                });
+                let early = res_rx.recv_timeout(Duration::from_millis(200));
+                {
+                    let mut state = gate.0.lock().unwrap();
+                    state.1 = true;
+                    gate.1.notify_all();
+                }
+                let was_early = early.is_ok();
+                let completed = early.ok().or_else(|| res_rx.recv().ok());
+                let _ = writer.join();
+                let _ = searcher.join();
+                (was_early, completed)
+            });
+            *target.crash_test.lock() = None;
+            assert!(
+                !outcome.0,
+                "search returned while ingestion was paused between primary and companion publication"
+            );
+            let resp = outcome.1.expect("search result").unwrap();
+            assert!(
+                resp.hits.is_empty(),
+                "stale term {stale_term:?} must not match once the completed write removed it: {resp:?}"
+            );
+        }
+        #[cfg(unix)]
+        drop(reader);
+        drop(eng);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A live reader's no-document private searches must not refresh (or fail on) the primary:
+    /// only the hydration path needs a primary snapshot.
+    #[cfg(unix)]
+    #[test]
+    fn include_private_no_docs_search_does_not_refresh_primary() {
+        let dir = std::env::temp_dir().join(format!("talon_priv_nodocs_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let schema: IndexSchema = serde_json::from_value(serde_json::json!({
+            "fields": { "title": "title", "notes": "private" }
+        }))
+        .unwrap();
+        let writer = TalonEngine::create_empty(&dir, schema).unwrap();
+        let d1 =
+            writer.mapper().parse_docs(br#"[{"id":1,"title":"Item","notes":"v1secret"}]"#).unwrap();
+        writer.upsert_batch_live(d1).unwrap();
+        let reader = TalonEngine::open_read_only_live(&dir).unwrap();
+        let before = reader.version();
+
+        let d2 =
+            writer.mapper().parse_docs(br#"[{"id":1,"title":"Item","notes":"v2secret"}]"#).unwrap();
+        writer.upsert_batch_live(d2).unwrap();
+
+        let req = |include_docs: bool| SearchRequest {
+            query: QueryKind::Terms {
+                terms: vec!["v2secret".into()],
+                require_all: true,
+                field_mask: FieldMask::All,
+                highlight: false,
+            },
+            include_docs,
+            include_private: true,
+            ..Default::default()
+        };
+        assert_eq!(reader.search(&req(false)).unwrap().hits.len(), 1);
+        assert_eq!(reader.version(), before, "search without documents refreshed the primary");
+        assert_eq!(reader.search_unclamped(&req(false)).unwrap().hits.len(), 1);
+        assert_eq!(
+            reader.version(),
+            before,
+            "search_unclamped without documents refreshed the primary"
+        );
+        let with_docs = reader.search(&req(true)).unwrap();
+        assert_eq!(with_docs.hits.len(), 1);
+        assert!(with_docs.hits[0].doc.is_some());
+        assert_ne!(reader.version(), before, "hydration path must refresh the primary");
+        drop((reader, writer));
         let _ = fs::remove_dir_all(&dir);
     }
 
