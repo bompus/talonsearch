@@ -101,8 +101,7 @@ fn searches_on_a_one_worker_pool_complete_beside_a_large_batch_writer() {
     let over = Arc::new(AtomicBool::new(false));
     let (done, all_done) = mpsc::channel();
     {
-        let (engine, batch, over, done) =
-            (Arc::clone(&engine), batch.clone(), Arc::clone(&over), done.clone());
+        let (engine, over, done) = (Arc::clone(&engine), Arc::clone(&over), done.clone());
         pool.spawn(move || {
             while !over.load(Ordering::Relaxed) {
                 assert_eq!(engine.upsert(batch.clone()).unwrap(), 100);
@@ -110,17 +109,20 @@ fn searches_on_a_one_worker_pool_complete_beside_a_large_batch_writer() {
             drop(done);
         });
     }
-    {
+    let searcher = {
         let (engine, asked, over, done) =
             (Arc::clone(&engine), asked.clone(), Arc::clone(&over), done.clone());
         std::thread::spawn(move || {
-            while !over.load(Ordering::Relaxed) {
+            loop {
                 let twice = SeveralIndexes::new(vec![("a", &engine), ("b", &engine)]).unwrap();
                 assert_eq!(twice.search(&asked).unwrap().hits.len(), asked.limit);
+                if over.load(Ordering::Relaxed) {
+                    break;
+                }
             }
             drop(done);
-        });
-    }
+        })
+    };
     for _ in 0..20 {
         let (engine, asked, done) = (Arc::clone(&engine), asked.clone(), done.clone());
         pool.spawn(move || {
@@ -134,6 +136,7 @@ fn searches_on_a_one_worker_pool_complete_beside_a_large_batch_writer() {
     over.store(true, Ordering::Relaxed);
     let end: Result<(), _> = all_done.recv_timeout(Duration::from_secs(60));
     assert_eq!(end, Err(mpsc::RecvTimeoutError::Disconnected), "they wait for each other");
+    searcher.join().unwrap();
     drop(engine);
     std::fs::remove_dir_all(&dir).unwrap();
 }
