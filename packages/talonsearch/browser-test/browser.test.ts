@@ -993,13 +993,25 @@ describe.each(wanted)("%s", (name) => {
       }
       await window.T.deleteIndex("japanese");
       await count(await window.T.openBundle("/japanese.tsb"));
+      // A bundle without such text can still be asked for it.
+      for (const opts of [{}, { cjk: true }]) {
+        const index = await window.T.openBundle("/products.tsb", opts);
+        found.push(Math.min((await index.search("stove検索")).total_hits, 1));
+        found.push((await index.search("stove検索", { default_operator: "and" })).total_hits);
+        index.close();
+      }
       return found;
     }, doc);
-    expect(counts).toEqual([0, 1, 1, 0, 1, 1]);
+    expect(counts).toEqual([0, 1, 1, 0, 1, 1, 0, 0, 1, 0]);
     // Firefox and WebKit do not report what a worker loads.
     if (name === "chromium" && engines.length > 1) {
       expect(new Set(engines)).toEqual(
-        new Set(["talonsearch-en.wasm", "talonsearch.wasm", "talonsearch-bundle.wasm"]),
+        new Set([
+          "talonsearch-en.wasm",
+          "talonsearch.wasm",
+          "talonsearch-bundle-en.wasm",
+          "talonsearch-bundle.wasm",
+        ]),
       );
     }
   });

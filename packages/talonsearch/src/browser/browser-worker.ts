@@ -20,7 +20,7 @@ export type Question =
       wasmModule?: WebAssembly.Module;
       cjk?: boolean;
     }
-  | { op: "open_bundle"; bytes: ArrayBuffer }
+  | { op: "open_bundle"; bytes: ArrayBuffer; cjk?: boolean }
   /** A command that changes nothing. */
   | { op: "read"; command: string }
   | { op: "ids"; request: string }
@@ -157,9 +157,9 @@ class Index {
     return index;
   }
 
-  static async openBundle(buffer: ArrayBuffer): Promise<Index> {
+  static async openBundle(buffer: ArrayBuffer, cjk = false): Promise<Index> {
     const bytes = new Uint8Array(buffer);
-    const full = bundleNeedsFull(bytes);
+    const full = cjk || bundleNeedsFull(bytes);
     const module = await loadEngine("bundle", full).catch((e: unknown) => {
       throw failure("engine_stopped", `the search engine did not start: ${String(e)}`, e);
     });
@@ -764,7 +764,7 @@ async function answer(asked: Asked): Promise<unknown> {
     return undefined;
   }
   if (asked.op === "open_bundle") {
-    opened = Index.openBundle(asked.bytes);
+    opened = Index.openBundle(asked.bytes, asked.cjk);
     await opened;
     return undefined;
   }

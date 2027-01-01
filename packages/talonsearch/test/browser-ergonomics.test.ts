@@ -45,6 +45,7 @@ interface BrowserIndexLike {
 interface BrowserIndexStatic {
   openOrCreate(name: string, opts?: BrowserOpenOpts): Promise<BrowserIndexLike>;
   createEmpty(opts?: BrowserOpenOpts): Promise<BrowserIndexLike>;
+  openBundle(source: string, opts?: { cjk?: boolean }): Promise<BrowserIndexLike>;
 }
 
 type Question =
@@ -212,6 +213,9 @@ describe("browser open option validation", () => {
     await expect(
       TalonBrowserIndex.createEmpty({ cjk: "ja" as unknown as boolean }),
     ).rejects.toThrow("createEmpty: `cjk` must be a boolean");
+    await expect(
+      TalonBrowserIndex.openBundle("/a.tsb", { cjk: "ja" as unknown as boolean }),
+    ).rejects.toThrow("openBundle: `cjk` must be a boolean");
     await expect(TalonBrowserIndex.createEmpty({ wasmUrl: "" })).rejects.toThrow(
       "createEmpty: `wasmUrl` must be a non-empty string or URL",
     );

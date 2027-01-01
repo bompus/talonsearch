@@ -170,12 +170,12 @@ const { hits } = await docs.search("getting started", { highlight: true });
 
 The package has four engines and loads the smallest one that can do the work. The call and the language decide, and for Chinese, Japanese and Korean (CJK) text one option.
 
-| You call                       | Language                              | File                         | Download (KiB, Brotli) |
-| ------------------------------ | ------------------------------------- | ---------------------------- | ---------------------: |
-| `openOrCreate` / `createEmpty` | English, `"none"` or none             | `talonsearch-en.wasm`        |                    504 |
-| `openOrCreate` / `createEmpty` | Any other, or with `cjk: true`        | `talonsearch.wasm`           |                    622 |
-| `openBundle`                   | English or `"none"`, no CJK words     | `talonsearch-bundle-en.wasm` |                    557 |
-| `openBundle`                   | Any other, or a bundle with CJK words | `talonsearch-bundle.wasm`    |                    674 |
+| You call                       | Language                             | File                         | Download (KiB, Brotli) |
+| ------------------------------ | ------------------------------------ | ---------------------------- | ---------------------: |
+| `openOrCreate` / `createEmpty` | English, `"none"` or none            | `talonsearch-en.wasm`        |                    504 |
+| `openOrCreate` / `createEmpty` | Any other, or with `cjk: true`       | `talonsearch.wasm`           |                    622 |
+| `openBundle`                   | English or `"none"`, no CJK words    | `talonsearch-bundle-en.wasm` |                    557 |
+| `openBundle`                   | Any other, CJK words, or `cjk: true` | `talonsearch-bundle.wasm`    |                    674 |
 
 So the question is only where the index is made:
 
@@ -196,6 +196,7 @@ const products = await TalonBrowserIndex.openOrCreate("products", {
 - **With it,** searches find text inside a run of such characters, as [on a server](searching.md): `東京` finds `東京タワー`.
 - **Without it,** the smaller engine takes each run as one word, together with letters that touch it. `東京タワー` and `東京*` find `東京タワー`, but `東京` and `タワー` do not, and `rust` does not find `Rust検索`. No error says so, because the engine cannot know what visitors will look for.
 - **With a `language` other than English or `"none"`,** and in a bundle with such words, it is always on. A bundle says itself whether it has some.
+- **A bundle without such words** takes the smaller engine, where a visitor's `Rust検索` is one word and finds nothing. `openBundle(url, { cjk: true })` splits it, so that `Rust guide` is found.
 - **You can change it later.** What the browser keeps is the same with and without it.
 - **With your own `wasmUrl` or `wasmModule`,** `cjk: true` needs `talonsearch.wasm`. Opening fails with `invalid_request` when the engine cannot do it.
 

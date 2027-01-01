@@ -166,6 +166,12 @@ function checkUrlOption(call: string, name: string, value: unknown): void {
   }
 }
 
+function checkBoolean(call: string, option: string, value: unknown): void {
+  if (value !== undefined && typeof value !== "boolean") {
+    throw new TypeError(`${call}: \`${option}\` must be a boolean`);
+  }
+}
+
 function checkBrowserOpenOptions(
   call: "openOrCreate" | "createEmpty",
   opts: BrowserOpenOptions | undefined,
@@ -175,9 +181,7 @@ function checkBrowserOpenOptions(
     return;
   }
   for (const option of ["worker", "cjk"] as const) {
-    if (opts[option] !== undefined && typeof opts[option] !== "boolean") {
-      throw new TypeError(`${call}: \`${option}\` must be a boolean`);
-    }
+    checkBoolean(call, option, opts[option]);
   }
   if (call === "openOrCreate" && opts.worker === false) {
     throw new TypeError(
@@ -474,6 +478,11 @@ export type BundleSource = string | URL | ArrayBuffer | ArrayBufferView;
 export interface OpenBundleOptions {
   /** Aborts the network fetch when `source` is a URL string or `URL`. */
   signal?: AbortSignal;
+  /**
+   * Split searches such as `Rust検索` into their words, also when the bundle has no Chinese, Japanese or Korean
+   * text, with a larger engine. A bundle that has some always does.
+   */
+  cjk?: boolean;
 }
 
 /**
@@ -548,7 +557,8 @@ export class TalonBrowserIndex<
     Id extends DocId = DocId,
     L extends FieldList = FieldList,
   >(source: BundleSource, opts?: OpenBundleOptions): Promise<TalonBrowserIndex<D, Id, L>> {
-    checkIndexOptions("openBundle", opts, ["signal"]);
+    checkIndexOptions("openBundle", opts, ["signal", "cjk"]);
+    checkBoolean("openBundle", "cjk", opts?.cjk);
     let buffer: ArrayBuffer;
     if (typeof source === "string" || source instanceof URL) {
       if (typeof source === "string" && source === "") {
@@ -596,7 +606,7 @@ export class TalonBrowserIndex<
     }
     const worker = new IndexWorker();
     try {
-      await worker.ask({ op: "open_bundle", bytes: buffer }, [], [buffer]);
+      await worker.ask({ op: "open_bundle", bytes: buffer, cjk: opts?.cjk }, [], [buffer]);
       const { fields } = (await stats(worker)).schema;
       return new TalonBrowserIndex<D, Id, L>(
         worker,
