@@ -290,6 +290,26 @@ mod tests {
     use crate::DocInput;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+    /// A refusal that clears by itself on Windows: an access refusal (error 5),
+    /// or a sharing violation (error 32) from a handle opened without delete
+    /// sharing, e.g. a scanner still holding a just-written file. Windows only:
+    /// elsewhere raw error 32 is an unrelated kind and must not retry.
+    fn is_transient_refusal(e: &io::Error) -> bool {
+        e.kind() == ErrorKind::PermissionDenied
+            || (cfg!(windows) && e.raw_os_error() == Some(32))
+    }
+
+    #[test]
+    fn only_transient_refusals_retry() {
+        assert!(is_transient_refusal(&io::Error::from(ErrorKind::PermissionDenied)));
+        assert!(!is_transient_refusal(&io::Error::from(ErrorKind::InvalidInput)));
+        assert!(!is_transient_refusal(&io::Error::from(ErrorKind::NotFound)));
+        #[cfg(windows)]
+        assert!(is_transient_refusal(&io::Error::from_raw_os_error(32)));
+        #[cfg(not(windows))]
+        assert!(!is_transient_refusal(&io::Error::from_raw_os_error(32)));
+    }
+
     /// Removes a verified copy. On Windows the delete can be refused while the
     /// writer still holds the source files (the copy's segment files are hard
     /// links to them) or a scanner holds the new ones; retry briefly, bounded,
@@ -300,7 +320,7 @@ mod tests {
             match fs::remove_dir_all(to) {
                 Ok(()) => break,
                 Err(e)
-                    if e.kind() == ErrorKind::PermissionDenied
+                    if is_transient_refusal(&e)
                         && start.elapsed() < Duration::from_secs(10) =>
                 {
                     std::thread::sleep(Duration::from_millis(10));
@@ -321,10 +341,8 @@ mod tests {
             match freeze(root, to) {
                 Ok(frozen) => return frozen,
                 Err(e)
-                    if matches!(
-                        e.kind(),
-                        ErrorKind::PermissionDenied | ErrorKind::AlreadyExists
-                    ) && start.elapsed() < Duration::from_secs(10) =>
+                    if (is_transient_refusal(&e) || e.kind() == ErrorKind::AlreadyExists)
+                        && start.elapsed() < Duration::from_secs(10) =>
                 {
                     let _ = fs::remove_dir_all(to);
                     let seen = rounds.load(Ordering::Relaxed);
