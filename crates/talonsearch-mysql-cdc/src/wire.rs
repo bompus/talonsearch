@@ -1227,7 +1227,12 @@ fn run_replication_session(
             }
             let step = step.max(Duration::from_millis(1));
             if !conn.stream.is_ready_within(step, READ_TIMEOUT)? {
-                if last_server_packet.elapsed() >= processor.peer_liveness_timeout {
+                // The wait can end just before a packet lands, on a coarse or loaded
+                // timer: recheck readiness once before declaring the peer dead, as
+                // the expired-wait branch above already does.
+                if last_server_packet.elapsed() >= processor.peer_liveness_timeout
+                    && !conn.stream.is_ready_within(Duration::from_millis(1), READ_TIMEOUT)?
+                {
                     return Err(peer_timed_out());
                 }
                 if accepted && last_heartbeat.elapsed() >= processor.heartbeat_every {
@@ -1238,7 +1243,9 @@ fn run_replication_session(
             }
         }
         let Some((pkt, _)) = conn.read_packet_opt(true)? else {
-            if last_server_packet.elapsed() >= processor.peer_liveness_timeout {
+            if last_server_packet.elapsed() >= processor.peer_liveness_timeout
+                && !conn.stream.is_ready_within(Duration::from_millis(1), READ_TIMEOUT)?
+            {
                 return Err(peer_timed_out());
             }
             if accepted && last_heartbeat.elapsed() >= processor.heartbeat_every {
@@ -2324,21 +2331,23 @@ mod tests {
         let (done_silent_tx, done_silent_rx) = mpsc::channel();
 
         let srv = std::thread::spawn(move || {
-            // Session 1: idle server sends periodic EVENT_HEARTBEAT frames beyond peer_liveness_timeout (80ms)
-            // and closes cleanly on EOF.
+            // Session 1: idle server sends periodic EVENT_HEARTBEAT frames every 25ms, twenty
+            // times inside the 500ms peer_liveness_timeout, for over twice that timeout, then
+            // closes cleanly on EOF. The wide margins keep a descheduled server or client
+            // thread on a loaded runner from opening a real gap in the packet stream.
             let (mut sock1, _) = listener.accept().unwrap();
             let queries = handshake_and_accept(&mut sock1);
             assert!(
-                queries.iter().any(|q| q.contains("@source_heartbeat_period = 30000000")),
+                queries.iter().any(|q| q.contains("@source_heartbeat_period = 25000000")),
                 "expected @source_heartbeat_period request, got {queries:?}"
             );
             assert!(
-                queries.iter().any(|q| q.contains("@master_heartbeat_period = 30000000")),
+                queries.iter().any(|q| q.contains("@master_heartbeat_period = 25000000")),
                 "expected @master_heartbeat_period request, got {queries:?}"
             );
             let mut seq = 3u8;
-            for i in 1..=6u32 {
-                std::thread::sleep(Duration::from_millis(30));
+            for i in 1..=48u32 {
+                std::thread::sleep(Duration::from_millis(25));
                 write_pkt(
                     &mut sock1,
                     seq,
@@ -2365,9 +2374,9 @@ mod tests {
         let map =
             TableMapping { schema: "app".into(), table: "t".into(), ..TableMapping::default() };
         let mut proc = MysqlCdcProcessor::new_multi(vec![(map, Arc::clone(&eng))], None).unwrap();
-        proc.set_server_heartbeat_every(Duration::from_millis(30));
+        proc.set_server_heartbeat_every(Duration::from_millis(25));
         proc.set_heartbeat_every(Duration::from_millis(30));
-        proc.set_peer_liveness_timeout(Duration::from_millis(120));
+        proc.set_peer_liveness_timeout(Duration::from_millis(500));
         proc.record_checkpoint(BinlogCheckpoint {
             file: "mysql-bin.000009".into(),
             pos: 4,
@@ -2387,13 +2396,14 @@ mod tests {
             expect_server: None,
         };
 
-        // Session 1 runs ~150ms (> 80ms peer_liveness_timeout) and succeeds because heartbeats arrive every 25ms.
+        // Session 1 runs ~1.2s (> twice the 500ms peer_liveness_timeout) and succeeds because
+        // heartbeats arrive every 25ms.
         let mut on_stream = || {};
         run_replication_stream(&cfg, &mut proc, &mut on_stream)
             .expect("idle server sending heartbeats must stay healthy past peer_liveness_timeout");
         let h1 = reader.writer_health().unwrap();
         assert_eq!(h1.state, WriterHealthState::Ready);
-        assert_eq!(h1.source_lsn, (9u64 << 32) | 0x00a0);
+        assert_eq!(h1.source_lsn, (9u64 << 32) | 0x0244);
         assert_eq!(h1.last_sync_ms, 0, "server heartbeats must not advance last_sync_ms");
 
         // Session 2 goes silent after Rotate+FDE and must fail promptly with TimedOut (connection error).
