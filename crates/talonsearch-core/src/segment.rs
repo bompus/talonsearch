@@ -419,6 +419,20 @@ pub struct SegmentMeta {
     /// Whether the segment says which spellings each document has (`forms`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub typed_words: bool,
+    /// Zonemap: smallest `year` of the segment's documents. `None` when the segment does not say
+    /// (empty, or written before format 12), and searches then never skip it on years.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub year_min: Option<u32>,
+    /// Zonemap: largest `year` of the segment's documents. `None` as for `year_min`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub year_max: Option<u32>,
+    /// Zonemap: first stem of the segment's dictionary, in dictionary order. Empty when the
+    /// segment does not say, and term lookups then always run.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub first_term: String,
+    /// Zonemap: last stem of the segment's dictionary. Empty as for `first_term`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub last_term: String,
 }
 
 #[expect(clippy::trivially_copy_pass_by_ref, reason = "serde passes a reference")]
@@ -437,6 +451,14 @@ impl SegmentMeta {
     /// Average length of the title, code, body and heading.
     pub(crate) const fn avgdl(&self) -> [f32; 4] {
         [self.avgdl_title, self.avgdl_code, self.avgdl_body, self.avgdl_heading]
+    }
+
+    /// Whether no document of the segment can pass a `year` range filter: the range lies wholly
+    /// below the segment's smallest year or wholly above its largest. False when the segment
+    /// does not say (`None`), so a search then looks at it as before.
+    pub(crate) fn years_disjoint(&self, min: Option<u32>, max: Option<u32>) -> bool {
+        (min.is_some_and(|lo| self.year_max.is_some_and(|hi| hi < lo)))
+            || (max.is_some_and(|hi| self.year_min.is_some_and(|lo| lo > hi)))
     }
 }
 
@@ -1294,6 +1316,10 @@ fn empty_segment(index_dir: &Path, schema: &IndexSchema) -> io::Result<SegmentMe
         has_sums: true,
         own_fields: schema.fields.own.len() as u32,
         typed_words: schema.typed_words_first,
+        year_min: None,
+        year_max: None,
+        first_term: String::new(),
+        last_term: String::new(),
     };
     fs::write(
         index_dir.join("meta.json"),
@@ -1773,6 +1799,15 @@ fn write_segment(
     let sum = |field: usize| lens.iter().map(|len| u64::from(len[field])).sum::<u64>();
     let (sum_t, sum_c, sum_b, sum_h) = (sum(0), sum(1), sum(2), sum(3));
 
+    // Zonemap bounds over the documents written here: every chunk lists each document under its
+    // own year, so the chunk year keys span the segment's years exactly.
+    let (year_min, year_max) = chunks
+        .iter()
+        .flat_map(|ch| ch.years.keys())
+        .fold((None::<u32>, None::<u32>), |(lo, hi), &y| {
+            (Some(lo.map_or(y, |lo| lo.min(y))), Some(hi.map_or(y, |hi| hi.max(y))))
+        });
+
     let avgdl_title = (sum_t as f32) / (global_docs.max(1) as f32);
     let avgdl_code = (sum_c as f32) / (global_docs.max(1) as f32);
     let avgdl_body = (sum_b as f32) / (global_docs.max(1) as f32);
@@ -1938,6 +1973,11 @@ fn write_segment(
         has_sums: true,
         own_fields: schema.fields.own.len() as u32,
         typed_words: schema.typed_words_first,
+        year_min,
+        year_max,
+        // `all_terms` is the sorted dictionary content, so its ends bound every stem in it.
+        first_term: all_terms.first().map_or_else(String::new, |(t, _, _)| (*t).to_owned()),
+        last_term: all_terms.last().map_or_else(String::new, |(t, _, _)| (*t).to_owned()),
     };
     fs::write(
         index_dir.join("meta.json"),
@@ -3838,7 +3878,10 @@ impl MmapSegment {
         // Keep open fds / mmaps for lazy files so live readers survive compaction unlinking old dirs.
         let (dict_file, infix_file) = (open("dict.zst")?, open("infix.zst")?);
         // Searches that need no words go on without them, and so does a merge.
-        let dict = TermDict::open(dict_file).map_err(|e| sums.told("dict.zst", &e));
+        let dict = TermDict::open(dict_file).map_err(|e| sums.told("dict.zst", &e)).map(|mut d| {
+            d.set_term_range(&stored.meta.first_term, &stored.meta.last_term);
+            d
+        });
         let infix = InfixDict::open(infix_file).map_err(|e| sums.told("infix.zst", &e));
         let roaring_file = open("roaring.bin")?;
         let (own_fields, docs) = (stored.meta.own_fields as usize, stored.meta.doc_count);
@@ -3925,7 +3968,8 @@ impl MmapSegment {
         let (postings, positions) = (open_req("postings.bin")?, open_req("positions.bin")?);
         let title_postings = open_req("title_postings.bin")?;
         let title_positions = open_req("title_positions.bin")?;
-        let dict = TermDict::open(open_req("dict.zst")?)?;
+        let mut dict = TermDict::open(open_req("dict.zst")?)?;
+        dict.set_term_range(&stored.meta.first_term, &stored.meta.last_term);
         let infix = InfixDict::open(open_req("infix.zst")?)?;
         let roaring_file = open_req("roaring.bin")?;
         let (own_fields, docs) = (stored.meta.own_fields as usize, stored.meta.doc_count);

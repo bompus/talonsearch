@@ -419,6 +419,11 @@ fn aggregate_meta(segments: &[Arc<MmapSegment>], tombstones: &[SegmentTombstones
         has_sums: false,
         own_fields: segments.first().map_or(0, |s| s.meta.own_fields),
         typed_words: false,
+        // The aggregate spans segments, so it says no zonemap bounds of its own.
+        year_min: None,
+        year_max: None,
+        first_term: String::new(),
+        last_term: String::new(),
     }
 }
 
@@ -5081,6 +5086,80 @@ mod tests {
             "compact() on already clean 1-segment index must be a no-op"
         );
 
+        drop(eng);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn zonemaps_keep_year_and_term_searches_exact_across_segments() {
+        let dir = std::env::temp_dir().join(format!("talon_zonemap_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let eng = TalonEngine::open_or_create(&dir, IndexSchema::default()).unwrap();
+        // Three segments, each with its own year and its own edge word outside the others' ranges.
+        for (seg, (year, edge)) in
+            [(2001u32, "apple"), (2010, "mango"), (2020, "zebra")].iter().enumerate()
+        {
+            let docs: Vec<DocInput> = (0..20)
+                .map(|i| DocInput {
+                    id: (seg * 20 + i + 1) as u64,
+                    year: *year,
+                    status: "active".into(),
+                    title: format!("sharedword {edge} {i}"),
+                    body: format!("sharedword body {edge} text {i}"),
+                    ..DocInput::default()
+                })
+                .collect();
+            eng.ingest_segment_from_docs(&docs, 2).unwrap();
+        }
+        assert_eq!(eng.segment_count(), 3);
+        // Every non-empty segment on disk says its year bounds.
+        let mut bounds = Vec::new();
+        for entry in fs::read_dir(&dir).unwrap().flatten() {
+            let meta_path = entry.path().join("meta.json");
+            if entry.file_name().to_string_lossy().starts_with("seg_") && meta_path.exists() {
+                let meta: SegmentMeta =
+                    serde_json::from_slice(&fs::read(meta_path).unwrap()).unwrap();
+                if meta.doc_count > 0 {
+                    bounds.push((meta.year_min, meta.year_max));
+                    assert!(!meta.first_term.is_empty() && !meta.last_term.is_empty());
+                }
+            }
+        }
+        bounds.sort_unstable();
+        assert_eq!(
+            bounds,
+            vec![(Some(2001), Some(2001)), (Some(2010), Some(2010)), (Some(2020), Some(2020))]
+        );
+
+        let ids_of = |req: SearchRequest| -> Vec<u64> {
+            let mut ids: Vec<u64> =
+                eng.search(&req).unwrap().hits.into_iter().map(|h| h.id).collect();
+            ids.sort_unstable();
+            ids
+        };
+        // A year range in one segment finds only its documents, by the zonemap or not.
+        let mut req = parse_query("sharedword", 100);
+        req.filter.year_min = Some(2010);
+        req.filter.year_max = Some(2010);
+        assert_eq!(ids_of(req), (21..=40).collect::<Vec<u64>>());
+        // A year range outside every segment finds nothing.
+        let mut req = parse_query("sharedword", 100);
+        req.filter.year_min = Some(1990);
+        req.filter.year_max = Some(1999);
+        assert_eq!(ids_of(req), Vec::<u64>::new());
+        // One-sided ranges keep their exact meaning at the bounds.
+        let mut req = parse_query("sharedword", 100);
+        req.filter.year_min = Some(2020);
+        assert_eq!(ids_of(req), (41..=60).collect::<Vec<u64>>());
+        let mut req = parse_query("sharedword", 100);
+        req.filter.year_max = Some(2001);
+        assert_eq!(ids_of(req), (1..=20).collect::<Vec<u64>>());
+        // Edge words are found in their own segment only; words outside every range find nothing.
+        assert_eq!(ids_of(parse_query("zebra", 100)), (41..=60).collect::<Vec<u64>>());
+        assert_eq!(ids_of(parse_query("apple", 100)), (1..=20).collect::<Vec<u64>>());
+        assert_eq!(ids_of(parse_query("quuxle", 100)), Vec::<u64>::new());
+        assert_eq!(ids_of(parse_query("zzabsent", 100)), Vec::<u64>::new());
         drop(eng);
         let _ = fs::remove_dir_all(&dir);
     }

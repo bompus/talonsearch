@@ -102,6 +102,11 @@ fn build_filter_bitmap_within<'a>(
     if scope.is_some_and(RoaringBitmap::is_empty) {
         return Some(Cow::Owned(RoaringBitmap::new()));
     }
+    // Zonemap: a year range outside the segment's years means no document here passes, so the
+    // filter maps of this segment need no reading at all.
+    if seg.meta.years_disjoint(filter.year_min, filter.year_max) {
+        return Some(Cow::Owned(RoaringBitmap::new()));
+    }
     let built_in = build_built_in_bitmap_within(seg, filter, scope, ids_sorted, ticks);
     if built_in.as_ref().is_some_and(|bm| bm.is_empty()) {
         return built_in;

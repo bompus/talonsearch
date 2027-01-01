@@ -942,6 +942,10 @@ fn matching_docs(
     dead: &SegmentTombstones,
     excluded: &[String],
 ) -> RoaringBitmap {
+    // Zonemap: no document of this segment can pass the year filter, so none match here.
+    if seg.meta.years_disjoint(req.filter.year_min, req.filter.year_max) {
+        return RoaringBitmap::new();
+    }
     let ticks = &Ticks::new(clock);
     let open = Cutoff::new(0.0, None, ticks);
     let filter = resolve_filter_cached(seg, &req.filter, ticks);

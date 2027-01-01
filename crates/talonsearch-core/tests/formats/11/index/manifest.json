@@ -1,0 +1,16 @@
+{
+  "generation": 2,
+  "segments": [
+    {
+      "name": "seg_2"
+    }
+  ],
+  "next_seg_id": 3,
+  "wal_avgdl": [
+    5.0,
+    0.0,
+    0.0,
+    0.0
+  ],
+  "private_companion": false
+}

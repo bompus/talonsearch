@@ -187,6 +187,9 @@ type ScoreOne<'a> = dyn Fn(
     + Sync
     + 'a;
 
+/// One segment's share of a scored run: its position, hits, total and facet findings.
+type SegRun = (usize, Vec<InternalHit>, u64, Option<Box<FoundIn>>);
+
 /// Runs a per-segment scorer either serially (for 1–3 segments, avoiding thread-pool overhead)
 /// or in parallel across Rayon threads (for 4+ segments, e.g. multi-million-doc wave indexes),
 /// which raise each other's [`Cutoff`] as they go.
@@ -224,6 +227,12 @@ fn run_segments_scored(
                       hits: &mut Vec<InternalHit>|
      -> (u64, Option<Box<FoundIn>>) {
         if seg.meta.doc_count == 0 {
+            return (0, None);
+        }
+        // Zonemap: no document of this segment can pass the year filter, so it gives no hits,
+        // no total and no facets. Planning (and with it the corpus statistics) already ran over
+        // every segment, exactly as without the skip.
+        if seg.meta.years_disjoint(filter.year_min, filter.year_max) {
             return (0, None);
         }
         let resolved = match only.map(|only| &only.segments[seg_idx]) {
@@ -336,27 +345,50 @@ fn run_segments_scored(
         }
     };
 
+    // Zonemap: the segments to run over. Planning above already counted every segment, so the
+    // corpus statistics are the same with or without this skip; only the running is spared, and
+    // with it the thread work a skipped segment would still have caused. `None` (the common
+    // case, no year filter or none disjoint) keeps every segment without allocating.
+    let kept: Option<Vec<usize>> = segments
+        .iter()
+        .any(|seg| seg.meta.years_disjoint(filter.year_min, filter.year_max))
+        .then(|| {
+            segments
+                .iter()
+                .enumerate()
+                .filter(|(_, seg)| !seg.meta.years_disjoint(filter.year_min, filter.year_max))
+                .map(|(i, _)| i)
+                .collect()
+        });
+
     #[cfg(not(target_family = "wasm"))]
     if parallel {
         let best = SharedBest::new(fetch_limit);
-        let per_seg: Vec<(Vec<InternalHit>, u64, Option<Box<FoundIn>>)> = segments
-            .par_iter()
-            .zip(tombstones.par_iter())
-            .enumerate()
-            .map(|(seg_idx, (seg, ts))| {
-                let live = can_share_threshold.then_some(&best);
-                let ticks = Ticks::new(clock);
-                let start = Cutoff::new(0.0, live, &ticks);
-                let mut seg_hits = Vec::new();
-                let (seg_total, seg_facets) =
-                    clock.thread(|| run_one(seg_idx, seg, ts, start, fetch_limit, &mut seg_hits));
-                if can_share_threshold && fetch_limit > 0 && seg_hits.len() >= fetch_limit {
-                    best.raise(seg_hits[fetch_limit - 1].score);
-                }
-                (seg_hits, seg_total, seg_facets)
-            })
-            .collect();
-        for (seg_idx, (mut seg_hits, seg_total, seg_facets)) in per_seg.into_iter().enumerate() {
+        let work = |seg_idx: usize, seg: &MmapSegment, ts: &SegmentTombstones| {
+            let live = can_share_threshold.then_some(&best);
+            let ticks = Ticks::new(clock);
+            let start = Cutoff::new(0.0, live, &ticks);
+            let mut seg_hits = Vec::new();
+            let (seg_total, seg_facets) =
+                clock.thread(|| run_one(seg_idx, seg, ts, start, fetch_limit, &mut seg_hits));
+            if can_share_threshold && fetch_limit > 0 && seg_hits.len() >= fetch_limit {
+                best.raise(seg_hits[fetch_limit - 1].score);
+            }
+            (seg_idx, seg_hits, seg_total, seg_facets)
+        };
+        let per_seg: Vec<SegRun> = match &kept {
+            Some(kept) => kept
+                .par_iter()
+                .map(|&seg_idx| work(seg_idx, &segments[seg_idx], &tombstones[seg_idx]))
+                .collect(),
+            None => segments
+                .par_iter()
+                .zip(tombstones.par_iter())
+                .enumerate()
+                .map(|(seg_idx, (seg, ts))| work(seg_idx, seg, ts))
+                .collect(),
+        };
+        for (seg_idx, mut seg_hits, seg_total, seg_facets) in per_seg {
             *total_hits += seg_total;
             all_hits.append(&mut seg_hits);
             if let Some(found) = seg_facets {
@@ -373,6 +405,7 @@ fn run_segments_scored(
         run_segments_budgeted(
             segments,
             tombstones,
+            kept.as_deref(),
             clock,
             fetch_limit,
             budget,
@@ -387,21 +420,30 @@ fn run_segments_scored(
 
     let ticks = Ticks::new(clock);
     let mut running_thr = RunningThreshold::new(if can_share_threshold { fetch_limit } else { 0 });
-    for (seg_idx, (seg, ts)) in segments.iter().zip(tombstones).enumerate() {
+    let runs = kept.as_ref().map_or(segments.len(), Vec::len);
+    let (mut kept_pos, mut pos) = (0usize, 0usize);
+    for seg_idx in 0..segments.len() {
+        if let Some(k) = &kept {
+            if k.get(kept_pos) != Some(&seg_idx) {
+                continue;
+            }
+            kept_pos += 1;
+        }
+        pos += 1;
         // Just under the last kept score: a doc that equals it can still rank first in its place.
         let at_start = if can_share_threshold { running_thr.lower_bound() } else { 0.0 };
         let before = all_hits.len();
         let (seg_total, seg_facets) = run_one(
             seg_idx,
-            seg,
-            ts,
+            &segments[seg_idx],
+            &tombstones[seg_idx],
             Cutoff::with_bounded(at_start, bounded_readers, &ticks),
             fetch_limit,
             all_hits,
         );
         *total_hits += seg_total;
         // After the last segment, nobody asks for it.
-        if can_share_threshold && seg_idx + 1 < segments.len() {
+        if can_share_threshold && pos < runs {
             running_thr.push_hits(&all_hits[before..]);
         }
         if let Some(found) = seg_facets {
@@ -419,6 +461,7 @@ fn run_segments_scored(
 fn run_segments_budgeted<'a>(
     segments: &'a [Arc<MmapSegment>],
     tombstones: &'a [SegmentTombstones],
+    kept: Option<&'a [usize]>,
     clock: &Clock,
     fetch_limit: usize,
     budget: &GroupBudget,
@@ -436,7 +479,14 @@ fn run_segments_budgeted<'a>(
     ) -> (u64, Option<Box<FoundIn>>),
 ) {
     let ticks = Ticks::new(clock);
-    for (seg_idx, (seg, ts)) in segments.iter().zip(tombstones).enumerate() {
+    let mut kept_pos = 0usize;
+    for seg_idx in 0..segments.len() {
+        if let Some(k) = kept {
+            if k.get(kept_pos) != Some(&seg_idx) {
+                continue;
+            }
+            kept_pos += 1;
+        }
         if budget.exceeded() {
             break;
         }
@@ -444,8 +494,8 @@ fn run_segments_budgeted<'a>(
         let before = all_hits.len();
         let (seg_total, seg_facets) = run_one(
             seg_idx,
-            seg,
-            ts,
+            &segments[seg_idx],
+            &tombstones[seg_idx],
             Cutoff::capped(&ticks, budget.remaining()),
             seg_limit,
             all_hits,

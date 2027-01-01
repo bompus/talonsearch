@@ -796,6 +796,10 @@ pub struct TermDict {
     first_key_u64: Vec<u64>,
     chunks: Vec<OnceLock<Box<DictChunk>>>,
     title_metas: OnceLock<Vec<(u32, TermMeta)>>,
+    /// Zonemap bounds from the segment's `meta.json` (first and last stem), packed as by
+    /// `first_key_u64` and set by [`TermDict::set_term_range`] after opening. `None` when the
+    /// segment does not say, and every lookup then runs as before.
+    term_range: Option<(u64, u64)>,
 }
 
 impl TermDict {
@@ -878,6 +882,7 @@ impl TermDict {
             first_key_u64: Vec::new(),
             chunks,
             title_metas: OnceLock::new(),
+            term_range: None,
         };
         // Every offset is at most the last one, which was looked at above.
         let offsets = &dict.file.raw()[first_key_offsets_start..first_keys_start];
@@ -1073,9 +1078,27 @@ pub fn build_dicts(
 }
 
 impl TermDict {
+    /// Sets the zonemap bounds of this dictionary (its first and last stems). A lookup outside
+    /// them cannot find a term, so it stops here instead of unpacking a chunk. The bounds are
+    /// packed to their first eight bytes, as the chunk directory is: a packed key that differs
+    /// from a bound orders as the key itself does, and one that matches a bound falls through
+    /// to the full lookup, so nothing in range is ever refused here.
+    pub(crate) fn set_term_range(&mut self, first: &str, last: &str) {
+        if !first.is_empty() && !last.is_empty() {
+            self.term_range =
+                Some((pack_prefix_u64(first.as_bytes()), pack_prefix_u64(last.as_bytes())));
+        }
+    }
+
     #[inline]
     pub fn lookup_term(&self, key: &str) -> Option<(u32, TermMeta)> {
         let kb = key.as_bytes();
+        if let Some((first, last)) = self.term_range {
+            let packed = pack_prefix_u64(kb);
+            if packed < first || packed > last {
+                return None;
+            }
+        }
         let key_u64 = pack_prefix_u64(kb);
         let firsts = &self.first_key_u64;
         let mut before = firsts.partition_point(|&first| first <= key_u64);
