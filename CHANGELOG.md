@@ -36,6 +36,7 @@ What changed for users between releases of TalonSearch.
 
 ### Fixed
 
+- On Windows, a backup now waits up to 10 seconds for a file that another program, such as a virus scanner, has open for a moment, where it stopped with an error before.
 - In `--read-only-live` mode, `/indexes` and `/health` now find new indexes even when the data directory's timestamp stays the same.
 - Ordinary multi-index searches and completions now use snapshots that were published at the same moment in this process. A search can still see a document in both indexes or neither between the two writes of a move. Requests with `include_private: true` still read each index once per pass, even when there are no private fields.
 - **`include_private` searches now hydrate from one generation:** `search` and `search_unclamped` with `include_private: true` and `include_docs: true` pin the private and primary snapshots before searching, so hits, scores, and hydrated document text all come from the same pair of generations even when a write publishes between the private sub-search and hydration.

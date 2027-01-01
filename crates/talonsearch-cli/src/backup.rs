@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use talonsearch_core::freeze::{
-    check_file, create_private_dir, freeze, inspect, lock_out_writers, Frozen,
+    check_file, create_private_dir, freeze, inspect, lock_out_writers, remove_copy, Frozen,
 };
 use talonsearch_core::own_file::open_or_create;
 use talonsearch_core::{is_file_of_index, sync_dir, unpack_frames, FramePacker};
@@ -616,13 +616,13 @@ pub(crate) fn take(
     let frozen_dir = cfg.data_dir.join(format!(".{}.backup", idx.name));
     refuse_foreign(&frozen_dir)?;
     if frozen_dir.exists() {
-        fs::remove_dir_all(&frozen_dir)?;
+        remove_copy(&frozen_dir)?;
     }
     let taken = freeze(&dir, &frozen_dir)
         .and_then(|frozen| copy_to_store(&dir, &frozen_dir, &frozen, store, &mut known, idx, at));
     if frozen_dir.exists() {
         // The next backup tries again.
-        let _ = fs::remove_dir_all(&frozen_dir);
+        let _ = remove_copy(&frozen_dir);
     }
     drop(known);
     let (backup, stored) = taken?;

@@ -9,7 +9,7 @@ use crate::{EngineCore, EngineManifest, TalonEngine};
 use std::fs;
 use std::io::{self, ErrorKind, Read};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 /// What [`freeze`] made.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -29,26 +29,75 @@ pub fn create_private_dir(dir: &Path) -> io::Result<()> {
     new.create(dir)
 }
 
+/// How long a step that Windows refuses for now is tried again.
+const REFUSED: Duration = Duration::from_secs(10);
+
+/// Windows refuses a file (error 5 or 32) while the writer is deleting it, or while a virus scanner or
+/// another program has it open, which mostly takes moments. Elsewhere a refusal is one of rights.
+fn is_refused_for_now(e: &io::Error) -> bool {
+    cfg!(windows) && (e.kind() == ErrorKind::PermissionDenied || e.raw_os_error() == Some(32))
+}
+
+fn again_while_refused<T>(step: impl Fn() -> io::Result<T>) -> io::Result<T> {
+    let start = Instant::now();
+    loop {
+        match step() {
+            Err(e) if is_refused_for_now(&e) && start.elapsed() < REFUSED => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            done => return done,
+        }
+    }
+}
+
+/// Deletes a directory that [`freeze`] made.
+pub fn remove_copy(copy: &Path) -> io::Result<()> {
+    again_while_refused(|| fs::remove_dir_all(copy))
+}
+
+/// The refusals of one copy.
+#[derive(Default)]
+struct Refusals {
+    first: Option<Instant>,
+    count: u32,
+}
+
+impl Refusals {
+    /// Whether to begin again after `e`. Large indexes get a few tries too, each of which can take long.
+    fn allow(&mut self, e: &io::Error) -> bool {
+        self.count += 1;
+        let first = *self.first.get_or_insert_with(Instant::now);
+        is_refused_for_now(e) && (self.count <= 5 || first.elapsed() < REFUSED)
+    }
+}
+
 /// Puts the index in `root` as it is now into the new directory `to`, and opens it there to see that
 /// it is whole. Writes to `root` go on meanwhile. The files of its segments never change, so they
 /// are hard links where the file system has them. Later merges in `root` do not touch those. Refuses an
-/// index of an earlier format, which has to be built again first.
+/// index of an earlier format, which has to be built again first, and a `to` that is there, which it leaves
+/// as it is.
 pub fn freeze(root: &Path, to: &Path) -> io::Result<Frozen> {
-    if TalonEngine::is_outdated(root)? {
+    freeze_with(root, to, &mut Refusals::default())
+}
+
+fn freeze_with(root: &Path, to: &Path, refusals: &mut Refusals) -> io::Result<Frozen> {
+    if again_while_refused(|| TalonEngine::is_outdated(root))? {
         // The error names the command that builds it again.
         TalonEngine::open_read_only_live(root)?;
     }
     for _ in 0..200 {
-        create_private_dir(to)?;
-        let frozen = try_freeze(root, to);
+        // Windows can still be deleting the last try.
+        again_while_refused(|| create_private_dir(to))?;
+        let frozen = try_freeze(root, to, refusals);
         if let Ok(Some(done)) = frozen {
             return Ok(done);
         }
-        fs::remove_dir_all(to)?;
+        remove_copy(to)?;
         match frozen {
             // The writer has moved on, and may have deleted a file that was about to be linked.
             Ok(_) => {}
             Err(e) if e.kind() == ErrorKind::NotFound && root.join("manifest.json").exists() => {}
+            Err(e) if refusals.allow(&e) => std::thread::sleep(Duration::from_millis(50)),
             Err(e) => return Err(e),
         }
         std::thread::sleep(Duration::from_millis(5));
@@ -80,7 +129,7 @@ fn read_manifest(root: &Path) -> io::Result<(SystemTime, u64, Vec<u8>)> {
 }
 
 /// `None` when the writer replaced the segments or the log meanwhile.
-fn try_freeze(root: &Path, to: &Path) -> io::Result<Option<Frozen>> {
+fn try_freeze(root: &Path, to: &Path, refusals: &mut Refusals) -> io::Result<Option<Frozen>> {
     // Kept open, so that no other file can get its number.
     let _manifest = crate::own_file::open_read_regular(&root.join("manifest.json"))?;
     crate::own_file::check_regular_if_present(&root.join("state.shm"))?;
@@ -191,7 +240,7 @@ fn try_freeze(root: &Path, to: &Path) -> io::Result<Option<Frozen>> {
         } else {
             return Ok(None);
         };
-        let priv_frozen = freeze(&priv_src, &to.join("private"))?;
+        let priv_frozen = freeze_with(&priv_src, &to.join("private"), refusals)?;
         priv_docs = Some(priv_frozen.documents);
         for f in priv_frozen.files {
             files.push(Path::new("private").join(f));
@@ -302,67 +351,60 @@ mod tests {
     use crate::DocInput;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-    /// A refusal that clears by itself on Windows: an access refusal (error 5),
-    /// or a sharing violation (error 32) from a handle opened without delete
-    /// sharing, e.g. a scanner still holding a just-written file. Windows only:
-    /// elsewhere raw error 32 is an unrelated kind and must not retry.
-    fn is_transient_refusal(e: &io::Error) -> bool {
-        e.kind() == ErrorKind::PermissionDenied || (cfg!(windows) && e.raw_os_error() == Some(32))
+    #[test]
+    fn only_windows_refuses_for_now() {
+        let refused = |e: io::Error| is_refused_for_now(&e);
+        assert_eq!(refused(ErrorKind::PermissionDenied.into()), cfg!(windows));
+        assert_eq!(refused(io::Error::from_raw_os_error(32)), cfg!(windows));
+        assert!(!refused(ErrorKind::InvalidInput.into()));
+        assert!(!refused(ErrorKind::NotFound.into()));
+        assert!(!refused(ErrorKind::AlreadyExists.into()));
     }
 
     #[test]
-    fn only_transient_refusals_retry() {
-        assert!(is_transient_refusal(&io::Error::from(ErrorKind::PermissionDenied)));
-        assert!(!is_transient_refusal(&io::Error::from(ErrorKind::InvalidInput)));
-        assert!(!is_transient_refusal(&io::Error::from(ErrorKind::NotFound)));
-        #[cfg(windows)]
-        assert!(is_transient_refusal(&io::Error::from_raw_os_error(32)));
-        #[cfg(not(windows))]
-        assert!(!is_transient_refusal(&io::Error::from_raw_os_error(32)));
+    fn a_directory_that_is_there_is_left_as_it_is() {
+        let dir = std::env::temp_dir().join(format!("talon_freeze_there_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let (root, to) = (dir.join("index"), dir.join("copy"));
+        fs::create_dir_all(&to).unwrap();
+        fs::write(to.join("theirs"), "kept").unwrap();
+        drop(TalonEngine::create_empty(&root, IndexSchema::default()).unwrap());
+        assert_eq!(freeze(&root, &to).unwrap_err().kind(), ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(to.join("theirs")).unwrap(), b"kept");
+        fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Removes a verified copy. On Windows the delete can be refused while the
-    /// writer still holds the source files (the copy's segment files are hard
-    /// links to them) or a scanner holds the new ones; retry briefly, bounded,
-    /// instead of failing a copy that was just verified.
-    fn remove_copy(to: &Path) {
-        let start = std::time::Instant::now();
-        loop {
-            match fs::remove_dir_all(to) {
-                Ok(()) => break,
-                Err(e) if is_transient_refusal(&e) && start.elapsed() < Duration::from_secs(10) => {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(e) => panic!("removing copy {}: {e}", to.display()),
-            }
+    /// Another program has a file open that it shares with nobody.
+    #[cfg(windows)]
+    #[test]
+    fn a_copy_waits_for_a_file_that_another_program_has_open() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("talon_freeze_open_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let root = dir.join("index");
+        let eng = TalonEngine::create_empty(&root, IndexSchema::default()).unwrap();
+        eng.upsert_batch_live(vec![doc(1, 1)]).unwrap();
+        drop(eng);
+        let alone = |path: &Path| fs::File::options().read(true).share_mode(0).open(path).unwrap();
+        let after = |file: fs::File| {
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(300));
+                drop(file);
+            })
+        };
+        let to = dir.join("copy");
+        for file in ["manifest.json", "schema.json", "l0.wal"] {
+            let _ = fs::remove_dir_all(&to);
+            let held = after(alone(&root.join(file)));
+            assert_eq!(freeze(&root, &to).unwrap().documents, 1, "{file}");
+            held.join().unwrap();
         }
-    }
-
-    /// Freezes under the live writer, retrying a refused attempt. On Windows a
-    /// sharing refusal (PermissionDenied) from a file the writer holds open, a
-    /// scanner-held new file, or freeze's own cleanup delete is transient: retry
-    /// once the writer has demonstrably moved on (a new round landed), bounded
-    /// at 10s, instead of failing the copy. Other errors still fail at once.
-    fn freeze_under_writes(root: &Path, to: &Path, rounds: &AtomicU64) -> Frozen {
-        let start = std::time::Instant::now();
-        loop {
-            match freeze(root, to) {
-                Ok(frozen) => return frozen,
-                Err(e)
-                    if (is_transient_refusal(&e) || e.kind() == ErrorKind::AlreadyExists)
-                        && start.elapsed() < Duration::from_secs(10) =>
-                {
-                    let _ = fs::remove_dir_all(to);
-                    let seen = rounds.load(Ordering::Relaxed);
-                    while rounds.load(Ordering::Relaxed) == seen
-                        && start.elapsed() < Duration::from_secs(10)
-                    {
-                        std::thread::yield_now();
-                    }
-                }
-                Err(e) => panic!("freeze of {}: {e}", to.display()),
-            }
-        }
+        let held = after(alone(&to.join("schema.json")));
+        remove_copy(&to).unwrap();
+        held.join().unwrap();
+        assert!(!to.exists());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     fn doc(id: u64, n: u64) -> DocInput {
@@ -448,7 +490,7 @@ mod tests {
                     std::thread::yield_now();
                 }
                 let to = dir.join(format!("copy{i}"));
-                let frozen = freeze_under_writes(&root, &to, &rounds);
+                let frozen = freeze(&root, &to).unwrap();
                 assert_eq!(frozen.documents, 300);
                 #[cfg(unix)]
                 assert_eq!(
@@ -468,7 +510,7 @@ mod tests {
                     "copy {i} mixes {title} with others"
                 );
                 drop(copy);
-                remove_copy(&to);
+                remove_copy(&to).unwrap();
             }
         });
         drop(eng);
@@ -581,7 +623,7 @@ mod tests {
                     std::thread::yield_now();
                 }
                 let to = dir.join(format!("copy{i}"));
-                let frozen = freeze_under_writes(&root, &to, &rounds);
+                let frozen = freeze(&root, &to).unwrap();
                 assert!(frozen.documents == 40 || frozen.documents == 41, "copy {i}");
                 let copy = TalonEngine::open_read_only_live(&to).unwrap();
                 let doc1 = copy.get_doc(1).unwrap().unwrap();
@@ -596,7 +638,7 @@ mod tests {
                     doc1.title
                 );
                 drop(copy);
-                remove_copy(&to);
+                remove_copy(&to).unwrap();
             }
         });
         drop(eng);
