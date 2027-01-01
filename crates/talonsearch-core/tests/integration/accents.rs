@@ -357,20 +357,24 @@ fn both_ways_to_write_an_accent_are_one_word_in_what_is_shown() {
     });
 }
 
-/// Against the time for as many plain letters, so that a busy machine does not matter.
+/// Against the time for as many plain letters, and the best of several runs of each, so that a busy machine does
+/// not matter.
 #[test]
 fn a_text_far_too_long_to_complete_takes_no_time_for_its_accents() {
     everywhere("long", json!({}), &["crème"], |engine| {
         let time = |typed: &str| {
-            let start = std::time::Instant::now();
-            assert_eq!(complete(engine, typed).len(), 0);
-            start.elapsed()
+            let run = || {
+                let start = std::time::Instant::now();
+                assert_eq!(complete(engine, typed).len(), 0);
+                start.elapsed()
+            };
+            (0..5).map(|_| run()).min().unwrap()
         };
         let letters = "a".repeat(200_000);
-        let plain: Duration = (0..5).map(|_| time(&letters)).sum();
+        let plain = time(&letters);
         for marked in [format!("{letters}e\u{301}"), format!("e{}", "\u{301}".repeat(100_000))] {
             let took = time(&marked);
-            assert!(took < plain * 20 + Duration::from_millis(20), "{took:?}, plain {plain:?}");
+            assert!(took < plain * 100 + Duration::from_millis(20), "{took:?}, plain {plain:?}");
         }
         let typed = format!("cre{}", "\u{300}".repeat(3));
         assert_eq!(complete(engine, &typed), ["crème"]);
