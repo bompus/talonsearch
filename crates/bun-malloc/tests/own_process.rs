@@ -99,9 +99,7 @@ fn give_back_diagnostics(blocks: &[usize]) -> String {
         } else if let Some(rest) = line.strip_prefix("VmFlags:") {
             flags = rest.trim().to_owned();
             let Some((a, b)) = range.split_once('-') else { continue };
-            let (Ok(start), Ok(end)) =
-                (usize::from_str_radix(a, 16), usize::from_str_radix(b, 16))
-            else {
+            let (Ok(start), Ok(end)) = (usize::from_str_radix(a, 16), usize::from_str_radix(b, 16)) else {
                 continue;
             };
             if residual.iter().any(|&it| (start..end).contains(&it)) {

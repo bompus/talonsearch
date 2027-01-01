@@ -295,8 +295,7 @@ mod tests {
     /// sharing, e.g. a scanner still holding a just-written file. Windows only:
     /// elsewhere raw error 32 is an unrelated kind and must not retry.
     fn is_transient_refusal(e: &io::Error) -> bool {
-        e.kind() == ErrorKind::PermissionDenied
-            || (cfg!(windows) && e.raw_os_error() == Some(32))
+        e.kind() == ErrorKind::PermissionDenied || (cfg!(windows) && e.raw_os_error() == Some(32))
     }
 
     #[test]
@@ -319,10 +318,7 @@ mod tests {
         loop {
             match fs::remove_dir_all(to) {
                 Ok(()) => break,
-                Err(e)
-                    if is_transient_refusal(&e)
-                        && start.elapsed() < Duration::from_secs(10) =>
-                {
+                Err(e) if is_transient_refusal(&e) && start.elapsed() < Duration::from_secs(10) => {
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 Err(e) => panic!("removing copy {}: {e}", to.display()),

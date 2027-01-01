@@ -226,10 +226,10 @@ index 25faa649..8c6b7be1 100644
      }
  }
 diff --git a/src/malloc/tests/own_process.rs b/src/malloc/tests/own_process.rs
-index bcbf9f6..5fff98e 100644
+index bcbf9f6..53625e8 100644
 --- a/src/malloc/tests/own_process.rs
 +++ b/src/malloc/tests/own_process.rs
-@@ -60,25 +60,174 @@ fn page_size() -> usize {
+@@ -60,25 +60,172 @@ fn page_size() -> usize {
      unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize }
  }
  
@@ -279,9 +279,7 @@ index bcbf9f6..5fff98e 100644
 +        } else if let Some(rest) = line.strip_prefix("VmFlags:") {
 +            flags = rest.trim().to_owned();
 +            let Some((a, b)) = range.split_once('-') else { continue };
-+            let (Ok(start), Ok(end)) =
-+                (usize::from_str_radix(a, 16), usize::from_str_radix(b, 16))
-+            else {
++            let (Ok(start), Ok(end)) = (usize::from_str_radix(a, 16), usize::from_str_radix(b, 16)) else {
 +                continue;
 +            };
 +            if residual.iter().any(|&it| (start..end).contains(&it)) {
@@ -418,7 +416,7 @@ index bcbf9f6..5fff98e 100644
  }
  
  #[test]
-@@ -197,13 +346,16 @@ fn what_is_freed_in_the_swept_pages_of_a_sleeping_thread_is_given_back() {
+@@ -197,13 +344,16 @@ fn what_is_freed_in_the_swept_pages_of_a_sleeping_thread_is_given_back() {
          Opt::PurgeHolesMinInterval.set(0);
          let mut blocks = allocate(256, 16 * KIB);
          let [own, first, second] = [1, 2, 3].map(|it| one_of_each_slab(&mut blocks, it * 16 * KIB));
@@ -437,7 +435,7 @@ index bcbf9f6..5fff98e 100644
          }
          mi_on_thread_idle_end();
      });
-@@ -212,13 +364,26 @@ fn what_is_freed_in_the_swept_pages_of_a_sleeping_thread_is_given_back() {
+@@ -212,13 +362,26 @@ fn what_is_freed_in_the_swept_pages_of_a_sleeping_thread_is_given_back() {
  #[test]
  fn what_is_freed_in_a_swept_orphan_is_given_back() {
      in_own_process(|| {
