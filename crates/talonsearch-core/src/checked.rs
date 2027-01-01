@@ -400,7 +400,13 @@ impl SegmentSums {
                 missing = Some(why);
                 Backing::empty()
             }
-            Err(e) => return Err(io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
+            Err(e) => {
+                // Windows has no kind for a file that another program does not share (32), and a backup
+                // waits for one.
+                let refused = cfg!(windows) && e.raw_os_error() == Some(32);
+                let kind = if refused { io::ErrorKind::PermissionDenied } else { e.kind() };
+                return Err(io::Error::new(kind, format!("{}: {e}", path.display())));
+            }
         };
         let mut file = Checked {
             sums: known.zip(self.recorded.as_ref()).map(|(known, recorded)| {

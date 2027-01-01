@@ -453,6 +453,20 @@ mod tests {
             assert_eq!(freeze(&root, &to).unwrap().documents, 1, "{file}");
             held.join().unwrap();
         }
+        // A reader that opens the copy gives up on a part sooner than this.
+        let eng = TalonEngine::open(&root).unwrap();
+        eng.flush_l0(1).unwrap();
+        drop(eng);
+        let folders = fs::read_dir(&root).unwrap().map(|entry| entry.unwrap().path());
+        let segment = folders.filter(|path| path.join("meta.json").exists()).max().unwrap();
+        fs::remove_dir_all(&to).unwrap();
+        let held = alone(&segment.join("postings.bin"));
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(3));
+            drop(held);
+        });
+        assert_eq!(freeze(&root, &to).unwrap().documents, 1);
+        release.join().unwrap();
         let held = after(alone(&to.join("schema.json")));
         remove_copy(&to).unwrap();
         held.join().unwrap();
