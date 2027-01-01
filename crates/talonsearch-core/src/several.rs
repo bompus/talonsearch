@@ -21,8 +21,9 @@ pub const MAX_INDEXES: usize = 64;
 /// Indexes with the same settings that are searched together, each under a name.
 ///
 /// A search finds what one index with all their documents finds. Ordinary searches capture one
-/// published state across the indexes in this process (see `now`); searches with
-/// `include_private` keep the previous per-index capture. How rare a word is, which words a
+/// published state across the indexes in this process (see `now`). Searches with
+/// `include_private` capture each index in turn, and with documents, each index as one finished
+/// write left it (see `pairs`). How rare a word is, which words a
 /// prefix, a part or a typo stands for, and how a word is corrected or completed is decided by all of
 /// them together. An ID that two of them have counts as two documents.
 ///
@@ -87,7 +88,7 @@ impl<'a> SeveralIndexes<'a> {
     /// What each index has now, plus the companion full-view schema when `include_private` is active.
     ///
     /// With `include_private`, pin each companion in turn, or each primary if there are
-    /// no private fields. Document hydration also pins the primaries in a single pass.
+    /// no private fields. A search that also gives documents uses `pairs`.
     ///
     /// Without it, capture is optimistic and never waits for a writer: refresh every reader
     /// once, load every snapshot, load them all again, and accept the first set only if every
@@ -136,7 +137,7 @@ impl<'a> SeveralIndexes<'a> {
     }
 
     /// Per-index capture in list order: refresh then pin each index in turn, with no validation
-    /// and no retries. Private companions and the primaries that hydrate them keep exactly this.
+    /// and no retries.
     fn plain(
         &self,
         include_private: bool,
@@ -155,6 +156,29 @@ impl<'a> SeveralIndexes<'a> {
         Ok((snaps, priv_schema))
     }
 
+    /// The companion of each index, what is in it, and the primary with the documents of its hits, from
+    /// one finished write of that index as for [`crate::EngineCore::search`]. Fails when an index gives
+    /// no such pair in a few tries.
+    #[expect(clippy::type_complexity, reason = "it is taken apart where it is made")]
+    fn pairs(
+        &self,
+        clock: &Clock,
+    ) -> io::Result<(Vec<Arc<EngineSnapshot>>, Vec<Arc<EngineSnapshot>>, IndexSchema)> {
+        let mut schema = None;
+        let pair = |engine: &&TalonEngine| {
+            let Some(companion) = engine.private_engine()? else {
+                engine.maybe_refresh_reader()?;
+                let primary = Self::pin(engine);
+                return Ok((Arc::clone(&primary), primary));
+            };
+            schema.get_or_insert_with(|| companion.schema().clone());
+            engine.pin_private_pair(&companion, clock)
+        };
+        let pairs = self.engines.iter().map(pair).collect::<io::Result<Vec<_>>>()?;
+        let (private, primary) = pairs.into_iter().unzip();
+        Ok((private, primary, schema.unwrap_or_else(|| self.schema().clone())))
+    }
+
     /// Like [`crate::EngineCore::search`]. Each hit names its index. Equal scores come in the order of a single
     /// index, and what is still equal in the order of the indexes.
     pub fn search(&self, req: &SearchRequest) -> io::Result<SearchResponse> {
@@ -168,10 +192,15 @@ impl<'a> SeveralIndexes<'a> {
         whole(|| {
             // One clock for capture and execution, so both share the request's time budget.
             let clock = req.clock();
-            // Snapshot companion views before primary so upserted docs are always present in primary.
-            let (now, priv_schema) = self.now(req.include_private, &clock)?;
-            let want_docs = priv_schema.is_some() && req.include_docs;
-            let primary_now = if want_docs { Some(self.plain(false)?.0) } else { None };
+            let want_docs =
+                req.include_private && req.include_docs && self.schema().fields.has_private();
+            let (now, primary_now, priv_schema) = if want_docs {
+                let (private, primary, schema) = self.pairs(&clock)?;
+                (private, Some(primary), Some(schema))
+            } else {
+                let (now, schema) = self.now(req.include_private, &clock)?;
+                (now, None, schema)
+            };
             let keys = self.mapper().has_string_ids();
             let req = &*self.with_number(req);
             let allow_first = want_docs && req.clock().used_bytes() == 0;

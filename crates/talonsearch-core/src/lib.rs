@@ -3136,9 +3136,9 @@ impl EngineCore {
     /// closed. A previous search may predate a completed ownership change. Only a reader
     /// detached from its primary directory may reuse an unchanged pair.
     /// The stamp and both `state.shm` files are on disk, so this holds for cross-process
-    /// live readers, not just in-process handles. This is the single-index capture a
-    /// multi-index variant can reuse per index.
-    fn pin_private_pair(
+    /// live readers, not just in-process handles. A search of several indexes pins one pair
+    /// of each.
+    pub(crate) fn pin_private_pair(
         &self,
         priv_eng: &Arc<TalonEngine>,
         clock: &crate::clock::Clock,
@@ -7636,8 +7636,8 @@ mod tests {
             "primary doc belonging to shop 2 must never be hydrated into shop 1's hit"
         );
 
-        // Multi-index hydration guard: companion still holds ID 1 under shop 1 while primary
-        // holds ID 1 under shop 2.
+        // The companion holds ID 1 under shop 1 again, while the primary holds it under shop 2. They
+        // are of different writes, so a search of several indexes does not answer from them.
         let priv_eng = eng.private.as_ref().unwrap().load();
         let stale_companion = priv_eng
             .mapper()
@@ -7645,12 +7645,8 @@ mod tests {
             .unwrap();
         priv_eng.upsert_batch_live(stale_companion).unwrap();
         let multi = SeveralIndexes::new(vec![("a", &eng)]).unwrap();
-        let multi_resp = multi.search(&req_shop1).unwrap();
-        assert_eq!(multi_resp.hits.len(), 1);
-        assert!(
-            multi_resp.hits[0].doc.is_none(),
-            "SeveralIndexes must never hydrate a primary doc belonging to another customer"
-        );
+        let error = multi.search(&req_shop1).unwrap_err();
+        assert!(error.to_string().contains("retry the search"), "{error}");
 
         drop(eng);
         let _ = fs::remove_dir_all(&dir);

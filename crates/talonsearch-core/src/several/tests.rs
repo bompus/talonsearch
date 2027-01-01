@@ -1044,10 +1044,9 @@ fn a_search_leaves_the_only_worker_free_for_a_locked_batch() {
     });
 }
 
-/// Private capture — companions and hydration primaries alike — is the plain per-index
-/// capture: under continuous writes it returns promptly even with no time limit, because it
-/// never retries for validation. The searcher runs on its own thread with a timed receive,
-/// and Drop guards on both sides stop the writer and report failure instead of hanging.
+/// Under continuous writes, a private search with documents ends promptly even with no time limit, as it
+/// tries only a few times. It finds what one write left, or asks to be tried again, and never gives a
+/// document of another write than the text that matched.
 #[test]
 fn private_capture_returns_promptly_under_churn() {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -1086,9 +1085,16 @@ fn private_capture_returns_promptly_under_churn() {
         });
         let (tx, req, several) = (&tx, &req, &several);
         threads.spawn(move || {
-            for _ in 0..100 {
-                let found = several.search(req).unwrap();
-                assert!(found.total_hits <= 1, "{found:?}");
+            for _ in 0..300 {
+                match several.search(req) {
+                    Ok(answer) => {
+                        assert!(answer.total_hits <= 1, "{answer:?}");
+                        for hit in &answer.hits {
+                            assert_eq!(hit.doc.as_ref().unwrap().title, "First Title");
+                        }
+                    }
+                    Err(e) => assert!(e.to_string().contains("retry the search"), "{e}"),
+                }
             }
             let _ = tx.send(());
         });
@@ -1204,4 +1210,67 @@ fn what_is_left_out_in_all_indexes_corrects_no_word_in_one() {
             }
         }
     }
+}
+
+/// A write stands between the primary and the companion of one of two indexes. A private search with
+/// documents does not wait for it, and gives no document of one write for a text of another.
+#[test]
+fn private_hits_and_their_documents_come_from_one_write() {
+    use std::sync::{mpsc, Arc, Mutex};
+    use std::time::Duration;
+    let dir = TempDir::of("several", "private_pairs", false);
+    let schema: IndexSchema =
+        serde_json::from_value(json!({ "fields": { "title": "title", "notes": "private" } }))
+            .unwrap();
+    let (a, b) = (dir.create("a", &schema), dir.create("b", &schema));
+    let doc = |id: u64, title: &str, notes: &str| {
+        a.mapper().docs_from_value(json!([{ "id": id, "title": title, "notes": notes }])).unwrap()
+    };
+    a.ingest_segment_from_docs(&doc(1, "Kept", "oldterm"), 1).unwrap();
+    b.ingest_segment_from_docs(&doc(2, "Before", "oldterm"), 1).unwrap();
+    let several = SeveralIndexes::new(vec![("a", &a), ("b", &b)]).unwrap();
+    let mut req = parse_query("oldterm", 10);
+    req.include_private = true;
+    req.include_docs = true;
+    let titles = |req: &SearchRequest| {
+        let found = several.search(req)?;
+        let mut titles: Vec<String> =
+            found.hits.into_iter().map(|hit| hit.doc.unwrap().title).collect();
+        titles.sort_unstable();
+        std::io::Result::Ok(titles)
+    };
+    assert_eq!(titles(&req).unwrap(), ["Before", "Kept"]);
+    let late = crate::Deadline::after(1);
+    std::thread::sleep(Duration::from_millis(5));
+    let error = titles(&SearchRequest { deadline: Some(late), ..req.clone() }).unwrap_err();
+    assert!(crate::is_search_timeout(&error), "{error}");
+
+    let (paused, started) = mpsc::channel();
+    let (release, resume) = mpsc::channel::<()>();
+    let resume = Mutex::new(resume);
+    *b.crash_test.lock() = Some(Arc::new(move |_, at, _| {
+        if at == "after the log" {
+            let _ = paused.send(());
+            let _ = resume.lock().unwrap().recv_timeout(Duration::from_secs(10));
+        }
+    }));
+    let during = std::thread::scope(|threads| {
+        let write = threads.spawn(|| b.ingest_segment_from_docs(&doc(2, "After", "newterm"), 1));
+        started.recv_timeout(Duration::from_secs(5)).expect("the writer never paused");
+        let (tx, rx) = mpsc::channel();
+        let (titles, req) = (&titles, &req);
+        threads.spawn(move || {
+            let _ = tx.send(titles(req));
+        });
+        let during = rx.recv_timeout(Duration::from_secs(2));
+        drop(release);
+        write.join().unwrap().unwrap();
+        during.expect("the search waited for the writer")
+    });
+    *b.crash_test.lock() = None;
+    assert!(during.unwrap_err().to_string().contains("retry the search"));
+    assert_eq!(titles(&req).unwrap(), ["Kept"]);
+    let newer =
+        SearchRequest { include_private: true, include_docs: true, ..parse_query("newterm", 10) };
+    assert_eq!(titles(&newer).unwrap(), ["After"]);
 }
