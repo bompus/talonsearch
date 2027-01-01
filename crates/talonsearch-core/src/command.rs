@@ -1,6 +1,7 @@
 //! Commands in JSON, for programs that have the engine in them: the C library and WebAssembly.
 
-use crate::doc::{Completions, DocInput, FilterSpec, SearchRequest, SearchResponse};
+use crate::doc::{not_null, Completions, DocInput, FilterSpec, SearchRequest, SearchResponse};
+use crate::json::{from_text, reader};
 use crate::parser::parse_query_for;
 use crate::schema::IndexSchema;
 use crate::segment::SegmentMeta;
@@ -14,14 +15,8 @@ use serde::de::value::MapAccessDeserializer;
 use serde::de::{IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
+use std::marker::PhantomData;
 use std::sync::Arc;
-
-/// Leaves a field that is `null` to [`check_fields`], which tells it from one that is not there.
-fn not_null<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
-    d: D,
-) -> Result<Option<T>, D::Error> {
-    T::deserialize(d).map(Some)
-}
 
 /// As [`not_null`]. The documents of an index without settings have three fields, and any other is refused.
 fn plain_doc<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<DocInput>, D::Error> {
@@ -39,48 +34,32 @@ fn some_plain_docs<'de, D: serde::Deserializer<'de>>(
     plain_docs(d).map(Some)
 }
 
-/// Refuses unknown fields, because it does not see that one of them is repeated.
-#[derive(Debug, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+#[derive(Debug)]
 enum Command {
     /// The body of the server's `POST /indexes/:name/search`.
     Search(Box<SearchBody>),
     /// The body of `POST /indexes/:name/complete`.
     Complete(CompleteBody),
-    /// One `doc`, or many in `docs`. The engine picks the write path for the batch size.
+    /// The engine picks the write path for the batch size.
     Upsert {
-        #[serde(default, deserialize_with = "plain_doc")]
-        doc: Option<DocInput>,
-        #[serde(default, deserialize_with = "some_plain_docs")]
-        docs: Option<Vec<DocInput>>,
+        docs: Vec<DocInput>,
     },
-    #[serde(skip)]
     Update {
         patches: Vec<DocPatch>,
     },
-    #[serde(skip)]
     SyncBegin {
         scope: FilterSpec,
     },
     SyncPut {
         sync_id: String,
-        #[serde(deserialize_with = "plain_docs")]
         docs: Vec<DocInput>,
     },
-    SyncCommit {
-        sync_id: String,
-        #[serde(default)]
-        allow_empty: bool,
-    },
+    SyncCommit(SyncCommit),
     SyncAbort {
         sync_id: String,
     },
-    /// One `id`, or many in `ids`.
     Delete {
-        #[serde(default, deserialize_with = "not_null")]
-        id: Option<DocRef>,
-        #[serde(default, deserialize_with = "not_null")]
-        ids: Option<Vec<DocRef>>,
+        ids: Vec<DocRef>,
     },
     GetDoc {
         id: DocRef,
@@ -89,25 +68,64 @@ enum Command {
         ids: Vec<DocRef>,
     },
     /// Returns once every write that finished before the call survives a power loss.
-    Persist {},
-    FlushL0 {
-        #[cfg_attr(target_family = "wasm", expect(dead_code, reason = "unused on wasm"))]
-        #[serde(default = "default_threads")]
-        threads: usize,
-    },
-    Compact {
-        #[cfg_attr(target_family = "wasm", expect(dead_code, reason = "unused on wasm"))]
-        #[serde(default = "default_threads")]
-        threads: usize,
-    },
-    WriteBundle {
-        #[cfg_attr(target_family = "wasm", expect(dead_code, reason = "unused on wasm"))]
-        path: String,
-        #[cfg_attr(target_family = "wasm", expect(dead_code, reason = "unused on wasm"))]
-        #[serde(default)]
-        expected_schema_json: Option<String>,
-    },
-    Stats {},
+    Persist,
+    #[cfg_attr(target_family = "wasm", expect(dead_code, reason = "unused on wasm"))]
+    FlushL0(Threads),
+    #[cfg_attr(target_family = "wasm", expect(dead_code, reason = "unused on wasm"))]
+    Compact(Threads),
+    #[cfg_attr(target_family = "wasm", expect(dead_code, reason = "unused on wasm"))]
+    WriteBundle(WriteBundle),
+    Stats,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SyncCommit {
+    sync_id: String,
+    #[serde(default)]
+    allow_empty: bool,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SyncAbort {
+    sync_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Threads {
+    #[serde(default = "default_threads")]
+    threads: usize,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WriteBundle {
+    path: String,
+    #[serde(default)]
+    expected_schema_json: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NoFields {}
+
+/// A write or a read of documents in an index without settings, where nothing needs translating.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlainCommand {
+    op: String,
+    #[serde(default, deserialize_with = "plain_doc")]
+    doc: Option<DocInput>,
+    #[serde(default, deserialize_with = "some_plain_docs")]
+    docs: Option<Vec<DocInput>>,
+    #[serde(default, deserialize_with = "not_null")]
+    sync_id: Option<String>,
+    #[serde(default, deserialize_with = "not_null")]
+    id: Option<DocRef>,
+    #[serde(default, deserialize_with = "not_null")]
+    ids: Option<Vec<DocRef>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -301,20 +319,32 @@ fn check_fields(op: &str, command: &Value) -> Result<(), String> {
     Ok(())
 }
 
+/// Reads the rest of a command from its text, as [`read_command`] does, or there would be a second reader for
+/// each type.
+fn typed<T: serde::de::DeserializeOwned>(rest: &Value) -> Result<T, String> {
+    from_text(&rest.to_string()).map_err(|e| {
+        // The place is not one in the caller's text.
+        let why = e.to_string();
+        why.rsplit_once(" at line ").map_or(why.clone(), |(why, _)| why.to_owned())
+    })
+}
+
 /// Reads a command whose documents, IDs or filters need translating (or explaining).
 fn read_mapped_command(mapper: &DocMapper, mut v: Value) -> Result<Command, String> {
-    let op = v.get("op").and_then(Value::as_str).unwrap_or("").to_owned();
+    let fields = v.as_object_mut().ok_or("the command must be an object")?;
+    let Value::String(op) = fields.remove("op").ok_or("missing field `op`")? else {
+        return Err("`op` must be a text".to_owned());
+    };
     check_fields(&op, &v)?;
     let mut take = |k: &str| {
         v.as_object_mut()
             .and_then(|o| o.remove(k))
             .ok_or_else(|| format!("command `{op}` is missing `{k}`"))
     };
-    let typed = |v: Value| serde_json::from_value(v).map_err(|e| e.to_string());
     match op.as_str() {
         "upsert" => {
             let docs = take("docs").or_else(|_| take("doc"))?;
-            Ok(Command::Upsert { doc: None, docs: Some(mapper.docs_from_value(docs)?) })
+            Ok(Command::Upsert { docs: mapper.docs_from_value(docs)? })
         }
         "update" => {
             let docs = if let Ok(id) = take("id") {
@@ -335,18 +365,29 @@ fn read_mapped_command(mapper: &DocMapper, mut v: Value) -> Result<Command, Stri
         }),
         "sync_put" => {
             let docs = mapper.docs_from_value(take("docs")?)?;
-            Ok(Command::SyncPut { sync_id: typed(take("sync_id")?).map(|s: String| s)?, docs })
+            Ok(Command::SyncPut { sync_id: typed(&take("sync_id")?)?, docs })
         }
         "delete" => {
             let ids = match take("ids") {
                 Ok(ids) => mapper.parse_ids(&ids)?,
                 Err(_) => vec![mapper.parse_ref(&take("id")?)?],
             };
-            Ok(Command::Delete { id: None, ids: Some(ids) })
+            Ok(Command::Delete { ids })
         }
         "get_doc" => Ok(Command::GetDoc { id: mapper.parse_ref(&take("id")?)? }),
         "get_docs" => Ok(Command::GetDocs { ids: mapper.parse_ids(&take("ids")?)? }),
-        _ => serde_json::from_value(v).map_err(|e| e.to_string()),
+        "search" => typed(&v).map(Command::Search),
+        "complete" => typed(&v).map(Command::Complete),
+        "sync_commit" => typed(&v).map(Command::SyncCommit),
+        "sync_abort" => typed(&v).map(|SyncAbort { sync_id }| Command::SyncAbort { sync_id }),
+        "persist" => typed(&v).map(|NoFields {}| Command::Persist),
+        "flush_l0" => typed(&v).map(Command::FlushL0),
+        "compact" => typed(&v).map(Command::Compact),
+        "write_bundle" => typed(&v).map(Command::WriteBundle),
+        "stats" => typed(&v).map(|NoFields {}| Command::Stats),
+        _ => Err(format!(
+            "unknown variant `{op}`, expected one of `search`, `complete`, `upsert`, `update`, `sync_begin`, `sync_put`, `sync_commit`, `sync_abort`, `delete`, `get_doc`, `get_docs`, `persist`, `flush_l0`, `compact`, `write_bundle`, `stats`"
+        )),
     }
 }
 
@@ -361,21 +402,10 @@ fn execute(engine: &TalonEngine, mapper: &DocMapper, cmd: Command) -> Answer {
             Ok(request) => answer_complete(engine.complete(&request)),
             Err(e) => Answer::err_code("invalid_request", e),
         },
-        Command::Upsert { doc: Some(_), docs: Some(_) } => {
-            Answer::err_code("invalid_request", both("upsert", "doc", "docs"))
-        }
-        Command::Delete { id: Some(_), ids: Some(_) } => {
-            Answer::err_code("invalid_request", both("delete", "id", "ids"))
-        }
-        Command::Upsert { doc, docs } => {
-            let Some(docs) = docs.or_else(|| doc.map(|d| vec![d])) else {
-                return Answer::err("command `upsert` needs `doc` or `docs`");
-            };
-            match engine.upsert(docs) {
-                Ok(n) => Answer::ok_count(n),
-                Err(e) => Answer::failed(&e),
-            }
-        }
+        Command::Upsert { docs } => match engine.upsert(docs) {
+            Ok(n) => Answer::ok_count(n),
+            Err(e) => Answer::failed(&e),
+        },
         Command::Update { patches } => match engine.update(&patches) {
             Ok(r) => {
                 let id_name = engine.mapper().id_name();
@@ -395,7 +425,7 @@ fn execute(engine: &TalonEngine, mapper: &DocMapper, cmd: Command) -> Answer {
         Command::SyncPut { sync_id, docs } => {
             engine.sync_put(&sync_id, docs).map_or_else(|e| Answer::failed(&e), ok_sync)
         }
-        Command::SyncCommit { sync_id, allow_empty } => {
+        Command::SyncCommit(SyncCommit { sync_id, allow_empty }) => {
             let done = engine.sync_commit(&sync_id, allow_empty);
             done.map_or_else(|e| Answer::failed(&e), ok_sync)
         }
@@ -403,15 +433,10 @@ fn execute(engine: &TalonEngine, mapper: &DocMapper, cmd: Command) -> Answer {
             Ok(()) => Answer::empty_ok(),
             Err(e) => Answer::failed(&e),
         },
-        Command::Delete { id, ids } => {
-            let Some(ids) = ids.or_else(|| id.map(|i| vec![i])) else {
-                return Answer::err("command `delete` needs `id` or `ids`");
-            };
-            match engine.delete_refs(&ids) {
-                Ok(n) => Answer::ok_count(n),
-                Err(e) => Answer::failed(&e),
-            }
-        }
+        Command::Delete { ids } => match engine.delete_refs(&ids) {
+            Ok(n) => Answer::ok_count(n),
+            Err(e) => Answer::failed(&e),
+        },
         Command::GetDoc { id } => {
             let doc = engine.get_refs(&[id]).map(|mut docs| docs.remove(0));
             found(doc, |doc| Answer::ok_doc(doc.map(|d| mapped(engine, d))))
@@ -420,29 +445,26 @@ fn execute(engine: &TalonEngine, mapper: &DocMapper, cmd: Command) -> Answer {
             found(engine.get_refs(&ids), |docs| Answer::ok_docs(mapped(engine, docs)))
         }
         #[cfg(target_family = "wasm")]
-        Command::Persist {}
-        | Command::FlushL0 { .. }
-        | Command::Compact { .. }
-        | Command::WriteBundle { .. } => {
+        Command::Persist | Command::FlushL0(_) | Command::Compact(_) | Command::WriteBundle(_) => {
             Answer::err("this command is not available in the browser")
         }
         #[cfg(not(target_family = "wasm"))]
-        Command::Persist {} => match engine.sync_wal() {
+        Command::Persist => match engine.sync_wal() {
             Ok(()) => Answer::empty_ok(),
             Err(e) => Answer::failed(&e),
         },
         #[cfg(not(target_family = "wasm"))]
-        Command::FlushL0 { threads } => match engine.flush_l0(threads.max(1)) {
+        Command::FlushL0(Threads { threads }) => match engine.flush_l0(threads.max(1)) {
             Ok(_) => Answer::ok_meta(engine.meta()),
             Err(e) => Answer::failed(&e),
         },
         #[cfg(not(target_family = "wasm"))]
-        Command::Compact { threads } => match engine.compact(threads.max(1)) {
+        Command::Compact(Threads { threads }) => match engine.compact(threads.max(1)) {
             Ok(meta) => Answer::ok_meta(meta),
             Err(e) => Answer::failed(&e),
         },
         #[cfg(not(target_family = "wasm"))]
-        Command::WriteBundle { path, expected_schema_json } => {
+        Command::WriteBundle(WriteBundle { path, expected_schema_json }) => {
             if let Some(raw_schema) = expected_schema_json {
                 let expected: IndexSchema = match crate::read_asked(raw_schema.as_bytes()) {
                     Ok(schema) => schema,
@@ -472,7 +494,7 @@ fn execute(engine: &TalonEngine, mapper: &DocMapper, cmd: Command) -> Answer {
                 Err(e) => Answer::failed(&e),
             }
         }
-        Command::Stats {} => match engine.stats() {
+        Command::Stats => match engine.stats() {
             Ok((meta, sizes)) => {
                 Answer::ok_stats(engine.schema().clone(), meta, &sizes, engine.writer_health())
             }
@@ -485,27 +507,33 @@ fn execute(engine: &TalonEngine, mapper: &DocMapper, cmd: Command) -> Answer {
 fn read_large_upsert(mapper: &DocMapper, raw: &str) -> Option<Command> {
     let docs = raw.strip_prefix(r#"{"op":"upsert","docs":"#)?.strip_suffix('}')?;
     let docs = mapper.parse_large_array(docs)?;
-    Some(Command::Upsert { doc: None, docs: Some(docs) })
+    Some(Command::Upsert { docs })
 }
 
 /// Reads a command for an index without settings, whose documents and IDs need no translation. The other way
-/// explains what is wrong with those that it does not take.
+/// reads all other commands, and explains what is wrong with those that this does not take.
 fn read_plain(mapper: &DocMapper, raw: &str) -> Option<Command> {
     // Serde would also take a list with the values of a command.
-    let command = raw.trim_start().starts_with('{').then(|| serde_json::from_str(raw).ok())??;
-    let is_exact = match &command {
-        Command::Upsert { doc, docs } => {
-            doc.iter().chain(docs.iter().flatten()).all(|doc| mapper.is_exact(doc.id))
+    let command: PlainCommand =
+        raw.trim_start().starts_with('{').then(|| from_text(raw).ok())??;
+    let PlainCommand { op, doc, docs, sync_id, id, ids } = command;
+    let numbers = doc.iter().chain(docs.iter().flatten()).map(|doc| doc.id);
+    let mut numbers = numbers.chain(id.iter().chain(ids.iter().flatten()).map(|id| id.id));
+    if !numbers.all(|id| mapper.is_exact(id)) {
+        return None;
+    }
+    Some(match (op.as_str(), doc, docs, sync_id, id, ids) {
+        ("upsert", Some(doc), None, None, None, None) => Command::Upsert { docs: vec![doc] },
+        ("upsert", None, Some(docs), None, None, None) => Command::Upsert { docs },
+        ("sync_put", None, Some(docs), Some(sync_id), None, None) => {
+            Command::SyncPut { sync_id, docs }
         }
-        Command::SyncPut { docs, .. } => docs.iter().all(|doc| mapper.is_exact(doc.id)),
-        Command::Delete { id, ids } => {
-            id.iter().chain(ids.iter().flatten()).all(|id| mapper.is_exact(id.id))
-        }
-        Command::GetDoc { id } => mapper.is_exact(id.id),
-        Command::GetDocs { ids } => ids.iter().all(|id| mapper.is_exact(id.id)),
-        _ => changed_number(raw.as_bytes()).is_none(),
-    };
-    is_exact.then_some(command)
+        ("delete", None, None, None, Some(id), None) => Command::Delete { ids: vec![id] },
+        ("delete", None, None, None, None, Some(ids)) => Command::Delete { ids },
+        ("get_doc", None, None, None, Some(id), None) => Command::GetDoc { id },
+        ("get_docs", None, None, None, None, Some(ids)) => Command::GetDocs { ids },
+        _ => return None,
+    })
 }
 
 /// The answer as JSON.
@@ -520,40 +548,42 @@ fn to_json(answer: Answer) -> Vec<u8> {
     serde_json::to_vec(&answer).unwrap_or_else(|_| b"{\"ok\":false}".to_vec())
 }
 
-/// Reads a search as this library's clients write it. The other way explains what is wrong.
+/// Reads what follows `start` as this library's clients write it, with no look at other forms. The other way
+/// explains what is wrong.
 #[inline]
-fn read_search(mapper: &DocMapper, raw: &str) -> Option<Result<SearchRequest, String>> {
-    struct Text<'a>(&'a DocMapper);
-    impl<'de> Visitor<'de> for Text<'_> {
-        type Value = Result<SearchRequest, String>;
+fn read_body<T: serde::de::DeserializeOwned>(raw: &str, start: &str) -> Option<T> {
+    struct Body<T>(PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for Body<T> {
+        type Value = T;
 
         fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("a search")
+            f.write_str("a command")
         }
 
-        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<T, A::Error> {
             // `op`, as the text begins with it.
             map.next_entry::<IgnoredAny, IgnoredAny>()?;
-            let body = SearchBody::deserialize(MapAccessDeserializer::new(map))?;
-            Ok(body.into_search_request(self.0))
+            T::deserialize(MapAccessDeserializer::new(map))
         }
     }
-    if !raw.starts_with(r#"{"op":"search","#) || changed_number(raw.as_bytes()).is_some() {
+    if !raw.starts_with(start) || changed_number(raw.as_bytes()).is_some() {
         return None;
     }
-    let mut text = serde_json::Deserializer::from_str(raw);
-    let request = text.deserialize_map(Text(mapper)).ok()?;
-    text.end().is_ok().then_some(request)
+    let mut text = reader(raw);
+    let body = text.deserialize_map(Body(PhantomData)).ok()?;
+    text.end().is_ok().then_some(body)
 }
 
 /// Runs a command in JSON, whose values `mapper` reads, and answers in JSON.
 // Inlined with what a search passes through, or freeing the hits costs a call for each.
 #[inline]
 pub fn run(engine: &TalonEngine, mapper: &DocMapper, raw: &str) -> Vec<u8> {
-    if let Some(request) = read_search(mapper, raw) {
+    if let Some(body) = read_body::<SearchBody>(raw, r#"{"op":"search","#) {
+        let request = body.into_search_request(mapper);
         return to_json(answer_search(engine.mapper(), request, |r| engine.search(r)));
     }
-    let typed = read_large_upsert(mapper, raw);
+    let typed = read_body(raw, r#"{"op":"complete","#).map(Command::Complete);
+    let typed = typed.or_else(|| read_large_upsert(mapper, raw));
     let typed = typed.or_else(|| mapper.is_plain().then(|| read_plain(mapper, raw)).flatten());
     let cmd = typed.map_or_else(
         || {
@@ -887,7 +917,8 @@ mod tests {
                         let value = read_json(raw.as_bytes()).map_err(|e| e.to_string())?;
                         read_mapped_command(mapper, value)
                     };
-                    if let Some(short) = read_search(mapper, &raw) {
+                    if let Some(short) = read_body::<SearchBody>(&raw, r#"{"op":"search","#) {
+                        let short = short.into_search_request(mapper);
                         let long = long().and_then(|command| match command {
                             Command::Search(body) => body.into_search_request(mapper),
                             other => Err(format!("{other:?}")),
@@ -896,24 +927,16 @@ mod tests {
                         read += 1;
                         continue;
                     }
-                    let short = is_plain.then(|| read_plain(mapper, &raw)).flatten();
+                    let short = read_body(&raw, r#"{"op":"complete","#).map(Command::Complete);
+                    let plain = || is_plain.then(|| read_plain(mapper, &raw)).flatten();
+                    let short = short.or_else(plain);
                     let Some(short) = short else {
                         left += 1;
                         continue;
                     };
                     let long = long();
-                    // One document or ID is the same as a list with it.
-                    let listed = |command: Command| match command {
-                        Command::Upsert { doc: Some(doc), docs: None } => {
-                            Command::Upsert { doc: None, docs: Some(vec![doc]) }
-                        }
-                        Command::Delete { id: Some(id), ids: None } => {
-                            Command::Delete { id: None, ids: Some(vec![id]) }
-                        }
-                        other => other,
-                    };
-                    let [short, long] = [Ok(short), long]
-                        .map(|read| read.map(|read| format!("{:?}", listed(read))));
+                    let [short, long] =
+                        [Ok(short), long].map(|read| read.map(|read| format!("{read:?}")));
                     assert_eq!(short, long, "{raw}");
                     read += 1;
                 }
