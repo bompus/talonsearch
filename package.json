@@ -31,7 +31,7 @@
     "@types/bun": "1.5.0",
     "minisearch": "7.3.0",
     "mysql2": "3.27.0",
-    "oxlint": "1.99.0",
+    "oxlint": "1.100.0",
     "playwright-core": "1.66.1",
     "tinybench": "6.2.6",
     "tsrs": "7.1.0",
