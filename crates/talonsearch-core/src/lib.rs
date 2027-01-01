@@ -3174,16 +3174,30 @@ impl EngineCore {
         let busy = |why: &str| std::io::Error::new(ErrorKind::ResourceBusy, why);
         let changed =
             || busy("private index changed while pinning a consistent snapshot; retry the search");
+        let left_by_writer = || {
+            std::io::Error::other(
+                "a program stopped while it was writing to the private index; open the index for writing once, and then retry the search",
+            )
+        };
         let detached = || {
             if self.is_detached() {
                 // A server does so by itself.
-                busy("the index was replaced after it was opened; open it again and retry the search")
+                return busy("the index was replaced after it was opened; open it again and retry the search");
+            }
+            let is_left = EngineCore::has_writer(&self.root_dir).is_ok_and(|has| !has)
+                // Asked after that, as the writer can have been done just before. A rebuild writes both.
+                && ["manifest.json", "state.shm"]
+                    .iter()
+                    .any(|name| !self.root_dir.join("private").join(name).exists());
+            if is_left {
+                left_by_writer()
             } else {
                 changed()
             }
         };
         // What another try does not change.
         let mut lasting = None;
+        let mut has_writer = Ok(true);
         // Detached (directory replaced): only a previously verified pair may be served,
         // and the clock is still honored first. With none retained, fail closed.
         if self.pair_detached(priv_eng) {
@@ -3191,8 +3205,12 @@ impl EngineCore {
             return self.detached_pair(priv_eng).ok_or_else(detached);
         }
         let identity = self.pair_identity(priv_eng);
-        for _ in 0..3 {
+        for attempt in 0..3 {
             ticks.look();
+            if attempt == 2 && self.shm_reader.is_some() {
+                // Asked before the last try, so that a write which ended meanwhile is seen by it.
+                has_writer = EngineCore::has_writer(&self.root_dir);
+            }
             if self.pair_detached(priv_eng) {
                 return self.detached_pair(priv_eng).ok_or_else(detached);
             }
@@ -3220,13 +3238,12 @@ impl EngineCore {
                 }
                 return Ok(pair);
             }
-            let logs = [(&primary, "l0.wal"), (&priv_snap, "private/l0.wal")];
-            let short = logs.into_iter().find(|(snapshot, _)| snapshot.wal_damaged);
-            lasting = if let Some((_, log)) = short {
-                let why = format!(
-                    "{log} is damaged, so its newest documents are missing; restore a backup, or open the index for writing to go on without them"
-                );
-                Some(crate::checked::Damaged::new(why).into())
+            lasting = if primary.wal_damaged {
+                let why = "l0.wal is damaged, so its newest documents are missing; restore a backup, or open the index for writing to go on without them";
+                Some(crate::checked::Damaged::new(why.to_owned()).into())
+            } else if priv_snap.wal_damaged {
+                let why = "private/l0.wal is damaged; open the index for writing once, which builds the private index again from the stored documents, and then retry the search";
+                Some(crate::checked::Damaged::new(why.to_owned()).into())
             } else if covered_stamp.is_some_and(|stamp| stamp.companion.is_none()) {
                 Some(std::io::Error::other(
                     "the private index was last written by an earlier version; open the index for writing once, and then retry the search",
@@ -3237,7 +3254,38 @@ impl EngineCore {
             std::thread::yield_now();
         }
         ticks.look();
-        Err(lasting.unwrap_or_else(changed))
+        Err(lasting.or_else(|| self.unreadable_for_pair()).unwrap_or_else(|| match has_writer {
+            Ok(true) => changed(),
+            Ok(false) => left_by_writer(),
+            // There can be one, so another try can help.
+            Err(e) => busy(&format!("{}; {e}", changed())),
+        }))
+    }
+
+    /// An error when a live reader cannot open one of the files that the newest private and primary
+    /// snapshots are read from, or that tell whether they belong together.
+    fn unreadable_for_pair(&self) -> Option<std::io::Error> {
+        self.shm_reader.as_ref()?;
+        let mut files = vec![PathBuf::from("private").join(PRIVATE_SYNC_FILE)];
+        for part in ["", "private"].map(Path::new) {
+            files.extend(["manifest.json", "l0.wal"].map(|name| part.join(name)));
+            let manifest = Self::read_manifest(&self.root_dir.join(part));
+            for segment in manifest.into_iter().flat_map(|manifest| manifest.segments) {
+                files.extend(segment.tombstone_file.iter().map(|name| part.join(name)));
+                let dir = part.join(&segment.name);
+                files.extend(segment::SEGMENT_FILES.iter().map(|name| dir.join(name)));
+            }
+        }
+        files.into_iter().find_map(|name| {
+            let e = own_file::open_read_regular(&self.root_dir.join(&name)).err()?;
+            // The writer replaces these files, and a missing one is not refused.
+            (e.kind() != ErrorKind::NotFound).then(|| {
+                std::io::Error::other(format!(
+                    "{} cannot be read, and this search needs it: {e}",
+                    name.display()
+                ))
+            })
+        })
     }
 
     /// An error when it needs a stored document that cannot be read: for a snippet, `include_docs` or a
@@ -6637,10 +6685,13 @@ mod tests {
             include_private: true,
             ..Default::default()
         };
-        assert!(
-            reader.search(&req).is_err(),
-            "unpublished WAL content must not pair under the old stamp"
-        );
+        // Unpublished WAL content must not pair under the old stamp, and no writer is left to publish it.
+        let several = SeveralIndexes::new(vec![("a", &reader)]).unwrap();
+        for refused in [reader.search(&req), several.search(&req)] {
+            let error = refused.unwrap_err();
+            assert_ne!(error.kind(), ErrorKind::ResourceBusy, "{error}");
+            assert!(error.to_string().contains("open the index for writing once"), "{error}");
+        }
         assert!(
             reader.search_unclamped(&req).is_err(),
             "unpublished WAL content must not pair under the old stamp"
@@ -6885,9 +6936,58 @@ mod tests {
             {
                 let error = refused.unwrap_err();
                 assert!(is_damaged(&error), "{error}");
-                assert!(error.to_string().starts_with(&format!("{log} is damaged")), "{error}");
+                let error = error.to_string();
+                assert!(error.starts_with(&format!("{log} is damaged")), "{error}");
+                assert_eq!(error.contains("restore a backup"), log == "l0.wal", "{error}");
+            }
+            if log == "private/l0.wal" {
+                drop(several);
+                drop(reader);
+                drop(TalonEngine::open(&dir).unwrap());
+                let reader = TalonEngine::open_read_only_live(&dir).unwrap();
+                assert_eq!(reader.search(&req).unwrap().hits.len(), 2);
             }
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The writer deletes from the companion first, and stops before it deletes from the primary.
+    #[test]
+    fn a_private_search_says_that_a_writer_stopped_in_a_delete() {
+        let dir = std::env::temp_dir().join(format!("talon_priv_left_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let fields = serde_json::json!({ "fields": { "title": "title", "notes": "private" } });
+        let eng = TalonEngine::create_empty(&dir, serde_json::from_value(fields).unwrap()).unwrap();
+        let docs = br#"[{"id":1,"title":"Item","notes":"secretterm"},{"id":2,"title":"Item","notes":"secretterm"}]"#;
+        eng.upsert_batch_live(eng.mapper().parse_docs(docs).unwrap()).unwrap();
+        let reader = TalonEngine::open_read_only_live(&dir).unwrap();
+        let mut req = crate::parser::parse_query("secretterm", 10);
+        (req.include_docs, req.include_private) = (true, true);
+        eng.private.as_ref().unwrap().load().delete_live(1).unwrap();
+        // The writer could still go on.
+        assert_eq!(reader.search(&req).unwrap_err().kind(), ErrorKind::ResourceBusy);
+        drop(eng);
+        let several = SeveralIndexes::new(vec![("a", &reader)]).unwrap();
+        for refused in [reader.search(&req), reader.search_unclamped(&req), several.search(&req)] {
+            let error = refused.unwrap_err();
+            assert_ne!(error.kind(), ErrorKind::ResourceBusy, "{error}");
+            assert!(error.to_string().contains("open the index for writing once"), "{error}");
+        }
+        // Nothing tells whether there is a writer that could go on.
+        let (lock, aside) = (dir.join("writer.lock"), dir.join("aside"));
+        fs::rename(&lock, &aside).unwrap();
+        fs::create_dir(&lock).unwrap();
+        let error = reader.search(&req).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ResourceBusy, "{error}");
+        assert!(error.to_string().contains("writer.lock"), "{error}");
+        fs::remove_dir(&lock).unwrap();
+        fs::rename(&aside, &lock).unwrap();
+        drop(several);
+        drop(reader);
+        drop(TalonEngine::open(&dir).unwrap());
+        let reader = TalonEngine::open_read_only_live(&dir).unwrap();
+        assert_eq!(reader.search(&req).unwrap().hits.len(), 2);
+        drop(reader);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -7189,14 +7289,92 @@ mod tests {
         if fs::File::open(&wal).is_err() {
             let via_search = reader.search(&req("newsecret"));
             let via_unclamped = reader.search_unclamped(&req("newsecret"));
-            assert!(via_search.is_err(), "stale primary must fail closed: {via_search:?}");
-            assert!(via_unclamped.is_err(), "stale primary must fail closed: {via_unclamped:?}");
+            let several = SeveralIndexes::new(vec![("a", &reader)]).unwrap();
+            for refused in [via_search, via_unclamped, several.search(&req("newsecret"))] {
+                let error = refused.expect_err("stale primary must fail closed");
+                assert_ne!(error.kind(), ErrorKind::ResourceBusy, "{error}");
+                assert!(error.to_string().starts_with("l0.wal cannot be read"), "{error}");
+            }
         }
         fs::set_permissions(&wal, fs::Permissions::from_mode(0o644)).unwrap();
         let resp = reader.search(&req("newsecret")).unwrap();
         assert_eq!(resp.hits.len(), 1);
         assert_eq!(resp.hits[0].doc.as_ref().unwrap().title, "New Title");
         drop((reader, eng));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_private_search_names_the_list_of_deleted_documents_that_it_cannot_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("talon_priv_tomb_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let fields = serde_json::json!({ "fields": { "title": "title", "notes": "private" } });
+        let eng = TalonEngine::create_empty(&dir, serde_json::from_value(fields).unwrap()).unwrap();
+        let docs = br#"[{"id":1,"title":"Item","notes":"secretterm"},{"id":2,"title":"Item","notes":"secretterm"}]"#;
+        eng.ingest_segment_from_docs(&eng.mapper().parse_docs(docs).unwrap(), 1).unwrap();
+        let reader = TalonEngine::open_read_only_live(&dir).unwrap();
+        let mut req = parse_query("secretterm", 10);
+        (req.include_docs, req.include_private) = (true, true);
+        assert_eq!(reader.search(&req).unwrap().hits.len(), 2);
+        eng.delete_live(1).unwrap();
+        eng.flush_l0(1).unwrap();
+        let segments = EngineCore::read_manifest(&dir).unwrap().segments;
+        let name = segments.into_iter().find_map(|segment| segment.tombstone_file).unwrap();
+        let allow = |mode| {
+            fs::set_permissions(dir.join(&name), fs::Permissions::from_mode(mode)).unwrap();
+        };
+        allow(0o000);
+        // Root reads it all the same.
+        let is_refused = fs::File::open(dir.join(&name)).is_err();
+        let says_so = || {
+            let error = reader.search(&req).unwrap_err();
+            assert_ne!(error.kind(), ErrorKind::ResourceBusy, "{error}");
+            assert!(error.to_string().starts_with(&format!("{name} cannot be read")), "{error}");
+        };
+        if is_refused {
+            says_so();
+        }
+        drop(eng);
+        if is_refused {
+            says_so();
+        }
+        allow(0o644);
+        assert_eq!(reader.search(&req).unwrap().hits.len(), 1);
+        drop(reader);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A writer that builds the private index again deletes it first, and stops there.
+    #[cfg(unix)]
+    #[test]
+    fn a_private_search_says_that_a_writer_stopped_in_a_rebuild() {
+        let dir = std::env::temp_dir().join(format!("talon_priv_gone_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let fields = serde_json::json!({ "fields": { "title": "title", "notes": "private" } });
+        let eng = TalonEngine::create_empty(&dir, serde_json::from_value(fields).unwrap()).unwrap();
+        let docs = br#"[{"id":1,"title":"Item","notes":"secretterm"}]"#;
+        eng.upsert_batch_live(eng.mapper().parse_docs(docs).unwrap()).unwrap();
+        let reader = TalonEngine::open_read_only_live(&dir).unwrap();
+        let mut req = parse_query("secretterm", 10);
+        (req.include_docs, req.include_private) = (true, true);
+        let manifest = fs::read(dir.join("private").join("manifest.json")).unwrap();
+        fs::remove_dir_all(dir.join("private")).unwrap();
+        assert_eq!(reader.search(&req).unwrap_err().kind(), ErrorKind::ResourceBusy);
+        drop(eng);
+        let stopped = || {
+            let error = reader.search(&req).unwrap_err();
+            assert!(error.to_string().contains("open the index for writing once"), "{error}");
+        };
+        stopped();
+        // It can also stop after the manifest, and before `state.shm`.
+        fs::create_dir(dir.join("private")).unwrap();
+        fs::write(dir.join("private").join("manifest.json"), manifest).unwrap();
+        stopped();
+        drop(TalonEngine::open(&dir).unwrap());
+        assert_eq!(reader.search(&req).unwrap().hits.len(), 1);
+        drop(reader);
         let _ = fs::remove_dir_all(&dir);
     }
 
