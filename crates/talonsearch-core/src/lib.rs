@@ -460,18 +460,22 @@ pub fn sync_dir(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Who loads a snapshot. A reader gives the generation and WAL offset the writer has published.
+/// Who loads a snapshot. A reader gives the generation and WAL offset the writer has published, and a copy
+/// how much of the log it has to read, when that is more.
 #[derive(Clone, Copy)]
 enum Access {
     Write,
-    Read(u64, u64),
+    Read(u64, u64, Option<u64>),
 }
+
+/// Saved writes that no writer has published: the versions that are published, and the length of the log.
+type Saved = ((u64, u64), u64);
 
 impl Access {
     /// How much of the log was there for others, if that is known for this generation.
     fn published(self, of: u64) -> Option<u64> {
         match self {
-            Self::Read(generation, offset) if generation == of => Some(offset),
+            Self::Read(generation, offset, _) if generation == of => Some(offset),
             _ => None,
         }
     }
@@ -1704,7 +1708,7 @@ impl EngineCore {
 
         let wal_upto = match (Self::wal_end(root_dir, generation, access), access) {
             // What a reader sees published while it is open was not undone by a power loss.
-            (Err(_), Access::Read(_, offset)) if prev.is_some() => offset,
+            (Err(_), Access::Read(_, offset, _)) if prev.is_some() => offset,
             (end, _) => end?,
         };
         #[cfg(test)]
@@ -1739,8 +1743,9 @@ impl EngineCore {
     /// what was published, and nothing tells whether a writer could still take that back.
     fn wal_end(root_dir: &Path, generation: u64, access: Access) -> std::io::Result<u64> {
         Ok(match access {
+            Access::Read(g, _, Some(saved)) if g == generation => saved,
             // Bytes past the published offset can belong to a write that is about to fail.
-            Access::Read(g, offset)
+            Access::Read(g, offset, _)
                 if g == generation && !Self::has_more_than(root_dir, offset)? =>
             {
                 offset
@@ -1761,8 +1766,9 @@ impl EngineCore {
         schema: &IndexSchema,
         shm: &ShmReader,
         prev: Option<(&[ManifestSegment], &[Arc<MmapSegment>])>,
+        saved: Option<Saved>,
     ) -> std::io::Result<Option<EngineSnapshot>> {
-        let loaded = Self::load_at_one_moment(root_dir, shm, |access| {
+        let loaded = Self::load_at_one_moment(root_dir, shm, saved, |access| {
             let s = Self::load_snapshot_from_manifest(root_dir, schema, access, prev)?;
             Ok((s.generation, s))
         })?;
@@ -1780,10 +1786,13 @@ impl EngineCore {
     fn load_at_one_moment<T>(
         root_dir: &Path,
         shm: &ShmReader,
+        saved: Option<Saved>,
         load: impl FnOnce(Access) -> std::io::Result<(u64, T)>,
     ) -> std::io::Result<Option<((u64, u64), T)>> {
         let versions = shm.snapshot_versions();
-        let (generation, loaded) = match load(Access::Read(versions.0, versions.1)) {
+        // A writer that has published something since has published these too.
+        let saved = saved.filter(|(before, _)| *before == versions).map(|(_, length)| length);
+        let (generation, loaded) = match load(Access::Read(versions.0, versions.1, saved)) {
             // The writer has deleted a segment meanwhile, and had published another state before.
             Err(e)
                 if is_damaged(&e)
@@ -1795,10 +1804,10 @@ impl EngineCore {
             }
             loaded => loaded?,
         };
-        // An unpublished generation's WAL is read to its end, which is only right while the writer
-        // has not moved on.
+        // An unpublished generation's WAL is read to its end, and saved writes that are not published are
+        // read too, which is only right while the writer has not moved on.
         let same = Self::read_manifest(root_dir)?.generation == generation
-            && (generation == versions.0 || shm.snapshot_versions() == versions)
+            && (generation == versions.0 && saved.is_none() || shm.snapshot_versions() == versions)
             && shm.is_still(&root_dir.join("state.shm"));
         Ok(same.then_some((versions, loaded)))
     }
@@ -1808,7 +1817,7 @@ impl EngineCore {
         schema: &IndexSchema,
         shm: &ShmReader,
     ) -> std::io::Result<EngineSnapshot> {
-        Self::until_one_moment(|| Self::load_reader_snapshot(root_dir, schema, shm, None))
+        Self::until_one_moment(|| Self::load_reader_snapshot(root_dir, schema, shm, None, None))
     }
 
     /// The first thing that `load` gives, or its error when that does not pass.
@@ -1833,11 +1842,61 @@ impl EngineCore {
 
     /// Whether the log is longer than `offset`.
     fn log_goes_on(root_dir: &Path, offset: u64) -> std::io::Result<bool> {
+        Ok(Self::log_length(root_dir)? > offset)
+    }
+
+    fn log_length(root_dir: &Path) -> std::io::Result<u64> {
         match fs::metadata(root_dir.join("l0.wal")) {
-            Ok(m) => Ok(m.len() > offset),
-            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Ok(m) => Ok(m.len()),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(0),
             Err(e) => Err(e),
         }
+    }
+
+    /// Waits while the log goes on past the `published` generation and length, and there is a writer, which
+    /// then is in the middle of a write, or finds saved writes after a power loss. Gives the saved writes
+    /// that stay unpublished because there is no writer. A search does not wait, but a copy that leaves out
+    /// saved writes looks like a whole one.
+    pub(crate) fn wait_for_write(
+        root_dir: &Path,
+        published: impl Fn() -> std::io::Result<Option<(u64, u64)>>,
+    ) -> std::io::Result<Option<Saved>> {
+        // A large write takes seconds.
+        const LONGEST: std::time::Duration =
+            std::time::Duration::from_secs(if cfg!(test) { 2 } else { 300 });
+        let Some(first) = published()? else { return Ok(None) };
+        let start = std::time::Instant::now();
+        loop {
+            let length = Self::log_length(root_dir)?;
+            if length <= first.1 {
+                return Ok(None);
+            }
+            let has_writer = Self::has_writer(root_dir)?;
+            // After that, or a writer could have published them and gone in between.
+            if published()? != Some(first) {
+                return Ok(None);
+            }
+            if !has_writer {
+                return Ok(Some((first, length)));
+            }
+            if start.elapsed() > LONGEST {
+                return Err(std::io::Error::new(
+                    ErrorKind::TimedOut,
+                    "a write to the index has gone on for 5 minutes, and a copy made now could lack saved documents; try again when it is done",
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// The saved writes that a copy has to read beside what is published, once no write is going on. To be
+    /// called before the copy reads anything, as a writer that comes later hides them until it publishes
+    /// them. `shm` belongs to `root_dir`.
+    pub(crate) fn saved_writes(root_dir: &Path, shm: &ShmReader) -> std::io::Result<Option<Saved>> {
+        // The log of an index that took the place of this one says nothing about it.
+        let published =
+            || Ok(shm.is_still(&root_dir.join("state.shm")).then(|| shm.snapshot_versions()));
+        Self::wait_for_write(root_dir, published)
     }
 
     /// Fails when that cannot be told.
@@ -2366,26 +2425,36 @@ impl EngineCore {
 
     /// Fast ~1 ns check for `read_only_live` readers against `state.shm`.
     fn maybe_refresh_reader(&self) -> std::io::Result<()> {
-        self.refresh_reader(false)
+        self.refresh_reader(false, None)
     }
 
     /// Strict refresh for bundle exports: fails closed when `state.shm` advertises a newer
     /// generation or WAL offset that cannot be read instead of exporting a stale snapshot.
     #[cfg(not(target_family = "wasm"))]
     pub(crate) fn refresh_reader_strict(&self) -> std::io::Result<()> {
-        self.refresh_reader(true)
+        match &self.shm_reader {
+            Some(shm) => {
+                let saved = Self::saved_writes(&self.root_dir, shm)?;
+                self.refresh_reader(true, saved)
+            }
+            None => Ok(()),
+        }
     }
 
-    fn refresh_reader(&self, strict: bool) -> std::io::Result<()> {
+    fn refresh_reader(&self, strict: bool, saved: Option<Saved>) -> std::io::Result<()> {
         if cfg!(target_family = "wasm") {
             return Ok(());
         }
         let Some(ref shm) = self.shm_reader else {
             return Ok(());
         };
+        let is_current = |cur: &EngineSnapshot, versions: (u64, u64)| {
+            (cur.generation, cur.wal_offset) == versions
+                && saved.is_none_or(|(before, _)| before != versions)
+        };
         let (shm_gen, shm_wal) = shm.snapshot_versions();
         let cur = self.snap.load();
-        if cur.generation == shm_gen && cur.wal_offset == shm_wal {
+        if is_current(&cur, (shm_gen, shm_wal)) {
             return Ok(());
         }
         // Another index is in its place now. What was read last is whole, and nothing follows it.
@@ -2395,14 +2464,14 @@ impl EngineCore {
         let _guard = self.write_lock.lock();
         let cur = self.snap.load();
         let (shm_gen, shm_wal) = shm.snapshot_versions();
-        if cur.generation == shm_gen && cur.wal_offset == shm_wal {
+        if is_current(&cur, (shm_gen, shm_wal)) {
             return Ok(());
         }
         if shm.is_replaced() {
             return Ok(());
         }
 
-        if !cur.wal_damaged && shm_gen == cur.generation && shm_wal > cur.wal_offset {
+        if !strict && !cur.wal_damaged && shm_gen == cur.generation && shm_wal > cur.wal_offset {
             let raw = self.read_published_wal(cur.wal_offset, shm_wal, shm_gen);
             // The documents that go are found by their IDs. When some of those are damaged, a snapshot of
             // its own tells whether they are needed, and nothing has changed if they are.
@@ -2418,7 +2487,7 @@ impl EngineCore {
         let mut last_err: Option<std::io::Error> = None;
         for _ in 0..3 {
             let prev = Some((&*cur.manifest_segments, &*cur.segments));
-            match Self::load_reader_snapshot(&self.root_dir, &self.schema, shm, prev) {
+            match Self::load_reader_snapshot(&self.root_dir, &self.schema, shm, prev, saved) {
                 Ok(Some(next)) => {
                     self.snap.store(Arc::new(next));
                     return Ok(());
@@ -2430,11 +2499,19 @@ impl EngineCore {
                 Ok(None) => {}
             }
         }
-        // A manifest is replaced as a whole, so one that cannot be understood stays so.
-        if let Some(e) = last_err.take_if(|e| e.kind() == ErrorKind::InvalidData) {
+        // A manifest is replaced as a whole, so one that cannot be understood stays so. So does a lack of
+        // rights to it, but Windows also refuses a file that is being replaced.
+        let stays = |e: &std::io::Error| match e.kind() {
+            ErrorKind::InvalidData => true,
+            ErrorKind::PermissionDenied => {
+                !cfg!(windows) && Self::read_manifest(&self.root_dir).is_err()
+            }
+            _ => false,
+        };
+        if let Some(e) = last_err.take_if(|e| stays(e)) {
             return Err(e);
         }
-        if strict {
+        if strict && !shm.is_replaced() {
             return Err(last_err.unwrap_or_else(|| {
                 std::io::Error::other(
                     "the index kept changing while refreshing snapshot for bundle export",
@@ -7077,6 +7154,17 @@ mod tests {
         assert_eq!(error.kind(), ErrorKind::InvalidData);
         assert!(error.to_string().contains("manifest.json"), "{error}");
         fs::write(&path, whole).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+            // The root user can read it all the same.
+            if fs::read(&path).is_err() {
+                let error = reader.search(&parse_query("mug", 10)).unwrap_err();
+                assert_eq!(error.kind(), ErrorKind::PermissionDenied);
+            }
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
         assert_eq!(reader.search(&parse_query("mug", 10)).unwrap().hits.len(), 2);
         drop((reader, eng));
         let _ = fs::remove_dir_all(&dir);

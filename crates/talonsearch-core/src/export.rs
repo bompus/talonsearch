@@ -120,17 +120,21 @@ impl StoredDocs {
         let shm_path = root_dir.join("state.shm");
         crate::own_file::check_regular_if_present(&shm_path)?;
         let shm = ShmReader::open(&shm_path).ok();
-        let loaded = EngineCore::until_one_moment(|| {
-            let Some(shm) = &shm else {
+        let loaded = if let Some(shm) = &shm {
+            let saved = EngineCore::saved_writes(root_dir, shm)?;
+            EngineCore::until_one_moment(|| {
+                let loaded = EngineCore::load_at_one_moment(root_dir, shm, saved, |access| {
+                    Self::load(root_dir, access, false)
+                })?;
+                Ok(loaded.map(|(_, loaded)| loaded))
+            })?
+        } else {
+            EngineCore::until_one_moment(|| {
                 let (generation, loaded) = Self::load(root_dir, Access::Write, false)?;
                 let now = EngineCore::read_manifest(root_dir)?.generation;
-                return Ok((now == generation).then_some(loaded));
-            };
-            let loaded = EngineCore::load_at_one_moment(root_dir, shm, |access| {
-                Self::load(root_dir, access, false)
-            })?;
-            Ok(loaded.map(|(_, loaded)| loaded))
-        })?;
+                Ok((now == generation).then_some(loaded))
+            })?
+        };
         Ok(Self::checked(schema, mapper, loaded))
     }
 
@@ -144,7 +148,7 @@ impl StoredDocs {
         let shm = ShmReader::open(&shm_path).ok();
         let access = shm.map_or(Access::Write, |shm| {
             let (generation, offset) = shm.snapshot_versions();
-            Access::Read(generation, offset)
+            Access::Read(generation, offset, None)
         });
         Ok(Self::checked(schema, mapper, Self::load(root_dir, access, true)?.1))
     }

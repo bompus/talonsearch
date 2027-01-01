@@ -187,6 +187,7 @@ fn try_freeze(
                 // A writer that has just opened the index after a power loss publishes the saved writes that
                 // it finds. So what follows is left out only once this writer has published something.
                 if goes_on && *ahead.get_or_insert((generation, length)) == (generation, length) {
+                    EngineCore::wait_for_write(root, || published(root))?;
                     return Ok(None);
                 }
                 Some(length)
@@ -506,16 +507,58 @@ mod tests {
         publish(length);
         let writing = lock_out_writers(&root).unwrap();
         // It never publishes them, and the copy says that it is not whole.
-        assert!(freeze(&root, &to).is_err());
+        assert_eq!(freeze(&root, &to).unwrap_err().kind(), ErrorKind::TimedOut);
         assert!(!to.exists());
-        std::thread::scope(|threads| {
-            threads.spawn(|| {
-                std::thread::sleep(Duration::from_millis(200));
-                publish(whole);
+        // So does an export, and a bundle, which a reader that is open writes too.
+        let reader = TalonEngine::open_read_only_live(&root).unwrap();
+        let bundled = || {
+            let mut file = Vec::new();
+            reader.write_bundle(&mut file).map(|stats| stats.documents)
+        };
+        let copied = || freeze(&root, &to).map(|copy| copy.documents);
+        let exported = || crate::StoredDocs::open(&root).map(|docs| docs.len());
+        let copies: [&(dyn Fn() -> io::Result<usize> + Sync); 3] = [&copied, &exported, &bundled];
+        for copy in copies {
+            publish(length);
+            std::thread::scope(|threads| {
+                threads.spawn(|| {
+                    // Longer than it takes to see that an index keeps changing.
+                    std::thread::sleep(Duration::from_millis(1300));
+                    publish(whole);
+                });
+                assert_eq!(copy().unwrap(), 2);
             });
-            assert_eq!(freeze(&root, &to).unwrap().documents, 2);
-        });
+        }
+        // The writer stops before it publishes them. The reader has been open since before that write.
+        publish(length);
+        let reader = TalonEngine::open_read_only_live(&root).unwrap();
+        assert_eq!(reader.stats().unwrap().1.documents, 1);
         drop(writing);
+        assert_eq!(reader.write_bundle(&mut Vec::new()).unwrap().documents, 2);
+        // One that comes while a copy is read changes nothing, whatever it does.
+        let shm = ShmReader::open(&root.join("state.shm")).unwrap();
+        for (publishes, goes) in [(false, false), (false, true), (true, false), (true, true)] {
+            publish(length);
+            let saved = EngineCore::saved_writes(&root, &shm).unwrap();
+            assert!(saved.is_some());
+            let mut reads = 0;
+            let (_, docs) = EngineCore::until_one_moment(|| {
+                EngineCore::load_at_one_moment(&root, &shm, saved, |access| {
+                    reads += 1;
+                    let writing = lock_out_writers(&root)?;
+                    if publishes {
+                        publish(whole);
+                    }
+                    let writing = (!goes).then_some(writing);
+                    let end = EngineCore::wal_end(&root, generation, access)?;
+                    drop(writing);
+                    Ok((generation, end))
+                })
+            })
+            .unwrap();
+            assert_eq!(docs, whole, "publishes: {publishes}, goes: {goes}");
+            assert_eq!(reads, if publishes { 2 } else { 1 });
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -649,6 +692,29 @@ mod tests {
 
     /// Both indexes have the same generation, and the second's log is as long as the first's.
     #[cfg(unix)]
+    /// The log of the other index is longer than what the first one published, with and without a writer.
+    #[test]
+    fn a_bundle_of_a_replaced_index_has_the_documents_of_before() {
+        for has_writer in [true, false] {
+            let dir = std::env::temp_dir()
+                .join(format!("talon_replaced_bundle_{has_writer}_{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            fs::create_dir_all(&dir).unwrap();
+            let (root, new) = (dir.join("index"), dir.join("new"));
+            for (path, documents) in [(&root, 1), (&new, 5)] {
+                let eng = TalonEngine::create_empty(path, IndexSchema::default()).unwrap();
+                eng.upsert_batch_live((0..documents).map(|id| doc(id, 1)).collect()).unwrap();
+            }
+            let reader = TalonEngine::open_read_only_live(&root).unwrap();
+            fs::rename(&root, dir.join("previous")).unwrap();
+            fs::rename(&new, &root).unwrap();
+            let writing = has_writer.then(|| lock_out_writers(&root).unwrap());
+            assert_eq!(reader.write_bundle(&mut Vec::new()).unwrap().documents, 1);
+            drop((reader, writing));
+            fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
     #[test]
     fn a_reader_does_not_mix_in_an_index_that_replaced_its_own() {
         let dir = std::env::temp_dir().join(format!("talon_replaced_{}", std::process::id()));
