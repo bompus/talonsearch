@@ -785,6 +785,7 @@ impl TalonEngine {
             writes_from: Mutex::new(None),
             private: None,
             private_synced: Mutex::new(None),
+            pinned_private_pair: Mutex::new(None),
             #[cfg(test)]
             crash_test: Mutex::new(None),
             me: Weak::clone(me),
