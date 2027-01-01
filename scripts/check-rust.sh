@@ -52,6 +52,8 @@ fi
 # Elsewhere the servers use the system's allocator.
 case "$(uname -m)" in
   x86_64 | amd64 | aarch64 | arm64)
-    "$CARGO_BIN" test --locked --manifest-path crates/bun-malloc/Cargo.toml --target-dir target/bun-malloc
+    CARGO_PROFILE_DEV_OPT_LEVEL=1 CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="" \
+      "$CARGO_BIN" test --locked --manifest-path crates/bun-malloc/Cargo.toml --target-dir target/bun-malloc
     ;;
 esac
+bash scripts/check-flaky-stress.sh 1
