@@ -785,7 +785,8 @@ impl TalonEngine {
             complete: Mutex::new(None),
             writes_from: Mutex::new(None),
             private: None,
-            private_synced: Mutex::new(None),
+            private_synced: Arc::new(Mutex::new(None)),
+            parent_stamp: Mutex::new(None),
             private_sync_pending: Mutex::new(None),
             pinned_private_pair: Mutex::new(None),
             #[cfg(test)]

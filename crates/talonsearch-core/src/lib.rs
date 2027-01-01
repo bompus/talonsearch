@@ -754,7 +754,11 @@ pub struct EngineCore {
     private: Option<ArcSwap<TalonEngine>>,
     /// Last primary `(generation, wal_offset)` confirmed committed into `private/`. Serializes
     /// updates to `private/primary.sync` so `sync_wal` and maintenance never stamp ahead of it.
-    private_synced: Mutex<Option<PrivateStamp>>,
+    private_synced: Arc<Mutex<Option<PrivateStamp>>>,
+    /// When this engine is a parent's companion, the parent's `private_synced` arc:
+    /// autonomous companion maintenance (background flush/merge) advances the
+    /// stamp's companion half through this handle at its publication points.
+    parent_stamp: Mutex<Option<Arc<Mutex<Option<PrivateStamp>>>>>,
     /// A content-preserving maintenance advance whose companion sync failed transiently:
     /// `(before, after)` to finish confirming once a later sync succeeds, instead of
     /// leaving hydrated searches retrying for good.
@@ -1058,8 +1062,11 @@ impl TalonEngine {
             l0: Arc::new(l0),
             meta,
         };
+        let shared_stamp = Arc::new(Mutex::new(None));
         let private = if schema.fields.has_private() {
-            Some(ArcSwap::from_pointee(Self::in_memory_with_key(schema.full_view(), id_key, true)?))
+            let companion = Self::in_memory_with_key(schema.full_view(), id_key, true)?;
+            *companion.core.parent_stamp.lock() = Some(Arc::clone(&shared_stamp));
+            Some(ArcSwap::from_pointee(companion))
         } else {
             None
         };
@@ -1080,7 +1087,8 @@ impl TalonEngine {
             complete: Mutex::new(None),
             writes_from: Mutex::new(None),
             private,
-            private_synced: Mutex::new(None),
+            private_synced: Arc::clone(&shared_stamp),
+            parent_stamp: Mutex::new(None),
             private_sync_pending: Mutex::new(None),
             pinned_private_pair: Mutex::new(None),
             #[cfg(test)]
@@ -1342,6 +1350,7 @@ impl TalonEngine {
         let manifest = EngineCore::read_manifest(root_dir)?;
         let next_seg_id = manifest.effective_next_seg_id();
         let primary_version = (snapshot.generation, snapshot.wal_offset);
+        let shared_stamp = Arc::new(Mutex::new(None));
         let private = if schema.fields.has_private() {
             let primary_docs = EngineCore::sizes_of(&snapshot).documents;
             Some(ArcSwap::from_pointee(Self::open_or_build_private(
@@ -1352,18 +1361,17 @@ impl TalonEngine {
                 primary_docs,
                 primary_version,
                 writable,
+                Arc::clone(&shared_stamp),
             )?))
         } else {
             None
         };
-        let private_synced = if private.is_some() && writable {
-            Some(PrivateStamp {
+        if private.is_some() && writable {
+            *shared_stamp.lock() = Some(PrivateStamp {
                 primary: primary_version,
                 companion: private.as_ref().map(|p| p.load().version()),
-            })
-        } else {
-            None
-        };
+            });
+        }
 
         let private_companion = if bundle::is_private_companion_dir(root_dir) {
             Some(true)
@@ -1387,7 +1395,8 @@ impl TalonEngine {
             complete: Mutex::new(manifest.complete),
             writes_from: Mutex::new(None),
             private,
-            private_synced: Mutex::new(private_synced),
+            private_synced: shared_stamp,
+            parent_stamp: Mutex::new(None),
             private_sync_pending: Mutex::new(None),
             pinned_private_pair: Mutex::new(None),
             #[cfg(test)]
@@ -1400,6 +1409,10 @@ impl TalonEngine {
         Ok(Self { core })
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the companion open inputs plus the shared stamp"
+    )]
     fn open_or_build_private(
         root_dir: &Path,
         schema: &IndexSchema,
@@ -1408,6 +1421,7 @@ impl TalonEngine {
         primary_docs: usize,
         primary_version: (u64, u64),
         writable: bool,
+        shared_stamp: Arc<Mutex<Option<PrivateStamp>>>,
     ) -> std::io::Result<Self> {
         let priv_dir = root_dir.join("private");
         if !writable {
@@ -1426,6 +1440,7 @@ impl TalonEngine {
                     && existing.sizes().documents == primary_docs
                     && read_private_sync(&priv_dir) == Some(expected)
                 {
+                    *existing.core.parent_stamp.lock() = Some(Arc::clone(&shared_stamp));
                     return Ok(existing);
                 }
             }
@@ -1451,6 +1466,7 @@ impl TalonEngine {
             &priv_dir,
             PrivateStamp { primary: primary_version, companion: Some(eng.version()) },
         )?;
+        *eng.core.parent_stamp.lock() = Some(shared_stamp);
         Ok(eng)
     }
 
@@ -1771,6 +1787,32 @@ impl EngineCore {
             *self.private_sync_pending.lock() = None;
             if !self.root_dir.as_os_str().is_empty() {
                 let _ = write_private_sync(&self.root_dir.join("private"), stamp);
+            }
+        }
+    }
+
+    /// Companion-side evidence advance at an autonomous maintenance publication point
+    /// (this engine's own flush or merge completed, possibly on its background thread):
+    /// if the shared stamp still names `from` as its companion version, move it to this
+    /// engine's new published version and republish the stamp file. Only ever moves
+    /// from the exact version the stamp already names.
+    pub(crate) fn advance_shared_companion_stamp(&self, from: (u64, u64)) {
+        let Some(shared) = self.parent_stamp.lock().clone() else {
+            return;
+        };
+        let to = self.version();
+        if to == from {
+            return;
+        }
+        let mut synced = shared.lock();
+        if synced.map(|s| s.companion) != Some(Some(from)) {
+            return;
+        }
+        let stamp = PrivateStamp { primary: synced.unwrap().primary, companion: Some(to) };
+        *synced = Some(stamp);
+        if let Some(parent) = self.root_dir.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = write_private_sync(&parent.join("private"), stamp);
             }
         }
     }
@@ -6589,6 +6631,95 @@ mod tests {
         let reader = TalonEngine::open_read_only_live(&dir).unwrap();
         assert_eq!(reader.search(&req).unwrap().hits.len(), 1);
         drop(reader);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The companion's own maintenance can complete autonomously (its background
+    /// flush or merge thread), publishing a new companion generation with identical
+    /// documents. The stamp's companion evidence must advance at that publication
+    /// point itself: afterwards, hydrated searches on both the writer and a live
+    /// reader keep working with no intervening persist or document write.
+    #[test]
+    fn include_private_searches_survive_autonomous_companion_flush() {
+        let dir = std::env::temp_dir().join(format!("talon_priv_auto_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let schema: IndexSchema = serde_json::from_value(serde_json::json!({
+            "fields": { "title": "title", "notes": "private" }
+        }))
+        .unwrap();
+        let eng = TalonEngine::create_empty(&dir, schema).unwrap();
+        let docs =
+            eng.mapper().parse_docs(br#"[{"id":1,"title":"Item","notes":"secretterm"}]"#).unwrap();
+        eng.upsert_batch_live(docs).unwrap();
+        let reader = TalonEngine::open_read_only_live(&dir).unwrap();
+        let req = SearchRequest {
+            query: QueryKind::Terms {
+                terms: vec!["secretterm".into()],
+                require_all: true,
+                field_mask: FieldMask::All,
+                highlight: false,
+            },
+            include_docs: true,
+            include_private: true,
+            ..Default::default()
+        };
+        assert_eq!(reader.search(&req).unwrap().hits.len(), 1, "prime the reader");
+        // The companion flushes on its own (the completion path its background thread
+        // takes), publishing a new generation with identical documents. No persist
+        // and no document write follows.
+        eng.private.as_ref().unwrap().load().flush_l0(1).unwrap();
+        assert_eq!(eng.search(&req).unwrap().hits.len(), 1, "writer must keep serving");
+        assert_eq!(eng.search_unclamped(&req).unwrap().hits.len(), 1);
+        assert_eq!(reader.search(&req).unwrap().hits.len(), 1, "live reader must keep serving");
+        assert_eq!(reader.search_unclamped(&req).unwrap().hits.len(), 1);
+        drop((reader, eng));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// When the follow-on advance also fails transiently, it extends the pending
+    /// entry's endpoint (keeping the original confirmed starting point) instead of
+    /// dropping it: one later successful sync finishes at the extended endpoint.
+    #[test]
+    fn include_private_pending_advance_extends_on_second_failure() {
+        let dir = std::env::temp_dir().join(format!("talon_priv_ext_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let schema: IndexSchema = serde_json::from_value(serde_json::json!({
+            "fields": { "title": "title", "notes": "private" }
+        }))
+        .unwrap();
+        let eng = TalonEngine::create_empty(&dir, schema).unwrap();
+        let docs =
+            eng.mapper().parse_docs(br#"[{"id":1,"title":"Item","notes":"secretterm"}]"#).unwrap();
+        eng.upsert_batch_live(docs).unwrap();
+        let v1 = eng.version();
+        eng.flush_l0(1).unwrap();
+        let v2 = eng.version();
+        let lag = PrivateStamp {
+            primary: v1,
+            companion: Some(eng.private.as_ref().unwrap().load().version()),
+        };
+        *eng.private_synced.lock() = Some(lag);
+        write_private_sync(&dir.join("private"), lag).unwrap();
+        maintenance::tests::fail_sync_after(0);
+        eng.advance_private_sync(v1, v2);
+        maintenance::tests::clear_sync_failures();
+        // A second consecutive advance (endpoint v2 -> v3) fails too and must extend
+        // the pending entry, not strand it at v2.
+        let v3 = (v2.0 + 1, v2.1);
+        maintenance::tests::fail_sync_after(0);
+        eng.advance_private_sync(v2, v3);
+        maintenance::tests::clear_sync_failures();
+        eng.sync_wal().unwrap();
+        assert_eq!(
+            read_private_sync(&dir.join("private")).map(|s| s.primary),
+            Some(v3),
+            "successful sync must finish at the extended endpoint"
+        );
+        assert_eq!(
+            *eng.private_synced.lock(),
+            Some(read_private_sync(&dir.join("private")).unwrap())
+        );
+        drop(eng);
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -658,6 +658,7 @@ impl EngineCore {
             next.push(name.clone(), None, Arc::clone(seg), ts);
         }
         self.commit_generation_locked(cur, next, &mut built, Some(tail))?;
+        self.advance_shared_companion_stamp((cur.generation, cur.wal_offset));
         let after = self.snap.load();
         self.advance_private_sync(
             (cur.generation, cur.wal_offset),
@@ -780,6 +781,7 @@ impl EngineCore {
             }
         }
         self.commit_generation_locked(&cur, next, &mut built, None)?;
+        self.advance_shared_companion_stamp((cur.generation, cur.wal_offset));
         let after = self.snap.load();
         self.advance_private_sync(
             (cur.generation, cur.wal_offset),
