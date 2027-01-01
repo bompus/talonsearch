@@ -159,10 +159,13 @@ impl<'de> Deserialize<'de> for Asked {
     }
 }
 
-/// Reads a document of a type with `#[serde(remote = "Self")]`. Without this, a list of its values such as
+/// Reads a document, or a part of a request, of a type with `#[serde(remote = "Self")]`. Without this, a list of its values such as
 /// `[7, "mug"]` would be one too.
 macro_rules! only_from_an_object {
     ($doc:ty) => {
+        $crate::json::only_from_an_object!($doc, "a document as an object");
+    };
+    ($doc:ty, $expected:literal) => {
         impl<'de> serde::Deserialize<'de> for $doc {
             fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
                 struct Fields;
@@ -170,7 +173,7 @@ macro_rules! only_from_an_object {
                     type Value = $doc;
 
                     fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                        f.write_str("a document as an object")
+                        f.write_str($expected)
                     }
 
                     #[inline]

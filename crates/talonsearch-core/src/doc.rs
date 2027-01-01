@@ -625,93 +625,254 @@ pub enum DefaultOperator {
     And,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum QueryKind {
     Terms {
         terms: Vec<String>,
-        #[serde(default)]
         require_all: bool,
-        #[serde(default)]
         field_mask: FieldMask,
-        #[serde(default)]
         highlight: bool,
     },
     Phrase {
         terms: Vec<String>,
-        #[serde(default)]
         slop: u32,
         /// Per-term flag (for index `i > 0`) indicating that `terms[i]` continues the same
         /// contiguous CJK run as `terms[i - 1]` (an overlapping bigram). Empty when no term
         /// continues a CJK run (word-separated and structured JSON phrases).
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[serde(skip_serializing_if = "Vec::is_empty")]
         cjk_cont: Vec<bool>,
         /// The first word may be the end of a longer one, as in `"*foo bar"`.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
         open_start: bool,
         /// The last word may be the start of a longer one, as in `"foo bar*"`.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
         open_end: bool,
-        #[serde(default)]
         field_mask: FieldMask,
-        #[serde(default)]
         highlight: bool,
     },
     Prefix {
         prefix: String,
-        #[serde(default)]
         field_mask: FieldMask,
-        #[serde(default)]
         highlight: bool,
         /// Matches the word itself (and its synonyms) at full weight, and longer words starting
         /// with it below them when the word itself exists in the index.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[serde(skip_serializing_if = "std::ops::Not::not")]
         prefer_exact: bool,
     },
     Infix {
         needle: String,
-        #[serde(default)]
         field_mask: FieldMask,
-        #[serde(default)]
         highlight: bool,
     },
     InfixTerms {
         needles: Vec<String>,
-        #[serde(default)]
         require_all: bool,
-        #[serde(default)]
         field_mask: FieldMask,
-        #[serde(default)]
         highlight: bool,
     },
     Fuzzy {
         term: String,
-        #[serde(default = "default_max_dist")]
         max_dist: u8,
-        #[serde(default)]
         field_mask: FieldMask,
-        #[serde(default)]
         highlight: bool,
     },
     /// Searches of any kind together, also of this one. The strings of a part are read as in a
     /// search of its own.
     Combined {
         /// Each must match.
-        #[serde(default)]
         all: Vec<Self>,
         /// If there are any, one or more must match.
-        #[serde(default)]
         any: Vec<Self>,
         /// None may match.
-        #[serde(default)]
         none: Vec<Self>,
         /// These raise a document that matches, and change nothing else.
-        #[serde(default)]
         prefer: Vec<Self>,
-        #[serde(default)]
         highlight: bool,
     },
     MatchAll,
+}
+
+/// Every field that a [`QueryKind`] can have. Serde would read one of an enum with a tag into a copy first, and
+/// has all of its code twice for that.
+#[derive(Deserialize)]
+#[serde(remote = "Self", deny_unknown_fields)]
+struct AnyQuery {
+    kind: String,
+    #[serde(default, deserialize_with = "not_null")]
+    terms: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "not_null")]
+    prefix: Option<String>,
+    #[serde(default, deserialize_with = "not_null")]
+    needle: Option<String>,
+    #[serde(default, deserialize_with = "not_null")]
+    needles: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "not_null")]
+    term: Option<String>,
+    #[serde(default, deserialize_with = "not_null")]
+    require_all: Option<bool>,
+    #[serde(default, deserialize_with = "not_null")]
+    slop: Option<u32>,
+    #[serde(default, deserialize_with = "not_null")]
+    cjk_cont: Option<Vec<bool>>,
+    #[serde(default, deserialize_with = "not_null")]
+    open_start: Option<bool>,
+    #[serde(default, deserialize_with = "not_null")]
+    open_end: Option<bool>,
+    #[serde(default, deserialize_with = "not_null")]
+    prefer_exact: Option<bool>,
+    #[serde(default, deserialize_with = "not_null")]
+    max_dist: Option<u8>,
+    #[serde(default, deserialize_with = "not_null")]
+    all: Option<Vec<QueryKind>>,
+    #[serde(default, deserialize_with = "not_null")]
+    any: Option<Vec<QueryKind>>,
+    #[serde(default, deserialize_with = "not_null")]
+    none: Option<Vec<QueryKind>>,
+    #[serde(default, deserialize_with = "not_null")]
+    prefer: Option<Vec<QueryKind>>,
+    #[serde(default, deserialize_with = "not_null")]
+    field_mask: Option<FieldMask>,
+    #[serde(default, deserialize_with = "not_null")]
+    highlight: Option<bool>,
+}
+
+/// Says that a field is null, where `Option` would take it as one that is not there.
+pub(crate) fn not_null<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+    d: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(d).map(Some)
+}
+
+impl<'de> Deserialize<'de> for QueryKind {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        // Without the trait it would be the inner one, which takes a list too.
+        <AnyQuery as Deserialize>::deserialize(d)?.into_kind()
+    }
+}
+
+crate::json::only_from_an_object!(AnyQuery, "a search as an object");
+
+impl AnyQuery {
+    fn into_kind<E: serde::de::Error>(mut self) -> Result<QueryKind, E> {
+        /// Takes what the kind has, so that whatever is left is wrong.
+        macro_rules! take {
+            (needs $field:ident) => {
+                self.$field.take().ok_or_else(|| E::missing_field(stringify!($field)))?
+            };
+            ($field:ident) => {
+                self.$field.take().unwrap_or_default()
+            };
+        }
+        let (kind, fields): (_, &'static [&'static str]) = match self.kind.as_str() {
+            "terms" => (
+                QueryKind::Terms {
+                    terms: take!(needs terms),
+                    require_all: take!(require_all),
+                    field_mask: take!(field_mask),
+                    highlight: take!(highlight),
+                },
+                &["terms", "require_all", "field_mask", "highlight"],
+            ),
+            "phrase" => (
+                QueryKind::Phrase {
+                    terms: take!(needs terms),
+                    slop: take!(slop),
+                    cjk_cont: take!(cjk_cont),
+                    open_start: take!(open_start),
+                    open_end: take!(open_end),
+                    field_mask: take!(field_mask),
+                    highlight: take!(highlight),
+                },
+                &["terms", "slop", "cjk_cont", "open_start", "open_end", "field_mask", "highlight"],
+            ),
+            "prefix" => (
+                QueryKind::Prefix {
+                    prefix: take!(needs prefix),
+                    field_mask: take!(field_mask),
+                    highlight: take!(highlight),
+                    prefer_exact: take!(prefer_exact),
+                },
+                &["prefix", "field_mask", "highlight", "prefer_exact"],
+            ),
+            "infix" => (
+                QueryKind::Infix {
+                    needle: take!(needs needle),
+                    field_mask: take!(field_mask),
+                    highlight: take!(highlight),
+                },
+                &["needle", "field_mask", "highlight"],
+            ),
+            "infix_terms" => (
+                QueryKind::InfixTerms {
+                    needles: take!(needs needles),
+                    require_all: take!(require_all),
+                    field_mask: take!(field_mask),
+                    highlight: take!(highlight),
+                },
+                &["needles", "require_all", "field_mask", "highlight"],
+            ),
+            "fuzzy" => (
+                QueryKind::Fuzzy {
+                    term: take!(needs term),
+                    max_dist: self.max_dist.take().unwrap_or_else(default_max_dist),
+                    field_mask: take!(field_mask),
+                    highlight: take!(highlight),
+                },
+                &["term", "max_dist", "field_mask", "highlight"],
+            ),
+            "combined" => (
+                QueryKind::Combined {
+                    all: take!(all),
+                    any: take!(any),
+                    none: take!(none),
+                    prefer: take!(prefer),
+                    highlight: take!(highlight),
+                },
+                &["all", "any", "none", "prefer", "highlight"],
+            ),
+            "match_all" => (QueryKind::MatchAll, &[]),
+            other => {
+                return Err(E::unknown_variant(
+                    other,
+                    &[
+                        "terms",
+                        "phrase",
+                        "prefix",
+                        "infix",
+                        "infix_terms",
+                        "fuzzy",
+                        "combined",
+                        "match_all",
+                    ],
+                ))
+            }
+        };
+        let left = [
+            ("terms", self.terms.is_some()),
+            ("prefix", self.prefix.is_some()),
+            ("needle", self.needle.is_some()),
+            ("needles", self.needles.is_some()),
+            ("term", self.term.is_some()),
+            ("require_all", self.require_all.is_some()),
+            ("slop", self.slop.is_some()),
+            ("cjk_cont", self.cjk_cont.is_some()),
+            ("open_start", self.open_start.is_some()),
+            ("open_end", self.open_end.is_some()),
+            ("prefer_exact", self.prefer_exact.is_some()),
+            ("max_dist", self.max_dist.is_some()),
+            ("all", self.all.is_some()),
+            ("any", self.any.is_some()),
+            ("none", self.none.is_some()),
+            ("prefer", self.prefer.is_some()),
+            ("field_mask", self.field_mask.is_some()),
+            ("highlight", self.highlight.is_some()),
+        ];
+        match left.iter().find(|(_, given)| *given) {
+            Some((name, _)) => Err(E::unknown_field(name, fields)),
+            None => Ok(kind),
+        }
+    }
 }
 
 impl QueryKind {
@@ -1623,6 +1784,33 @@ mod tests {
 
     /// The plain-filter discriminant must stay exact: `false` only when no ID filter can
     /// be present, and set by every mutator that can add one.
+    #[test]
+    fn a_structured_search_is_an_object_with_the_fields_of_its_kind() {
+        let read = |json: &str| serde_json::from_str::<QueryKind>(json).map_err(|e| e.to_string());
+        let red = r#"{"kind":"terms","terms":["red"]}"#;
+        let QueryKind::Terms { terms, require_all: false, highlight: false, .. } =
+            read(red).unwrap()
+        else {
+            panic!("{red}");
+        };
+        assert_eq!(terms, ["red"]);
+        read(&format!(r#"{{"kind":"combined","all":[{red}]}}"#)).unwrap();
+        for (wrong, why) in [
+            (r#"["terms",["red"]]"#, "a search as an object"),
+            (r#"{"kind":"combined","all":[["terms",["red"]]]}"#, "a search as an object"),
+            (r#"{"kind":"terms"}"#, "missing field `terms`"),
+            (r#"{"terms":["red"]}"#, "missing field `kind`"),
+            (r#"{"kind":"terms","terms":["red"],"slop":1}"#, "unknown field `slop`"),
+            (r#"{"kind":"terms","terms":["red"],"slip":1}"#, "unknown field `slip`"),
+            (r#"{"kind":"terms","terms":["red"],"terms":["blue"]}"#, "duplicate field `terms`"),
+            (r#"{"kind":"terms","terms":["red"],"highlight":null}"#, "invalid type: null"),
+            (r#"{"kind":"word"}"#, "unknown variant `word`"),
+        ] {
+            let e = read(wrong).unwrap_err();
+            assert!(e.contains(why), "{wrong}: {e}");
+        }
+    }
+
     #[test]
     fn may_have_ids_discriminant_tracks_id_filter_mutators() {
         let plain = FilterSpec { status: Some("active".into()), ..FilterSpec::default() };
