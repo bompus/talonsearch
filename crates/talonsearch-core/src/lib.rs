@@ -2591,14 +2591,27 @@ impl EngineCore {
         whole(|| {
             if req.include_private {
                 if let Some(priv_eng) = self.private_engine()? {
+                    // Pin private and primary back-to-back, like `search_now`, so hits,
+                    // scores and hydrated docs all come from one pair of generations.
+                    priv_eng.maybe_refresh_reader()?;
+                    let priv_snap = priv_eng.snap.load_full();
+                    self.maybe_refresh_reader()?;
+                    let primary = self.snap.load_full();
+                    let keys = self.mapper.has_string_ids();
                     let mut resp = if req.include_docs {
                         let allow_first = req.clock().used_bytes() == 0;
                         let inner = SearchRequest { include_docs: false, ..req.clone() };
-                        let mut found = priv_eng.search(&inner)?;
-                        self.maybe_refresh_reader()?;
-                        let s = self.snap.load();
+                        let mut found = execute_search_multi(
+                            &priv_snap.segments,
+                            &priv_snap.tombstones,
+                            &priv_snap.l0,
+                            &priv_eng.schema,
+                            &inner,
+                            keys,
+                        )?;
+                        self.crash_point("before private hydration", None);
                         Self::hydrate_private_with_groups_in(
-                            &s,
+                            &primary,
                             &mut found.hits,
                             found.groups.as_deref_mut().map(Vec::as_mut_slice),
                             req,
@@ -2606,7 +2619,14 @@ impl EngineCore {
                         )?;
                         found
                     } else {
-                        priv_eng.search(req)?
+                        execute_search_multi(
+                            &priv_snap.segments,
+                            &priv_snap.tombstones,
+                            &priv_snap.l0,
+                            &priv_eng.schema,
+                            req,
+                            keys,
+                        )?
                     };
                     resp.include_private = true;
                     return Ok(resp);
@@ -2707,14 +2727,27 @@ impl EngineCore {
         whole(|| {
             if req.include_private {
                 if let Some(priv_eng) = self.private_engine()? {
+                    // Pin private and primary back-to-back, like `search_now`, so hits,
+                    // scores and hydrated docs all come from one pair of generations.
+                    priv_eng.maybe_refresh_reader()?;
+                    let priv_snap = priv_eng.snap.load_full();
+                    self.maybe_refresh_reader()?;
+                    let primary = self.snap.load_full();
+                    let keys = self.mapper.has_string_ids();
                     let mut resp = if req.include_docs {
                         let allow_first = req.clock().used_bytes() == 0;
                         let inner = SearchRequest { include_docs: false, ..req.clone() };
-                        let mut found = priv_eng.search_unclamped(&inner)?;
-                        self.maybe_refresh_reader()?;
-                        let s = self.snap.load();
+                        let mut found = crate::query::execute_search_multi_unclamped(
+                            &priv_snap.segments,
+                            &priv_snap.tombstones,
+                            &priv_snap.l0,
+                            &priv_eng.schema,
+                            &inner,
+                            keys,
+                        )?;
+                        self.crash_point("before private hydration", None);
                         Self::hydrate_private_with_groups_in(
-                            &s,
+                            &primary,
                             &mut found.hits,
                             found.groups.as_deref_mut().map(Vec::as_mut_slice),
                             req,
@@ -2722,7 +2755,14 @@ impl EngineCore {
                         )?;
                         found
                     } else {
-                        priv_eng.search_unclamped(req)?
+                        crate::query::execute_search_multi_unclamped(
+                            &priv_snap.segments,
+                            &priv_snap.tombstones,
+                            &priv_snap.l0,
+                            &priv_eng.schema,
+                            req,
+                            keys,
+                        )?
                     };
                     resp.include_private = true;
                     return Ok(resp);
@@ -5284,6 +5324,67 @@ mod tests {
         assert_eq!(resp.hits.len(), 1);
         assert_eq!(resp.hits[0].key.as_deref(), Some("item-1"));
         assert_eq!(resp.hits[0].doc.as_ref().unwrap().title, "Widget");
+    }
+
+    #[test]
+    fn include_private_hydration_uses_the_pinned_generation() {
+        let dir = std::env::temp_dir().join(format!("talon_priv_pin_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let schema: IndexSchema = serde_json::from_value(serde_json::json!({
+            "fields": { "title": "title", "notes": "private" }
+        }))
+        .unwrap();
+        let eng = TalonEngine::create_empty(&dir, schema).unwrap();
+        let doc = |title: &str| {
+            let payload = format!(r#"[{{"id":1,"title":"{title}","notes":"secretneedle"}}]"#);
+            eng.mapper().parse_docs(payload.as_bytes()).unwrap()
+        };
+        eng.upsert_batch_live(doc("Pinned Title")).unwrap();
+
+        // Publish a new generation between the private sub-search and hydration.
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let titles = ["Later Title", "Final Title"];
+        let hook: maintenance::Hook = Arc::new(move |core, at, _| {
+            if at != "before private hydration" {
+                return;
+            }
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            if let Some(title) = titles.get(i) {
+                let payload = format!(r#"[{{"id":1,"title":"{title}","notes":"secretneedle"}}]"#);
+                let docs = core.mapper().parse_docs(payload.as_bytes()).unwrap();
+                core.upsert_batch_live(docs).unwrap();
+            }
+        });
+        *eng.crash_test.lock() = Some(hook);
+
+        let req = SearchRequest {
+            query: QueryKind::Terms {
+                terms: vec!["secretneedle".into()],
+                require_all: true,
+                field_mask: FieldMask::All,
+                highlight: false,
+            },
+            include_docs: true,
+            include_private: true,
+            ..Default::default()
+        };
+        let resp = eng.search(&req).unwrap();
+        assert_eq!(resp.hits.len(), 1);
+        assert_eq!(
+            resp.hits[0].doc.as_ref().unwrap().title,
+            "Pinned Title",
+            "search must hydrate from the generation pinned before the private sub-search"
+        );
+        let resp = eng.search_unclamped(&req).unwrap();
+        assert_eq!(resp.hits.len(), 1);
+        assert_eq!(
+            resp.hits[0].doc.as_ref().unwrap().title,
+            "Later Title",
+            "search_unclamped must hydrate from the generation pinned before the private sub-search"
+        );
+        *eng.crash_test.lock() = None;
+        drop(eng);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
