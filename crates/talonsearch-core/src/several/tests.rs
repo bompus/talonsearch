@@ -965,7 +965,8 @@ fn capture_does_not_wait_for_a_blocked_writer() {
     *a.crash_test.lock() = Some(hook);
 
     let mut req = parse_query("quixotic", 10);
-    req.search_timeout_ms = Some(20);
+    // The wait for its answer below has a limit, which a slow machine keeps too.
+    req.search_timeout_ms = Some(0);
     let (search_tx, search_rx) = std::sync::mpsc::channel();
     let (complete_tx, complete_rx) = std::sync::mpsc::channel();
     std::thread::scope(|threads| {

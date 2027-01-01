@@ -1712,15 +1712,25 @@ mod tests {
         drop(found);
 
         // Streaming across small JSON pieces emits every key and matching score in rank order,
-        // and survives a consumer pause longer than `search_timeout_ms` between batches.
+        // and a pause of the consumer between batches costs none of `search_timeout_ms`.
         let mut paused_req = req.clone();
-        paused_req.search_timeout_ms = Some(25);
+        paused_req.search_timeout_ms = Some(600_000);
         let mut stream = eng.search_ids_scored(&paused_req, None).unwrap();
         let mut batch1 = Vec::new();
         stream.read_texts(&mut batch1).unwrap();
         assert_eq!(batch1.len(), SCORED_TEXT_BATCH);
+        let remaining = |stream: &MatchingIds| match &stream.ids {
+            Ids::ScoredTexts { budget, .. } => budget.remaining().unwrap(),
+            _ => panic!("expected ScoredTexts"),
+        };
+        let before = remaining(&stream);
         std::thread::sleep(std::time::Duration::from_millis(60));
         let mut all_ids = batch1;
+        // Compared with the time of the read alone, so that the speed of the machine does not matter.
+        let reading = std::time::Instant::now();
+        stream.read_texts(&mut all_ids).unwrap();
+        let read = reading.elapsed();
+        assert!(remaining(&stream) + read >= before, "the pause was counted");
         while stream.left() > 0 {
             stream.read_texts(&mut all_ids).unwrap();
         }

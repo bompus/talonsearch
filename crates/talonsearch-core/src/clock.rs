@@ -266,6 +266,11 @@ pub(crate) struct ActiveBudget {
 }
 
 impl ActiveBudget {
+    #[cfg(test)]
+    pub(crate) const fn remaining(&self) -> Option<Duration> {
+        self.remaining
+    }
+
     /// Runs `f` under a fresh `Clock` bounded by `self.remaining` and deducts only the active
     /// duration of `f`, leaving consumer wait time between calls outside the search timeout.
     pub(crate) fn run<T>(&mut self, f: impl FnOnce(&Clock) -> io::Result<T>) -> io::Result<T> {
