@@ -2589,18 +2589,17 @@ impl EngineCore {
             .private
             .as_ref()
             .map(|_| docs.iter().map(|d| self.mapper.doc_with_private(d)).collect());
-        // Write primary first so upserted documents are always present in primary before `private/`
-        // can return them, and a failed primary write never commits into `private/`.
-        let new_off = cur.l0.insert_batch(docs, gone, &self.schema, || self.before_write())?;
+        if let Some(priv_docs) = priv_docs {
+            self.before_write()?;
+            self.write_private_first(|private| private.write_batch_live(priv_docs, gone))?;
+        }
+        let new_off = cur
+            .l0
+            .insert_batch(docs, gone, &self.schema, || self.before_write())
+            .inspect_err(|_| self.private_is_ahead())?;
         ids.extend(gone);
         self.publish_wal_mutation(&cur, new_off, &ids);
-        if let (Some(priv_eng), Some(priv_docs)) = (&self.private, priv_docs) {
-            if let Err(e) = priv_eng.load().write_batch_live(priv_docs, gone) {
-                self.half_published.store(true, Ordering::Release);
-                return Err(e);
-            }
-            self.record_private_sync(cur.generation, new_off);
-        }
+        self.record_private_sync(cur.generation, new_off);
         self.flush_soon_if_full();
         self.merge_soon_if_dirty_large();
         self.sync_note_written(&ids[..count]);
@@ -2627,28 +2626,37 @@ impl EngineCore {
     fn delete_batch_locked(&self, doc_ids: &[u64]) -> std::io::Result<usize> {
         self.before_write()?;
         let cur = self.snap.load();
-        // Delete from `private/` before primary: primary stays the commit point, so a
-        // failed delete leaves the document readable (and rollback callers whole). The
-        // stamp still names the pre-delete companion version, and pair verification
-        // requires the companion snapshot to equal it, so readers fail closed on the
-        // companion-only deletion until a reopen rebuilds `private/` from primary.
-        if let Some(priv_eng) = &self.private {
-            priv_eng.load().delete_batch_live(doc_ids)?;
-        }
-        let new_off = match cur.l0.delete_batch(doc_ids) {
-            Ok(off) => off,
-            Err(e) => {
-                if self.private.is_some() {
-                    self.half_published.store(true, Ordering::Release);
-                }
-                return Err(e);
-            }
-        };
+        self.write_private_first(|private| private.delete_batch_live(doc_ids))?;
+        let new_off = cur.l0.delete_batch(doc_ids).inspect_err(|_| self.private_is_ahead())?;
         self.publish_wal_mutation(&cur, new_off, doc_ids);
         self.record_private_sync(cur.generation, new_off);
         self.flush_soon_if_full();
         self.merge_soon_if_dirty_large();
         Ok(doc_ids.len())
+    }
+
+    /// Writes to `private/` before primary, which stays the commit point: when `private/` cannot take a write,
+    /// nothing has changed. Until primary has it too, the stamp names the version of `private/` from before, so
+    /// a search that needs both fails, and after a crash `private/` is built again from primary.
+    fn write_private_first<T>(
+        &self,
+        write: impl FnOnce(&TalonEngine) -> std::io::Result<T>,
+    ) -> std::io::Result<()> {
+        let Some(private) = &self.private else { return Ok(()) };
+        let private = private.load();
+        write(&private).map(drop).inspect_err(|_| {
+            // It can have a part of the write on disk.
+            if private.ensure_writable().is_err() {
+                self.private_is_ahead();
+            }
+        })
+    }
+
+    /// `private/` has a write that primary could not take. Opening the index again repairs that.
+    fn private_is_ahead(&self) {
+        if self.private.is_some() {
+            self.half_published.store(true, Ordering::Release);
+        }
     }
 
     /// Publishes a new set of segments, `built` among them, and `tail` in place of the memtable and WAL when given.
@@ -2877,14 +2885,14 @@ impl EngineCore {
 
         next.push(seg_name, None, new_seg, SegmentTombstones::empty());
         self.before_write()?;
-        self.commit_generation_locked(&cur, next, &mut built, None)?;
-        if let Some(priv_eng) = &self.private {
-            let priv_docs: Vec<DocInput> =
+        self.write_private_first(|private| {
+            let docs: Vec<DocInput> =
                 docs.iter().map(|d| self.mapper.doc_with_private(d)).collect();
-            if let Err(e) = priv_eng.load().ingest_segment_from_docs(&priv_docs, num_threads) {
-                self.half_published.store(true, Ordering::Release);
-                return Err(e);
-            }
+            private.ingest_segment_from_docs(&docs, num_threads)
+        })?;
+        self.commit_generation_locked(&cur, next, &mut built, None)
+            .inspect_err(|_| self.private_is_ahead())?;
+        if self.private.is_some() {
             let after = self.snap.load();
             self.record_private_sync(after.generation, after.wal_offset);
         }
@@ -3197,8 +3205,7 @@ impl EngineCore {
     /// Pins a `(private, primary)` snapshot pair from the same completed write, without
     /// waiting on any writer.
     ///
-    /// Writer publish order is primary first, companion second (`write_batch_locked`,
-    /// `ingest_segment_locked`), with `private_covered_version` advancing only after the
+    /// Writer publish order is companion first, primary second (`write_private_first`), with `private_covered_version` advancing only after the
     /// companion has incorporated the write (`record_private_sync` / `advance_private_sync`).
     /// So the stamp is a seqlock version for the pair: read it, load both snapshots, read it
     /// again. A candidate pair is accepted only if the stamp did not move, it positively
@@ -6204,12 +6211,8 @@ mod tests {
                 } else {
                     doc(1, 1, "newterm")
                 };
-                let companion = writer.private.as_ref().unwrap().load_full();
-                let (target, pause_at) = if via_reader {
-                    (&companion.core, "before the manifest")
-                } else {
-                    (&writer.core, "after the log")
-                };
+                let target = &writer.core;
+                let pause_at = if via_reader { "before the manifest" } else { "after the log" };
                 let (paused, started) = mpsc::channel();
                 let (release, resume) = mpsc::channel::<()>();
                 let resume = std::sync::Mutex::new(resume);
@@ -8028,6 +8031,50 @@ mod tests {
         assert!(comp.completions.iter().any(|c| c == "v2secret"), "{comp:?}");
 
         drop((reader, writer));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Otherwise one that reads the index live goes on finding the private words that the write removed, and
+    /// a transaction of SQLite that is taken back leaves the new document there.
+    #[test]
+    fn a_write_that_the_private_index_cannot_take_changes_nothing() {
+        let dir =
+            std::env::temp_dir().join(format!("talon_private_refuses_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let schema: IndexSchema = serde_json::from_value(serde_json::json!({
+            "fields": { "title": "title", "notes": "private" }
+        }))
+        .unwrap();
+        let writer = TalonEngine::create_empty(&dir, schema).unwrap();
+        let docs = |title: &str, notes: &str| {
+            let doc = serde_json::json!([{ "id": 1, "title": title, "notes": notes }]);
+            writer.mapper().parse_docs(doc.to_string().as_bytes()).unwrap()
+        };
+        writer.upsert_batch_live(docs("before", "oldsecret")).unwrap();
+        let reader = TalonEngine::open_read_only_live(&dir).unwrap();
+        let found = |eng: &TalonEngine, word: &str| {
+            let mut req = parse_query(word, 10);
+            req.include_private = true;
+            eng.search(&req).unwrap().total_hits
+        };
+        let broken = writer.private.as_ref().unwrap().load_full();
+        for is_segment in [false, true] {
+            broken.half_published.store(true, Ordering::Release);
+            let new = docs("after", "newsecret");
+            let result = if is_segment {
+                writer.ingest_segment_from_docs(&new, 1).map(drop)
+            } else {
+                writer.upsert_batch_live(new).map(drop)
+            };
+            assert!(result.is_err());
+            for (word, hits) in [("before", 1), ("oldsecret", 1), ("after", 0), ("newsecret", 0)] {
+                assert_eq!(found(&reader, word), hits, "{word}, segment: {is_segment}");
+            }
+            assert_eq!(writer.get_doc(1).unwrap().unwrap().title, "before");
+            broken.half_published.store(false, Ordering::Release);
+            writer.half_published.store(false, Ordering::Release);
+        }
+        drop((reader, broken, writer));
         let _ = fs::remove_dir_all(&dir);
     }
 
