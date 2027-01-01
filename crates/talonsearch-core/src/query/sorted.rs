@@ -19,6 +19,7 @@ use crate::memtable::{L0Exclude, L0Memtable};
 use crate::own::order::{values_in, Leading, Order, SegmentOrder, SortValue, TableOrder};
 use crate::own::tally::Found;
 use crate::own::{text_value, to_value, Few, OwnSort, SortBy as By};
+use crate::packing::{BitPacker, BitPacker4x};
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -134,7 +135,7 @@ pub(super) fn leading_word(
             {
                 return None;
             }
-            let bp = <bitpacking::BitPacker4x as bitpacking::BitPacker>::new();
+            let bp = BitPacker4x::new();
             let set = column.first_set(descending, |set| {
                 let mut cursor = super::PostingCursor::new(&seg.postings, word);
                 let mut runs = set.iter();
@@ -159,7 +160,7 @@ pub(super) fn leading_word(
         }
     };
     let mut cursor = super::PostingCursor::new(&seg.postings, word);
-    let bp = <bitpacking::BitPacker4x as bitpacking::BitPacker>::new();
+    let bp = BitPacker4x::new();
     let mut docs = RoaringBitmap::new();
     let mut ahead = 0;
     for (block, beats_rest) in blocks {

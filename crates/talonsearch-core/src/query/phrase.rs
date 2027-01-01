@@ -9,8 +9,8 @@ use crate::codec::{bm25f_score_from_qtf, DecodedPosBlock};
 use crate::dict::TermMeta;
 use crate::doc::{FieldMask, FieldWeights, SortBy};
 use crate::memtable::{bm25f_weighted_score, count_field_tfs, find_phrase, has_pair_at_delta};
+use crate::packing::BitPacker4x;
 use crate::segment::{MmapSegment, SegmentTombstones};
-use bitpacking::BitPacker4x;
 use roaring::RoaringBitmap;
 use rustc_hash::FxHashMap;
 

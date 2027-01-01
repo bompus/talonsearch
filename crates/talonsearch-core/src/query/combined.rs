@@ -26,9 +26,9 @@ use crate::memtable::{
     find_phrase_exact_end, has_pair_at_delta, FacetCounter, L0Counts, L0Exclude, L0Hit, L0Memtable,
     L0Part, L0Posting, Page, Wanted,
 };
+use crate::packing::{BitPacker, BitPacker4x};
 use crate::schema::IndexSchema;
 use crate::segment::{MmapSegment, SegmentTombstones};
-use bitpacking::{BitPacker, BitPacker4x};
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use rustc_hash::{FxHashMap, FxHashSet};

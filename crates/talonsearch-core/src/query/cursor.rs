@@ -10,8 +10,8 @@ use crate::codec::{
 use crate::dict::TermMeta;
 use crate::forms::{Numbers, Typed};
 use crate::memtable::L0Hit;
+use crate::packing::{BitPacker, BitPacker4x};
 use crate::segment::MmapSegment;
-use bitpacking::{BitPacker, BitPacker4x};
 use parking_lot::Mutex;
 use std::cell::RefCell;
 use std::cmp::{Ordering, Reverse};

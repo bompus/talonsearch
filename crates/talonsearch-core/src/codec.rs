@@ -4,9 +4,9 @@ use crate::block_zstd::{unpack, Buffer, UnpackDict};
 use crate::checked::Checked;
 use crate::clock::{Ticks, LONG};
 use crate::dict::TermMeta;
+use crate::packing::{BitPacker, BitPacker4x};
 use crate::query::profile::count_position_block;
 use crate::schema::IndexSchema;
-use bitpacking::{BitPacker, BitPacker4x};
 use std::ops::Range;
 
 pub const BLOCK_LEN: usize = BitPacker4x::BLOCK_LEN; // 128

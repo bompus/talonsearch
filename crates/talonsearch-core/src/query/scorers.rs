@@ -18,8 +18,8 @@ use crate::codec::{
 use crate::doc::{FieldMask, FieldWeights, SortBy};
 use crate::forms::{Numbers, Typed};
 use crate::memtable::{best_weighted_proximity_masked, bm25f_weighted_score, count_field_tfs};
+use crate::packing::{BitPacker, BitPacker4x};
 use crate::segment::{MmapSegment, SegmentTombstones};
-use bitpacking::{BitPacker, BitPacker4x};
 use roaring::RoaringBitmap;
 use std::ops::{ControlFlow, Range};
 

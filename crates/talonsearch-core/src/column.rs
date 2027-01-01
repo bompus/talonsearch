@@ -4,7 +4,7 @@
 //! search for the smallest passes over most blocks, and the rest as distances from the least in as few
 //! bits as the largest of them needs. Decimals such as prices become whole numbers first.
 
-use bitpacking::{BitPacker, BitPacker4x};
+use crate::packing::{BitPacker, BitPacker4x};
 use std::io;
 use std::ops::Range;
 

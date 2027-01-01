@@ -1583,7 +1583,7 @@ mod tests {
             if seg1_count == 5_000 {
                 let snap = eng.snap.load();
                 let seg1 = &snap.segments()[1];
-                let bp = <bitpacking::BitPacker4x as bitpacking::BitPacker>::new();
+                let bp = <crate::packing::BitPacker4x as crate::packing::BitPacker>::new();
                 let clock = crate::clock::Clock::new(None, None);
                 let ticks = crate::clock::Ticks::new(&clock);
                 let empty_ts = crate::segment::SegmentTombstones::default();

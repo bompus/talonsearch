@@ -69,12 +69,12 @@ use crate::doc::{
 use crate::keyed::{KeyedMap, KeyedSet, KeyedState};
 use crate::memtable::{bm25f_weighted_score, CanonicalKey, L0Counts, L0Exclude, L0Hit, L0Memtable};
 use crate::own::{After, FieldCounts};
+use crate::packing::{BitPacker, BitPacker4x};
 use crate::schema::IndexSchema;
 use crate::segment::{CachedFilter, MmapSegment, SegmentTombstones};
 use crate::snippet::SnippetOpts;
 use crate::synonyms::{each_once, Places};
 use crate::{invalid_input, HUGE_BATCH_DOCS};
-use bitpacking::{BitPacker, BitPacker4x};
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
 use rustc_hash::FxHashSet;
