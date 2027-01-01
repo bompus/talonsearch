@@ -83,6 +83,13 @@ jobs:
         run: bun bench/check-benchmarked.mjs
       - name: Last-release performance comparison is current
         run: bun scripts/check-last-release.ts "$GITHUB_REF_NAME"
+      - name: Growth of the browser engines since the last release, with the reasons
+        run: |
+          set -euo pipefail
+          last=$(git describe --tags --abbrev=0 --match 'v[0-9]*' "$GITHUB_REF_NAME^" || true)
+          if [ -n "$last" ]; then
+            bun scripts/wasm-size.ts --since "$last"
+          fi
       # The tests run on what the release ships.
       - name: Build Bun's zstd
         run: |
@@ -97,6 +104,7 @@ jobs:
           TALONSEARCH_NATIVE_PROFILE: release
       - run: bun run build:pkg
       - run: bun run build:wasm
+      - run: bun scripts/wasm-size.ts
       - name: Run browser tests across Chromium, Firefox, and WebKit
         run: |
           set -euo pipefail

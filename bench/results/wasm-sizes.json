@@ -1,0 +1,25 @@
+{
+  "engines": {
+    "talonsearch-en.wasm": {
+      "brotli": 545923,
+      "gzip": 701533,
+      "raw": 1701850
+    },
+    "talonsearch.wasm": {
+      "brotli": 636430,
+      "gzip": 832488,
+      "raw": 2104211
+    },
+    "talonsearch-bundle-en.wasm": {
+      "brotli": 598719,
+      "gzip": 767921,
+      "raw": 1840639
+    },
+    "talonsearch-bundle.wasm": {
+      "brotli": 689371,
+      "gzip": 899914,
+      "raw": 2243110
+    }
+  },
+  "grew": []
+}
