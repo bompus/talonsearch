@@ -2929,6 +2929,224 @@ pub(crate) mod tests {
         assert!(copies_checked > 200, "{copies_checked} copies");
     }
 
+    /// Whether the exit status is the parent's forced kill, not the child failing on its own.
+    fn was_forced_kill(status: std::process::ExitStatus) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            status.signal() == Some(libc::SIGKILL)
+        }
+        #[cfg(not(unix))]
+        {
+            status.code() == Some(1)
+        }
+    }
+
+    /// Kills and reaps a spawned child on drop, so no failure path leaves a parked writer.
+    struct PublishChildGuard(Option<std::process::Child>);
+
+    impl PublishChildGuard {
+        fn kill_and_reap(&mut self) -> io::Result<std::process::ExitStatus> {
+            let Some(mut child) = self.0.take() else {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "child already reaped"));
+            };
+            let killed = child.kill();
+            killed.and(child.wait())
+        }
+    }
+
+    impl Drop for PublishChildGuard {
+        fn drop(&mut self) {
+            let _ = self.kill_and_reap();
+        }
+    }
+
+    /// A writer killed *inside* a merge publication loses no synced document and leaves no
+    /// segment the reopened manifest does not name.
+    ///
+    /// The child arms the crate-private `crash_test` publish hook just before `compact`; at the
+    /// `after the manifest` checkpoint it prints `AT_PUBLISH` and parks, so it cannot finish the
+    /// publication before the parent's kill lands. This complements the integration-level
+    /// simulation kill test, whose kill point is at a batch boundary, not inside a publication.
+    #[test]
+    fn a_writer_killed_at_the_manifest_checkpoint_loses_no_synced_document() {
+        use std::io::BufRead;
+        use std::process::{Command, Stdio};
+        use std::sync::mpsc;
+
+        if let Some(dir) = std::env::var_os("TALON_PUBLISH_CHILD_DIR") {
+            let eng = TalonEngine::open_or_create(Path::new(&dir), IndexSchema::default()).unwrap();
+            let armed = Arc::new(AtomicBool::new(false));
+            let fired = Arc::new(AtomicBool::new(false));
+            let hook: Hook = {
+                let (armed, fired) = (Arc::clone(&armed), Arc::clone(&fired));
+                Arc::new(move |_eng, at, _synced| {
+                    if at == "after the manifest"
+                        && armed.load(Ordering::Relaxed)
+                        && !fired.swap(true, Ordering::Relaxed)
+                    {
+                        let stdout = std::io::stdout();
+                        let mut lock = stdout.lock();
+                        writeln!(lock, "AT_PUBLISH {at}").unwrap();
+                        lock.flush().unwrap();
+                        drop(lock);
+                        loop {
+                            std::thread::sleep(Duration::from_secs(3600));
+                        }
+                    }
+                })
+            };
+            *eng.crash_test.lock() = Some(hook);
+            eng.upsert_batch_live((0..10).map(|id| doc(id, 1)).collect()).unwrap();
+            eng.sync_wal().unwrap();
+            eng.flush_l0(1).unwrap();
+            eng.upsert_batch_live((0..6).map(|id| doc(id, 2)).collect()).unwrap();
+            eng.delete_batch_live(&[7]).unwrap();
+            eng.sync_wal().unwrap();
+            eng.flush_l0(1).unwrap();
+            eng.upsert_batch_live(vec![doc(3, 3)]).unwrap();
+            eng.delete_batch_live(&[8]).unwrap();
+            eng.sync_wal().unwrap();
+            // Flush the pending writes first: `compact` flushes before merging, and a checkpoint
+            // taken in that preliminary flush would still name every source segment.
+            eng.flush_l0(1).unwrap();
+            let snap = eng.snap.load();
+            let sources: Vec<String> = snap
+                .manifest_segments
+                .iter()
+                .zip(&snap.segments)
+                .filter(|(_, seg)| seg.meta.doc_count > 0)
+                .map(|(entry, _)| entry.name.clone())
+                .collect();
+            println!("SOURCES {}", sources.join(" "));
+            armed.store(true, Ordering::Relaxed);
+            eng.compact(2).unwrap();
+            // Reached only if the checkpoint never fired; park so the parent times out, kills
+            // this process, and reports the missing checkpoint instead of a false pass.
+            println!("COMPACT_RETURNED_WITHOUT_CHECKPOINT");
+            loop {
+                std::thread::sleep(Duration::from_secs(3600));
+            }
+        }
+
+        let dir = Dir::of("unit", "publish_kill", false);
+        let exe = std::env::current_exe().expect("test binary path");
+        let spawned = Command::new(exe)
+            .args([
+                "--exact",
+                "maintenance::tests::a_writer_killed_at_the_manifest_checkpoint_loses_no_synced_document",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("TALON_PUBLISH_CHILD_DIR", &dir.0)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn child writer");
+        let mut child = PublishChildGuard(Some(spawned));
+        let child_stdout = child.0.as_mut().unwrap().stdout.take().expect("child stdout");
+        let (tx, rx) = mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(child_stdout).lines() {
+                match line {
+                    Ok(line) => {
+                        if tx.send(line).is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        let started = Instant::now();
+        let mut at_publish = false;
+        let mut sources: Vec<String> = Vec::new();
+        while !at_publish {
+            if started.elapsed() >= Duration::from_secs(60) {
+                let _ = child.kill_and_reap();
+                panic!("child never reached the manifest checkpoint in 60s; killed and reaped");
+            }
+            match rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(line) => {
+                    if let Some(list) = line.split("SOURCES ").nth(1) {
+                        sources = list.split_whitespace().map(str::to_owned).collect();
+                    }
+                    if line.contains("AT_PUBLISH ") {
+                        at_publish = true;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    let _ = child.kill_and_reap();
+                    panic!("child stdout closed before the manifest checkpoint");
+                }
+            }
+        }
+        // Prove a merge publication: checkpoint manifest omits recorded sources, dirs still there.
+        assert!(!sources.is_empty(), "child recorded no source segments");
+        let at_kill_raw = fs::read_to_string(dir.0.join("manifest.json")).unwrap();
+        let at_kill: serde_json::Value = serde_json::from_str(&at_kill_raw).unwrap();
+        let named: std::collections::BTreeSet<String> = at_kill["segments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|seg| seg["name"].as_str().unwrap().to_owned())
+            .collect();
+        for src in &sources {
+            assert!(!named.contains(src), "checkpoint manifest still names source {src}");
+            assert!(dir.0.join(src).is_dir(), "source {src} gone before kill");
+        }
+        let kill_status = child.kill_and_reap().expect("kill and reap child writer");
+        assert!(
+            was_forced_kill(kill_status),
+            "child exit is not the parent's kill (it may have failed on its own): {kill_status}"
+        );
+        loop {
+            match rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(line) => assert!(
+                    !line.contains("COMPACT_RETURNED_WITHOUT_CHECKPOINT"),
+                    "child finished without reaching the checkpoint: {line}"
+                ),
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    panic!("timed out draining child output to EOF after kill")
+                }
+            }
+        }
+
+        let eng = TalonEngine::open(&dir.0).unwrap();
+        let want: [Option<u32>; 10] =
+            [Some(2), Some(2), Some(2), Some(3), Some(2), Some(2), Some(1), None, None, Some(1)];
+        for (id, want) in want.iter().enumerate() {
+            assert_eq!(year(&eng, id as u64), *want, "document {id} after kill at checkpoint");
+        }
+        let mut hit_ids: Vec<u64> =
+            eng.search_parsed("q", 100).unwrap().hits.iter().map(|h| h.id).collect();
+        hit_ids.sort_unstable();
+        assert_eq!(hit_ids, [0, 1, 2, 3, 4, 5, 6, 9], "search hits after kill at checkpoint");
+        // The merged-away source segments are reclaimed on open; what remains on disk is
+        // exactly what the manifest names.
+        let on_disk: std::collections::BTreeSet<String> = fs::read_dir(&dir.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| {
+                name.strip_prefix("seg_").is_some_and(|n| n.parse::<u64>().is_ok())
+                    && dir.0.join(name).is_dir()
+            })
+            .collect();
+        assert_eq!(on_disk, named, "on-disk segments after kill at checkpoint");
+        for src in &sources {
+            assert!(!dir.0.join(src).exists(), "merged-away source {src} not reclaimed on reopen");
+        }
+        // The reopened index still accepts writes across the same boundaries.
+        eng.upsert_live(doc(3, 9)).unwrap();
+        eng.flush_l0(1).unwrap();
+        drop(eng);
+        let eng = TalonEngine::open(&dir.0).unwrap();
+        assert_eq!(year(&eng, 3), Some(9), "probe write after reopen");
+    }
+
     fn copy_index(from: &Path, to: &Path) {
         fs::create_dir(to).unwrap();
         for f in fs::read_dir(from).unwrap().map(Result::unwrap) {

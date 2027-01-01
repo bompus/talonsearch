@@ -22,4 +22,5 @@ mod maintenance;
 mod manifest_chain;
 mod require_customer_filter;
 mod shm_health;
+mod simulation;
 mod snippets;
