@@ -43,7 +43,7 @@ fn files(dir: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
 }
 
 /// Opens the index in every way there is, and expects each to refuse it.
-fn is_refused(root: &Path, why: &str) {
+fn is_refused(root: &Path, why: &str, diagnostic: &str) {
     let copy = root.with_extension("frozen");
     let tries = [
         TalonEngine::open(root).map(drop),
@@ -55,6 +55,7 @@ fn is_refused(root: &Path, why: &str) {
     for (n, tried) in tries.into_iter().enumerate() {
         let e = tried.expect_err(&format!("way {n} took {why}"));
         assert_eq!(e.kind(), ErrorKind::InvalidData, "way {n}, {why}: {e}");
+        assert!(e.to_string().contains(diagnostic), "way {n}, {why}: {e}");
     }
     assert!(!copy.exists());
 }
@@ -67,7 +68,9 @@ fn a_manifest_names_only_parts_of_its_own_index() {
     make(&theirs, "mug");
     let before = files(&mine);
     let path = theirs.join("manifest.json");
-    let right: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let mut right: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    // Exercise both filename checks without a stale seal rejecting the edits first.
+    right.as_object_mut().unwrap().remove("hash");
     let absolute = mine.join("seg_2").display().to_string();
     let long = "x".repeat(100_000);
     for name in ["../mine/seg_2", "seg_2/../../mine/seg_2", "..", ".", "", "seg_", &absolute]
@@ -78,14 +81,18 @@ fn a_manifest_names_only_parts_of_its_own_index() {
             let mut wrong = right.clone();
             wrong["segments"][0][key] = name.into();
             fs::write(&path, wrong.to_string()).unwrap();
-            is_refused(&theirs, &format!("{key} {:?}", name.get(..30).unwrap_or(name)));
+            is_refused(
+                &theirs,
+                &format!("{key} {:?}", name.get(..30).unwrap_or(name)),
+                "no part of an index",
+            );
         }
     }
     for name in ["../mine/tomb_4_seg_2.roar", "tomb_4_../seg_2.roar", "seg_2", "tomb__seg_2.roar"] {
         let mut wrong = right.clone();
         wrong["segments"][0]["tombstone_file"] = name.into();
         fs::write(&path, wrong.to_string()).unwrap();
-        is_refused(&theirs, name);
+        is_refused(&theirs, name, "no part of an index");
     }
     assert_eq!(files(&mine), before);
     fs::write(&path, right.to_string()).unwrap();
@@ -107,7 +114,7 @@ mod links {
         fs::remove_dir_all(theirs.join("seg_3")).unwrap();
         for target in [Path::new("../mine/seg_3"), &mine.join("seg_3")] {
             symlink(target, theirs.join("seg_3")).unwrap();
-            is_refused(&theirs, "a link");
+            is_refused(&theirs, "a link", "is a link");
             fs::remove_file(theirs.join("seg_3")).unwrap();
         }
         assert_eq!(files(&mine), before);

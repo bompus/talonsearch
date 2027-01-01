@@ -31,7 +31,7 @@ pub(crate) mod typed;
 pub(crate) use complete::complete;
 pub(crate) use filter::add_live_ids;
 pub use ids::{pack_json, push_number, MatchingIds};
-pub(crate) use pages::PrivateState;
+pub(crate) use pages::PrivateError;
 pub use pages::{HitPages, IndexState};
 pub(crate) use scorers::{ScoreWindow, PLACES_STEPS, WINDOW, WINDOW_LAST, WINDOW_STEPS};
 

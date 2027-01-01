@@ -94,56 +94,119 @@ pub struct DocMapper {
     for_javascript: OnceLock<Arc<Self>>,
 }
 
+const P1: u64 = 0x9E37_79B1_85EB_CA87;
+const P2: u64 = 0xC2B2_AE3D_27D4_EB4F;
+const P3: u64 = 0x1656_67B1_9E37_79F9;
+const P4: u64 = 0x85EB_CA77_C2B2_AE63;
+const P5: u64 = 0x27D4_EB2F_1656_67C5;
+
+const fn round(acc: u64, v: u64) -> u64 {
+    acc.wrapping_add(v.wrapping_mul(P2)).rotate_left(31).wrapping_mul(P1)
+}
+
 /// XXH64 of `data` with seed 0. It is the same everywhere, as checksums and names that are stored have it.
 pub fn xxh64(data: &[u8]) -> u64 {
-    const P1: u64 = 0x9E37_79B1_85EB_CA87;
-    const P2: u64 = 0xC2B2_AE3D_27D4_EB4F;
-    const P3: u64 = 0x1656_67B1_9E37_79F9;
-    const P4: u64 = 0x85EB_CA77_C2B2_AE63;
-    const P5: u64 = 0x27D4_EB2F_1656_67C5;
-    let round =
-        |acc: u64, v: u64| acc.wrapping_add(v.wrapping_mul(P2)).rotate_left(31).wrapping_mul(P1);
-    let (stripes, rest) = data.as_chunks::<32>();
-    let mut h = if data.len() >= 32 {
-        let mut v = [P1.wrapping_add(P2), P2, 0, 0u64.wrapping_sub(P1)];
+    let mut hash = Xxh64::new();
+    let (stripes, rest) = data.as_chunks();
+    hash.stripes(stripes);
+    hash.end(rest)
+}
+
+/// [`xxh64`] of bytes that come in parts, so that they need not be in memory together.
+pub(crate) struct Xxh64 {
+    lanes: [u64; 4],
+    /// The bytes of `lanes`.
+    hashed: u64,
+    /// The first `held` bytes wait for the rest of their stripe.
+    stripe: [u8; 32],
+    held: usize,
+}
+
+impl Xxh64 {
+    pub(crate) const fn new() -> Self {
+        let lanes = [P1.wrapping_add(P2), P2, 0, 0u64.wrapping_sub(P1)];
+        Self { lanes, hashed: 0, stripe: [0; 32], held: 0 }
+    }
+
+    pub(crate) fn finish(self) -> u64 {
+        self.end(&self.stripe[..self.held])
+    }
+
+    fn stripes(&mut self, stripes: &[[u8; 32]]) {
+        let mut lanes = self.lanes;
         for stripe in stripes {
-            for (acc, lane) in v.iter_mut().zip(stripe.as_chunks::<8>().0) {
+            for (acc, lane) in lanes.iter_mut().zip(stripe.as_chunks::<8>().0) {
                 *acc = round(*acc, u64::from_le_bytes(*lane));
             }
         }
-        let mut h = v[0]
-            .rotate_left(1)
-            .wrapping_add(v[1].rotate_left(7))
-            .wrapping_add(v[2].rotate_left(12))
-            .wrapping_add(v[3].rotate_left(18));
-        for acc in v {
-            h = (h ^ round(0, acc)).wrapping_mul(P1).wrapping_add(P4);
+        self.lanes = lanes;
+        self.hashed += stripes.len() as u64 * 32;
+    }
+
+    /// The hash with `rest`, which is less than a stripe, after the stripes so far.
+    fn end(&self, rest: &[u8]) -> u64 {
+        let v = self.lanes;
+        let mut h = if self.hashed > 0 {
+            let mut h = v[0]
+                .rotate_left(1)
+                .wrapping_add(v[1].rotate_left(7))
+                .wrapping_add(v[2].rotate_left(12))
+                .wrapping_add(v[3].rotate_left(18));
+            for acc in v {
+                h = (h ^ round(0, acc)).wrapping_mul(P1).wrapping_add(P4);
+            }
+            h
+        } else {
+            P5
+        };
+        h = h.wrapping_add(self.hashed + rest.len() as u64);
+        let (words, mut tail) = rest.as_chunks::<8>();
+        for w in words {
+            h = (h ^ round(0, u64::from_le_bytes(*w)))
+                .rotate_left(27)
+                .wrapping_mul(P1)
+                .wrapping_add(P4);
         }
-        h
-    } else {
-        P5
-    };
-    h = h.wrapping_add(data.len() as u64);
-    let (words, mut tail) = rest.as_chunks::<8>();
-    for w in words {
-        h = (h ^ round(0, u64::from_le_bytes(*w)))
-            .rotate_left(27)
-            .wrapping_mul(P1)
-            .wrapping_add(P4);
+        if let Some((w, more)) = tail.split_first_chunk::<4>() {
+            h = (h ^ u64::from(u32::from_le_bytes(*w)).wrapping_mul(P1))
+                .rotate_left(23)
+                .wrapping_mul(P2)
+                .wrapping_add(P3);
+            tail = more;
+        }
+        for &b in tail {
+            h = (h ^ u64::from(b).wrapping_mul(P5)).rotate_left(11).wrapping_mul(P1);
+        }
+        h = (h ^ (h >> 33)).wrapping_mul(P2);
+        h = (h ^ (h >> 29)).wrapping_mul(P3);
+        h ^ (h >> 32)
     }
-    if let Some((w, more)) = tail.split_first_chunk::<4>() {
-        h = (h ^ u64::from(u32::from_le_bytes(*w)).wrapping_mul(P1))
-            .rotate_left(23)
-            .wrapping_mul(P2)
-            .wrapping_add(P3);
-        tail = more;
+}
+
+impl std::io::Write for Xxh64 {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        let mut rest = data;
+        if self.held > 0 {
+            let (now, later) = rest.split_at(rest.len().min(32 - self.held));
+            self.stripe[self.held..][..now.len()].copy_from_slice(now);
+            self.held += now.len();
+            if self.held < 32 {
+                return Ok(data.len());
+            }
+            let stripe = self.stripe;
+            self.stripes(&[stripe]);
+            rest = later;
+        }
+        let (stripes, rest) = rest.as_chunks();
+        self.stripes(stripes);
+        self.stripe[..rest.len()].copy_from_slice(rest);
+        self.held = rest.len();
+        Ok(data.len())
     }
-    for &b in tail {
-        h = (h ^ u64::from(b).wrapping_mul(P5)).rotate_left(11).wrapping_mul(P1);
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
     }
-    h = (h ^ (h >> 33)).wrapping_mul(P2);
-    h = (h ^ (h >> 29)).wrapping_mul(P3);
-    h ^ (h >> 32)
 }
 
 pub(crate) const fn kind_of(v: &Value) -> &'static str {
@@ -2101,6 +2164,21 @@ impl Serialize for Mapped<SearchResponse> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hash_is_the_same_however_its_bytes_come() {
+        use std::io::Write as _;
+        let data: Vec<u8> = (0..200u32).map(|n| (n * 37 % 251) as u8).collect();
+        for len in 0..=data.len() {
+            for part in [1, 7, 31, 32, 33, 64, 200] {
+                let mut hash = Xxh64::new();
+                for bytes in data[..len].chunks(part) {
+                    hash.write_all(bytes).unwrap();
+                }
+                assert_eq!(hash.finish(), xxh64(&data[..len]), "{len} bytes in parts of {part}");
+            }
+        }
+    }
 
     #[test]
     fn wide_documents_refuse_duplicates_and_report_unknown_names_first() {

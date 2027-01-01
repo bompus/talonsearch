@@ -53,12 +53,22 @@ pub struct HitPages {
     rest: Rest,
 }
 
-/// State of the companion full-view index captured by [`IndexState`].
+/// A failed companion capture affects only requests that need the private view.
 #[derive(Clone)]
-pub(crate) enum PrivateState {
-    None,
-    Ready(Arc<EngineSnapshot>, IndexSchema),
-    Unavailable(&'static str),
+pub(crate) enum PrivateError {
+    Damaged(crate::checked::Damaged),
+    HalfPublished,
+}
+
+impl PrivateError {
+    pub(crate) fn error(&self) -> io::Error {
+        match self {
+            Self::Damaged(why) => why.clone().into(),
+            Self::HalfPublished => io::Error::other(
+                "private index is out of sync after a failed write; reopen the index to rebuild it",
+            ),
+        }
+    }
 }
 
 /// One state of an index, for searches that belong together. As [`HitPages`], it keeps this state in memory and
@@ -66,7 +76,7 @@ pub(crate) enum PrivateState {
 #[derive(Clone)]
 pub struct IndexState {
     pub(crate) primary: Arc<EngineSnapshot>,
-    pub(crate) private: PrivateState,
+    pub(crate) private: Result<Option<(Arc<EngineSnapshot>, IndexSchema)>, PrivateError>,
 }
 
 impl fmt::Debug for IndexState {
@@ -161,12 +171,10 @@ impl HitPages {
         }
         schema.check_customer_filter(&req.filter)?;
         let (snap, hydrate, mut priv_schema) = match state.private {
-            PrivateState::Ready(ps, pschema) if req.include_private => {
+            Ok(Some((ps, pschema))) if req.include_private => {
                 (ps, Some(state.primary), Some(pschema))
             }
-            PrivateState::Unavailable(msg) if req.include_private => {
-                return Err(io::Error::other(msg));
-            }
+            Err(why) if req.include_private => return Err(why.error()),
             _ => (state.primary, None, None),
         };
         if limit == Some(0) {
@@ -263,12 +271,10 @@ impl HitPages {
         }
         schema.check_customer_filter(&req.filter)?;
         let (snap, hydrate, mut priv_schema) = match state.private {
-            PrivateState::Ready(ps, pschema) if req.include_private => {
+            Ok(Some((ps, pschema))) if req.include_private => {
                 (ps, Some(state.primary), Some(pschema))
             }
-            PrivateState::Unavailable(msg) if req.include_private => {
-                return Err(io::Error::other(msg));
-            }
+            Err(why) if req.include_private => return Err(why.error()),
             _ => (state.primary, None, None),
         };
         let clock = req.clock();

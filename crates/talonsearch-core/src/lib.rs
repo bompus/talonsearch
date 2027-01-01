@@ -318,23 +318,24 @@ impl EngineManifest {
     /// the raw bytes, so reformatting `manifest.json` does not break it. XXH64 is a corruption
     /// check, not a signature: anyone can recompute it, so it evidences accidental damage and
     /// edits that do not reseal, and no more. Never 0, so 0 always means "no hash was written".
-    fn sealed_hash(&self) -> std::io::Result<u64> {
+    fn sealed_hash(&mut self) -> std::io::Result<u64> {
         #[cfg(test)]
         SEALED_HASH_CALLS.with(|calls| calls.set(calls.get() + 1));
-        let mut unsealed = self.clone();
-        unsealed.hash = 0;
-        let bytes = serde_json::to_vec_pretty(&unsealed).map_err(std::io::Error::other)?;
-        let mut preimage = Vec::with_capacity(MANIFEST_HASH_DOMAIN.len() + bytes.len());
-        preimage.extend_from_slice(MANIFEST_HASH_DOMAIN);
-        preimage.extend_from_slice(&bytes);
-        Ok(crate::mapping::xxh64(&preimage).max(1))
+        let mut sum = crate::mapping::Xxh64::new();
+        sum.write_all(MANIFEST_HASH_DOMAIN)?;
+        // A name from someone else's folder can have any length, so nothing here is copied.
+        let hash = std::mem::take(&mut self.hash);
+        let written = serde_json::to_writer_pretty(&mut sum, self);
+        self.hash = hash;
+        written?;
+        Ok(sum.finish().max(1))
     }
 
     /// Reads what `manifest.json` of the index in `root_dir` has. Every name in it is one that an index gives
     /// a file of its own, and no segment is a link, so what it names is in this folder and may be deleted.
     fn read(root_dir: &Path, raw: &[u8]) -> std::io::Result<Self> {
         let wrong = |e: String| std::io::Error::new(ErrorKind::InvalidData, e);
-        let manifest: Self = serde_json::from_slice(raw).map_err(|e| wrong(e.to_string()))?;
+        let mut manifest: Self = serde_json::from_slice(raw).map_err(|e| wrong(e.to_string()))?;
         // Verify the seal before any structural validation: a damaged manifest whose
         // edited bytes also fail name checks must surface as typed damage, not as a
         // plain InvalidData that refresh paths treat as retryable.
@@ -1858,7 +1859,6 @@ impl EngineCore {
     ) -> std::io::Result<()> {
         let mut sealed = manifest.clone();
         sealed.prev_hash = prev_hash;
-        sealed.hash = 0;
         sealed.hash = sealed.sealed_hash()?;
         let bytes = serde_json::to_vec_pretty(&sealed).map_err(std::io::Error::other)?;
         write_atomic_durable(root_dir, "manifest.json", &bytes)
@@ -3255,31 +3255,13 @@ impl EngineCore {
         &self,
     ) -> std::io::Result<impl Fn(&SearchRequest) -> std::io::Result<SearchResponse> + Sync + '_>
     {
-        // Snapshot `private/` before primary so upserted docs are always present in primary.
-        // If `private/` is half-published, keep public queries working and fail closed on
-        // `include_private: true` queries.
-        let priv_snap = whole(|| {
-            let priv_snap = match self.private_engine() {
-                Ok(Some(priv_eng)) => {
-                    priv_eng.maybe_refresh_reader()?;
-                    Ok(Some((priv_eng.snap.load_full(), priv_eng.schema.clone())))
-                }
-                Ok(None) => Ok(None),
-                Err(_) if self.half_published.load(Ordering::Acquire) => Err(
-                    "private index is out of sync after a failed write; reopen the index to rebuild it",
-                ),
-                Err(e) => return Err(e),
-            };
-            self.maybe_refresh_reader()?;
-            Ok(priv_snap)
-        })?;
-        let s = self.snap.load_full();
+        let IndexState { primary: s, private } = self.state()?;
         let keys = self.mapper.has_string_ids();
         Ok(move |req: &SearchRequest| {
             self.schema.check_customer_filter(&req.filter)?;
             whole(|| {
                 if req.include_private {
-                    let priv_opt = priv_snap.as_ref().map_err(|&msg| std::io::Error::other(msg))?;
+                    let priv_opt = private.as_ref().map_err(query::PrivateError::error)?;
                     if let Some((ref ps, ref pschema)) = priv_opt {
                         let mut resp = if req.include_docs {
                             let allow_first = req.clock().used_bytes() == 0;
@@ -3430,24 +3412,23 @@ impl EngineCore {
 
     /// The index as it is now.
     pub fn state(&self) -> std::io::Result<IndexState> {
-        // Snapshot `private/` before primary so upserted docs are always present in primary.
-        // If `private/` is half-published, keep public queries working and fail closed only
-        // when a caller requests `include_private: true`.
-        let private = match self.private_engine() {
-            Ok(Some(priv_eng)) => {
-                whole(|| priv_eng.maybe_refresh_reader())?;
-                crate::query::PrivateState::Ready(
-                    priv_eng.snap.load_full(),
-                    priv_eng.schema.clone(),
-                )
+        // Capture the companion before the primary so upserted documents are present
+        // in the primary. A batch can still serve its public queries without the companion.
+        let private = match whole(|| {
+            let Some(engine) = self.private_engine()? else { return Ok(None) };
+            engine.maybe_refresh_reader()?;
+            Ok(Some((engine.snap.load_full(), engine.schema.clone())))
+        }) {
+            Ok(view) => Ok(view),
+            Err(e) => {
+                if let Some(why) = checked::known(&e) {
+                    Err(query::PrivateError::Damaged(why))
+                } else if self.half_published.load(Ordering::Acquire) {
+                    Err(query::PrivateError::HalfPublished)
+                } else {
+                    return Err(e);
+                }
             }
-            Ok(None) => crate::query::PrivateState::None,
-            Err(_) if self.half_published.load(Ordering::Acquire) => {
-                crate::query::PrivateState::Unavailable(
-                    "private index is out of sync after a failed write; reopen the index to rebuild it",
-                )
-            }
-            Err(e) => return Err(e),
         };
         whole(|| self.maybe_refresh_reader())?;
         Ok(IndexState { primary: self.snap.load_full(), private })
@@ -3566,9 +3547,11 @@ mod tests {
             prev_hash: 12_345_678_901_234_567_890,
             hash: 0,
         };
+        let unsealed = serde_json::to_vec_pretty(&manifest).unwrap();
         manifest.hash = manifest.sealed_hash().unwrap();
+        assert_eq!(manifest.hash, mapping::xxh64(&[MANIFEST_HASH_DOMAIN, &unsealed].concat()));
         let bytes = serde_json::to_vec_pretty(&manifest).unwrap();
-        let read_back = EngineManifest::read(Path::new("roundtrip"), &bytes).unwrap();
+        let mut read_back = EngineManifest::read(Path::new("roundtrip"), &bytes).unwrap();
         assert_eq!(read_back.generation, manifest.generation);
         assert_eq!(read_back.next_seg_id, manifest.next_seg_id);
         assert_eq!(read_back.prev_hash, manifest.prev_hash);
@@ -7528,6 +7511,14 @@ mod tests {
             };
             let error = reader.search(&req).unwrap_err();
             assert!(is_damaged(&error), "damaged rebuilt companion must propagate: {error}");
+            let public = parse_query("two", 10);
+            {
+                let batch = reader.search_now().unwrap();
+                assert_eq!(batch(&public).unwrap().hits[0].id, 2);
+                assert!(is_damaged(&batch(&req).unwrap_err()));
+            }
+            assert_eq!(reader.first_hits(public, None).unwrap().0[0].id, 2);
+            assert!(is_damaged(&reader.first_hits(req, None).err().unwrap()));
             drop((reader, writer));
             let _ = fs::remove_dir_all(&dir);
             return;

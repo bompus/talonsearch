@@ -168,7 +168,7 @@ fn remedy(file: &str) -> &'static str {
     }
 }
 
-fn known(e: &io::Error) -> Option<Damaged> {
+pub(crate) fn known(e: &io::Error) -> Option<Damaged> {
     e.get_ref()?.downcast_ref::<Damaged>().cloned()
 }
 
