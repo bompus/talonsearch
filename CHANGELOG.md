@@ -36,7 +36,7 @@ What changed for users between releases of TalonSearch.
 
 ### Fixed
 
-- A backup that cannot read the lock of an index, when that decides whether its newest documents are saved, now fails and says so. It could leave them out before.
+- A backup, an export, or a program that opens an index only to read it now fails and says so when it cannot read the lock of the index, and that decides whether the newest documents are saved. It could leave them out before.
 - **Document 0 right after the greatest ID:** when document `18446744073709551615` was directly followed by document `0` in one segment, both were saved under wrong IDs (0 and 1). A request for document 0 then returned the other document, also when that belonged to another customer. New segments keep both IDs. If an index has both of these IDs, build it again from its source, because an upgrade or a copy keeps the wrong ones.
 - On Windows, a backup now waits up to 10 seconds for a file that another program, such as a virus scanner, has open for a moment, where it stopped with an error before.
 - In `--read-only-live` mode, `/indexes` and `/health` now find new indexes even when the data directory's timestamp stays the same.

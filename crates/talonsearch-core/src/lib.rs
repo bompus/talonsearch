@@ -1667,7 +1667,11 @@ impl EngineCore {
             base_ts.into_iter().map(SegmentTombstones::from_bitmap).collect();
         let init_meta = aggregate_meta(&segments, &init_ts);
 
-        let wal_upto = Self::wal_end(root_dir, generation, access);
+        let wal_upto = match (Self::wal_end(root_dir, generation, access), access) {
+            // What a reader sees published while it is open was not undone by a power loss.
+            (Err(_), Access::Read(_, offset)) if prev.is_some() => offset,
+            (end, _) => end?,
+        };
         #[cfg(test)]
         if matches!(access, Access::Read(..)) {
             maintenance::tests::before_reading_wal();
@@ -1696,17 +1700,18 @@ impl EngineCore {
         })
     }
 
-    /// How far to read the WAL that goes with the manifest of `generation`.
-    fn wal_end(root_dir: &Path, generation: u64, access: Access) -> u64 {
-        match access {
+    /// How far to read the WAL that goes with the manifest of `generation`. Fails when it goes on past
+    /// what was published, and nothing tells whether a writer could still take that back.
+    fn wal_end(root_dir: &Path, generation: u64, access: Access) -> std::io::Result<u64> {
+        Ok(match access {
             // Bytes past the published offset can belong to a write that is about to fail.
             Access::Read(g, offset)
-                if g == generation && !Self::has_more_than(root_dir, offset) =>
+                if g == generation && !Self::has_more_than(root_dir, offset)? =>
             {
                 offset
             }
             _ => u64::MAX,
-        }
+        })
     }
 
     /// Loads a snapshot for a live reader, or `None` when the writer replaced the segments
@@ -1787,9 +1792,34 @@ impl EngineCore {
 
     /// Whether the WAL goes on past the published `offset` with no writer that could still take
     /// those bytes back. A power loss can undo the last published offsets, but not synced writes.
-    fn has_more_than(root_dir: &Path, offset: u64) -> bool {
-        fs::metadata(root_dir.join("l0.wal")).is_ok_and(|m| m.len() > offset)
-            && File::open(root_dir.join("writer.lock")).is_ok_and(|f| f.try_lock_shared().is_ok())
+    fn has_more_than(root_dir: &Path, offset: u64) -> std::io::Result<bool> {
+        let longer = match fs::metadata(root_dir.join("l0.wal")) {
+            Ok(m) => m.len() > offset,
+            Err(e) if e.kind() == ErrorKind::NotFound => false,
+            Err(e) => return Err(e),
+        };
+        Ok(longer && !Self::has_writer(root_dir)?)
+    }
+
+    /// Fails when that cannot be told.
+    fn has_writer(root_dir: &Path) -> std::io::Result<bool> {
+        let path = root_dir.join("writer.lock");
+        let locked = own_file::open_read_regular(&path).and_then(|f| match f.try_lock_shared() {
+            Ok(()) => Ok(false),
+            Err(fs::TryLockError::WouldBlock) => Ok(true),
+            Err(fs::TryLockError::Error(e)) => Err(e),
+        });
+        match locked {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => {
+                let why = format!(
+                    "cannot tell whether a program is writing to the index, so its newest documents could be missing: '{}': {e}",
+                    path.display()
+                );
+                Err(std::io::Error::new(own_file::kind_of(&e), why))
+            }
+            locked => locked,
+        }
     }
 
     fn acquire_writer_lock(root_dir: &Path) -> std::io::Result<File> {

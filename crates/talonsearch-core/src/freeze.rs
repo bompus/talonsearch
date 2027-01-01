@@ -144,28 +144,6 @@ fn published(root: &Path) -> io::Result<Option<(u64, u64)>> {
     }
 }
 
-/// Fails when that cannot be told.
-fn has_writer(root: &Path) -> io::Result<bool> {
-    let path = root.join("writer.lock");
-    let locked =
-        crate::own_file::open_read_regular(&path).and_then(|f| match f.try_lock_shared() {
-            Ok(()) => Ok(false),
-            Err(fs::TryLockError::WouldBlock) => Ok(true),
-            Err(fs::TryLockError::Error(e)) => Err(e),
-        });
-    match locked {
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
-        Err(e) => {
-            let why = format!(
-                "cannot tell whether a program is writing to the index, so a copy could miss its newest documents: '{}': {e}",
-                path.display()
-            );
-            Err(io::Error::new(crate::own_file::kind_of(&e), why))
-        }
-        locked => locked,
-    }
-}
-
 /// The manifest, when it was written, and which file it is.
 fn read_manifest(root: &Path) -> io::Result<(SystemTime, u64, Vec<u8>)> {
     let path = root.join("manifest.json");
@@ -234,14 +212,9 @@ fn try_freeze(root: &Path, to: &Path, refusals: &mut Refusals) -> io::Result<Opt
     // writer stands between a new manifest and publishing it, as long as neither changes meanwhile.
     let length = match before {
         Some((generation, length)) if generation == manifest.generation => {
-            let has_more = match fs::metadata(root.join("l0.wal")) {
-                Ok(m) => m.len() > length,
-                Err(e) if e.kind() == ErrorKind::NotFound => false,
-                Err(e) => return Err(e),
-            };
-            (!has_more || has_writer(root)?).then_some(length)
+            (!EngineCore::has_more_than(root, length)?).then_some(length)
         }
-        None if has_writer(root)? => return Ok(None),
+        None if EngineCore::has_writer(root)? => return Ok(None),
         _ => None,
     };
     let mut log = Vec::new();
@@ -321,7 +294,7 @@ fn try_freeze(root: &Path, to: &Path, refusals: &mut Refusals) -> io::Result<Opt
         {
             return Ok(None);
         }
-    } else if has_private && has_writer(root)? {
+    } else if has_private && EngineCore::has_writer(root)? {
         // Writer is mid-rebuild of `private/`; retry once it finishes.
         return Ok(None);
     }
@@ -462,11 +435,30 @@ mod tests {
         fs::rename(&lock, &aside).unwrap();
         fs::create_dir(&lock).unwrap();
         let error = freeze(&root, &to).unwrap_err().to_string();
-        assert!(error.contains("could miss its newest documents"), "{error}");
+        assert!(error.contains("its newest documents could be missing"), "{error}");
         assert!(!to.exists());
+        for read in [
+            TalonEngine::open_read_only_live(&root).map(drop),
+            crate::StoredDocs::open(&root).map(drop),
+        ] {
+            let error = read.unwrap_err().to_string();
+            assert!(error.contains("its newest documents could be missing"), "{error}");
+        }
         fs::remove_dir(&lock).unwrap();
         fs::rename(&aside, &lock).unwrap();
         assert_eq!(freeze(&root, &to).unwrap().documents, 2);
+        let reader = TalonEngine::open_read_only_live(&root).unwrap();
+        assert!(reader.get_doc(2).unwrap().is_some());
+        // An open reader goes on with what it sees published, also when the log is longer.
+        let eng = TalonEngine::open(&root).unwrap();
+        eng.flush_l0(1).unwrap();
+        eng.upsert_batch_live(vec![doc(3, 1)]).unwrap();
+        fs::rename(&lock, &aside).unwrap();
+        fs::create_dir(&lock).unwrap();
+        let mut log = fs::File::options().append(true).open(root.join("l0.wal")).unwrap();
+        io::Write::write_all(&mut log, b"not yet published").unwrap();
+        assert!(reader.get_doc(3).unwrap().is_some());
+        drop((reader, eng, log));
         fs::remove_dir_all(&dir).unwrap();
     }
 

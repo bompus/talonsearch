@@ -207,7 +207,7 @@ impl StoredDocs {
         let end = if is_locked {
             u64::MAX
         } else {
-            EngineCore::wal_end(root_dir, manifest.generation, access)
+            EngineCore::wal_end(root_dir, manifest.generation, access)?
         };
         let raw = read_wal(&root_dir.join("l0.wal"), 0, end)?;
         let sure = access.published(manifest.generation);
