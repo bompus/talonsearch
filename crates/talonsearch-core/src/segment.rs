@@ -1202,7 +1202,7 @@ impl DocIdWriter {
                 if id <= prev {
                     self.monotonic = false;
                 }
-                if id != prev.wrapping_add(1) {
+                if prev.checked_add(1) != Some(id) {
                     self.consecutive = false;
                 }
             }
@@ -5368,6 +5368,42 @@ mod tests {
         assert_eq!(ranked, sorted);
         ranked.dedup();
         assert_eq!(ranked.len(), sorted.len());
+    }
+
+    #[test]
+    fn the_greatest_id_followed_by_zero_keeps_both_ids() {
+        let dir = std::env::temp_dir().join(format!("talon-last-id-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let schema: IndexSchema = serde_json::from_value(serde_json::json!({
+            "fields": { "title": "title", "shop": "customer" }
+        }))
+        .unwrap();
+        let ids = [u64::MAX, 0];
+        let engine = crate::TalonEngine::create_empty(&dir, schema).unwrap();
+        let docs = br#"[
+            {"id":18446744073709551615,"title":"mug of the last","shop":1},
+            {"id":0,"title":"mug of the first","shop":2}
+        ]"#;
+        engine.ingest_segment_from_docs(&engine.mapper().parse_docs(docs).unwrap(), 1).unwrap();
+        drop(engine);
+
+        let engine = crate::TalonEngine::open(&dir).unwrap();
+        let titles: Vec<_> = engine
+            .get_docs(&ids)
+            .unwrap()
+            .into_iter()
+            .map(|doc| doc.map(|doc| doc.title))
+            .collect();
+        assert_eq!(titles, [Some("mug of the last".into()), Some("mug of the first".into())]);
+        assert!(engine.get_doc(1).unwrap().is_none());
+        for (shop, id) in [(1, ids[0]), (2, ids[1])] {
+            let mut request = crate::parser::parse_query("mug", 10);
+            request.filter.tenant_id = Some(shop);
+            let hits = engine.search(&request).unwrap().hits;
+            assert_eq!(hits.iter().map(|hit| hit.id).collect::<Vec<_>>(), [id]);
+        }
+        drop(engine);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
