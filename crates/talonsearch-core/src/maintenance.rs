@@ -496,6 +496,7 @@ impl EngineCore {
             generation: s.generation,
             wal_offset: s.wal_offset,
             wal_damaged: s.wal_damaged,
+            wal_unpublished: s.wal_unpublished,
             manifest_segments: s.manifest_segments.clone(),
             segments: s.segments.clone(),
             tombstones: s.tombstones.clone(),
@@ -1086,6 +1087,15 @@ pub(crate) mod tests {
         left == Some(0)
     }
 
+    /// Fails this thread's `after`-th next sync (0 = the next one).
+    pub(crate) fn fail_sync_after(after: u32) {
+        SYNCS_LEFT.set(Some(after));
+    }
+
+    pub(crate) fn clear_sync_failures() {
+        SYNCS_LEFT.set(None);
+    }
+
     thread_local! {
         /// Writes on this thread until one fails, or `None`. Making room before one counts too.
         static WRITES_LEFT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
@@ -1099,6 +1109,15 @@ pub(crate) mod tests {
             return Err(io::Error::from_raw_os_error(28));
         }
         Ok(())
+    }
+
+    /// Fails this thread's `after`-th next write (0 = the next one).
+    pub(crate) fn fail_write_after(after: u32) {
+        WRITES_LEFT.set(Some(after));
+    }
+
+    pub(crate) fn clear_write_failures() {
+        WRITES_LEFT.set(None);
     }
 
     thread_local! {

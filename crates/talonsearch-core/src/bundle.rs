@@ -759,6 +759,7 @@ impl TalonEngine {
             generation: 1,
             wal_offset,
             wal_damaged: false,
+            wal_unpublished: false,
             manifest_segments: Vec::new(),
             segments,
             tombstones,
@@ -785,6 +786,7 @@ impl TalonEngine {
             writes_from: Mutex::new(None),
             private: None,
             private_synced: Mutex::new(None),
+            private_sync_pending: Mutex::new(None),
             pinned_private_pair: Mutex::new(None),
             #[cfg(test)]
             crash_test: Mutex::new(None),

@@ -367,6 +367,11 @@ struct EngineSnapshot {
     /// `true` when a live reader could not replay the full published WAL prefix `0..wal_offset`
     /// (for example because the published WAL tail was truncated or corrupted on disk).
     wal_damaged: bool,
+    /// `true` when a live reader loaded content past the `(generation, wal_offset)` its
+    /// `state.shm` had published (a writer that appended the WAL, or replaced the manifest,
+    /// but had not published yet). The labels stay the published ones, so pair verification
+    /// must refuse this snapshot: its content is not what the labels claim.
+    wal_unpublished: bool,
     manifest_segments: Vec<ManifestSegment>,
     /// Ordered oldest -> newest immutable L1 segments.
     segments: Vec<Arc<MmapSegment>>,
@@ -683,6 +688,9 @@ pub struct IndexSizes {
     pub segments: usize,
 }
 
+/// A pending maintenance advance of the private stamp: `(before, after)` primary versions.
+type PrivateSyncPending = Option<((u64, u64), (u64, u64))>;
+
 /// Everything an open index does. Reached through [`TalonEngine`].
 pub struct EngineCore {
     root_dir: PathBuf,
@@ -712,6 +720,10 @@ pub struct EngineCore {
     /// Last primary `(generation, wal_offset)` confirmed committed into `private/`. Serializes
     /// updates to `private/primary.sync` so `sync_wal` and maintenance never stamp ahead of it.
     private_synced: Mutex<Option<(u64, u64)>>,
+    /// A content-preserving maintenance advance whose companion sync failed transiently:
+    /// `(before, after)` to finish confirming once a later sync succeeds, instead of
+    /// leaving hydrated searches retrying for good.
+    private_sync_pending: Mutex<PrivateSyncPending>,
     /// A live reader can keep its verified pair if its original directory is replaced
     /// and neither mapped index has advanced. Attached searches never use this cache.
     pinned_private_pair: Mutex<Option<(Arc<EngineSnapshot>, Arc<EngineSnapshot>)>>,
@@ -1004,6 +1016,7 @@ impl TalonEngine {
             generation: 1,
             wal_offset,
             wal_damaged: false,
+            wal_unpublished: false,
             manifest_segments: Vec::new(),
             segments: Vec::new(),
             tombstones: Vec::new(),
@@ -1033,6 +1046,7 @@ impl TalonEngine {
             writes_from: Mutex::new(None),
             private,
             private_synced: Mutex::new(None),
+            private_sync_pending: Mutex::new(None),
             pinned_private_pair: Mutex::new(None),
             #[cfg(test)]
             crash_test: Mutex::new(None),
@@ -1333,6 +1347,7 @@ impl TalonEngine {
             writes_from: Mutex::new(None),
             private,
             private_synced: Mutex::new(private_synced),
+            private_sync_pending: Mutex::new(None),
             pinned_private_pair: Mutex::new(None),
             #[cfg(test)]
             crash_test: Mutex::new(None),
@@ -1417,6 +1432,15 @@ impl EngineSnapshot {
     }
 }
 
+/// The covered stamp read for one pair-pinning attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Covered {
+    /// The stamp itself (`None` when no completed pair was ever recorded).
+    Stamp(Option<(u64, u64)>),
+    /// The in-memory stamp lock is held by a concurrent sync; unverified this attempt.
+    Contended,
+}
+
 impl EngineCore {
     fn load_manifest_segments(
         root_dir: &Path,
@@ -1480,6 +1504,7 @@ impl EngineCore {
             generation,
             wal_offset,
             wal_damaged: false,
+            wal_unpublished: false,
             manifest_segments,
             segments,
             tombstones,
@@ -1520,7 +1545,10 @@ impl EngineCore {
         })?;
         Ok(loaded.map(|((generation, wal_offset), s)| {
             let wal_damaged = s.generation == generation && s.wal_offset < wal_offset;
-            EngineSnapshot { generation, wal_offset, wal_damaged, ..s }
+            // Retain whether the loaded content matches the published labels: replaying
+            // past the published offset (or a newer manifest) keeps the old labels here.
+            let wal_unpublished = (s.generation, s.wal_offset) != (generation, wal_offset);
+            EngineSnapshot { generation, wal_offset, wal_damaged, wal_unpublished, ..s }
         }))
     }
 
@@ -1676,6 +1704,9 @@ impl EngineCore {
                     }
                 }
             }
+            // The companion synced above, so a maintenance advance that failed on a
+            // transient companion sync error can now be confirmed.
+            self.finish_pending_private_sync();
         }
         Ok(())
     }
@@ -1684,9 +1715,32 @@ impl EngineCore {
         if self.private.is_some() {
             let mut synced = self.private_synced.lock();
             *synced = Some((generation, wal_offset));
+            drop(synced);
+            // A completed document write supersedes any pending maintenance advance.
+            *self.private_sync_pending.lock() = None;
             if !self.root_dir.as_os_str().is_empty() {
                 let _ = write_private_sync(&self.root_dir.join("private"), generation, wal_offset);
             }
+        }
+    }
+
+    /// Finishes a pending maintenance advance after the companion synced successfully:
+    /// the content did not change across it, so confirming `after` still stamps nothing
+    /// the companion lacks. A pending entry whose `before` no longer matches is stale
+    /// (another advance or write moved the stamp past it) and is dropped.
+    fn finish_pending_private_sync(&self) {
+        let pending = self.private_sync_pending.lock().take();
+        let Some((before, after)) = pending else {
+            return;
+        };
+        let mut synced = self.private_synced.lock();
+        if *synced != Some(before) {
+            return;
+        }
+        *synced = Some(after);
+        drop(synced);
+        if !self.root_dir.as_os_str().is_empty() {
+            let _ = write_private_sync(&self.root_dir.join("private"), after.0, after.1);
         }
     }
 
@@ -1701,11 +1755,16 @@ impl EngineCore {
             return;
         }
         if priv_eng.load().sync_wal().is_err() {
+            // Transient: remember the advance so the next successful sync finishes it
+            // instead of leaving the stamp behind the published generation for good.
+            *self.private_sync_pending.lock() = Some((before, after));
             return;
         }
         let mut synced = self.private_synced.lock();
         if *synced == Some(before) {
             *synced = Some(after);
+            drop(synced);
+            *self.private_sync_pending.lock() = None;
             if !self.root_dir.as_os_str().is_empty() {
                 let _ = write_private_sync(&self.root_dir.join("private"), after.0, after.1);
             }
@@ -2049,6 +2108,7 @@ impl EngineCore {
                 generation: cur.generation,
                 wal_offset: new_off,
                 wal_damaged: false,
+                wal_unpublished: false,
                 manifest_segments: Vec::new(),
                 segments: Vec::new(),
                 tombstones: Vec::new(),
@@ -2081,6 +2141,7 @@ impl EngineCore {
             generation: cur.generation,
             wal_offset: new_off,
             wal_damaged: false,
+            wal_unpublished: false,
             manifest_segments: cur.manifest_segments.clone(),
             segments: cur.segments.clone(),
             tombstones: next_ts,
@@ -2211,21 +2272,18 @@ impl EngineCore {
     fn delete_batch_locked(&self, doc_ids: &[u64]) -> std::io::Result<usize> {
         self.before_write()?;
         let cur = self.snap.load();
-        // Delete from `private/` before primary so a concurrent `include_private` search cannot
-        // match an already-deleted ID and hydrate `None` from primary.
+        // Delete primary first, like batch writes publish: the stamp only advances after
+        // the companion too, so while either side is ahead, pair pinning refuses the
+        // mismatch instead of serving one side's answer. A failed primary append leaves
+        // both sides untouched; a failed companion append after it fails closed here.
+        let new_off = cur.l0.delete_batch(doc_ids)?;
+        self.publish_wal_mutation(&cur, new_off, doc_ids);
         if let Some(priv_eng) = &self.private {
-            priv_eng.load().delete_batch_live(doc_ids)?;
-        }
-        let new_off = match cur.l0.delete_batch(doc_ids) {
-            Ok(off) => off,
-            Err(e) => {
-                if self.private.is_some() {
-                    self.half_published.store(true, Ordering::Release);
-                }
+            if let Err(e) = priv_eng.load().delete_batch_live(doc_ids) {
+                self.half_published.store(true, Ordering::Release);
                 return Err(e);
             }
-        };
-        self.publish_wal_mutation(&cur, new_off, doc_ids);
+        }
         self.record_private_sync(cur.generation, new_off);
         self.flush_soon_if_full();
         self.merge_soon_if_dirty_large();
@@ -2289,6 +2347,7 @@ impl EngineCore {
             generation,
             wal_offset,
             wal_damaged: false,
+            wal_unpublished: false,
             manifest_segments: next.entries,
             segments: next.segments,
             tombstones: next.tombstones,
@@ -2596,17 +2655,30 @@ impl EngineCore {
     /// stamp stays stale and must not make the writer reject its own completed writes.
     /// Other processes have only the disk stamp, which the writer republishes on the next
     /// successful record/`sync_wal`. In-memory indexes have only the in-memory stamp.
-    fn private_covered_version(&self) -> Option<(u64, u64)> {
+    /// [`Covered::Contended`] when the in-memory stamp lock is held by a concurrent sync:
+    /// the caller must treat this attempt as unverified instead of blocking past its
+    /// deadline on a disk sync.
+    fn private_covered_version(&self) -> Covered {
+        let in_memory = || self.private_synced.try_lock().map(|v| *v);
         if self.shm_writer.is_some() {
-            if let Some(v) = *self.private_synced.lock() {
-                return Some(v);
-            }
+            return match in_memory() {
+                Some(stamp) => Covered::Stamp(stamp),
+                None => Covered::Contended,
+            };
         }
         if self.root_dir.as_os_str().is_empty() {
-            *self.private_synced.lock()
+            match in_memory() {
+                Some(stamp) => Covered::Stamp(stamp),
+                None => Covered::Contended,
+            }
         } else {
-            read_private_sync(&self.root_dir.join("private"))
-                .or_else(|| *self.private_synced.lock())
+            match read_private_sync(&self.root_dir.join("private")) {
+                Some(v) => Covered::Stamp(Some(v)),
+                None => match in_memory() {
+                    Some(stamp) => Covered::Stamp(stamp),
+                    None => Covered::Contended,
+                },
+            }
         }
     }
 
@@ -2620,20 +2692,23 @@ impl EngineCore {
         match &priv_eng.shm_reader {
             Some(shm) => {
                 !priv_snap.wal_damaged
+                    && !priv_snap.wal_unpublished
                     && (priv_snap.generation, priv_snap.wal_offset) == shm.snapshot_versions()
             }
             None => true,
         }
     }
 
-    /// Whether the covered stamp positively evidences `primary`: the primary version is at
-    /// or before what the companion has confirmed it includes. An absent stamp passes only
-    /// for an in-memory index (no write recorded yet, nothing to cover); on disk it means
-    /// the companion has not published a completed pair (e.g. still rebuilding), so pinning
-    /// must not accept.
+    /// Whether the covered stamp positively evidences `primary`: the primary version is
+    /// exactly what the companion has confirmed it includes. Equality, not ordering: an
+    /// older primary means this handle's refresh failed to load what the stamp covers, and
+    /// a newer primary is a write the companion has not confirmed yet. An absent stamp
+    /// passes only for an in-memory index (no write recorded yet, nothing to cover); on
+    /// disk it means the companion has not published a completed pair (e.g. still
+    /// rebuilding), so pinning must not accept.
     fn pair_stamp_ok(&self, covered: Option<(u64, u64)>, primary: &EngineSnapshot) -> bool {
         match covered {
-            Some(c) => (primary.generation, primary.wal_offset) <= c,
+            Some(c) => (primary.generation, primary.wal_offset) == c,
             None => self.root_dir.as_os_str().is_empty(),
         }
     }
@@ -2644,7 +2719,7 @@ impl EngineCore {
     /// readers the manifest generation on disk must match the label. A damaged WAL prefix
     /// never proves coverage.
     fn primary_provenance_ok(&self, primary: &EngineSnapshot) -> bool {
-        if primary.wal_damaged {
+        if primary.wal_damaged || primary.wal_unpublished {
             return false;
         }
         if self.shm_reader.is_some() {
@@ -2758,9 +2833,13 @@ impl EngineCore {
             // Identity is rechecked after the loads, before caching: a directory replaced
             // mid-capture invalidates stamp/manifest evidence read along the way.
             let identity_same = identity.is_none() || self.pair_identity(priv_eng) == identity;
+            let stamp_ok = match covered {
+                Covered::Stamp(stamp) => self.pair_stamp_ok(stamp, &primary),
+                Covered::Contended => false,
+            };
             if identity_same
                 && covered == self.private_covered_version()
-                && self.pair_stamp_ok(covered, &primary)
+                && stamp_ok
                 && Self::private_snap_covers(priv_eng, &priv_snap)
                 && self.primary_provenance_ok(&primary)
             {
@@ -3119,6 +3198,20 @@ mod tests {
     use crate::parser::parse_query;
     use crate::schema::StemmerMode;
     use std::io::Write;
+
+    /// Releases a writer parked at a manifest-hook gate when dropped, so a failing
+    /// `open_read_only_live` (or any panic in the test thread) unwinds into the gate
+    /// being opened instead of leaving `thread::scope` joining the parked writer forever.
+    struct GateRelease(Arc<(std::sync::Mutex<(bool, bool)>, std::sync::Condvar)>);
+
+    impl Drop for GateRelease {
+        fn drop(&mut self) {
+            if let Ok(mut state) = self.0 .0.lock() {
+                state.1 = true;
+            }
+            self.0 .1.notify_all();
+        }
+    }
 
     #[test]
     fn title_weighted_proximity_exact_infix_synonyms_and_shm_live_sync() {
@@ -5761,6 +5854,7 @@ mod tests {
         *eng.crash_test.lock() = Some(hook);
         let eng_ref = &eng;
         let (reader, outcomes) = std::thread::scope(|scope| {
+            let _release = GateRelease(Arc::clone(&gate));
             let writer = scope.spawn(|| eng_ref.ingest_segment_from_docs(&replacement, 1));
             {
                 let mut state = gate.0.lock().unwrap();
@@ -6032,6 +6126,7 @@ mod tests {
         *eng.crash_test.lock() = Some(hook);
         let eng_ref = &eng;
         let (reader, outcomes) = std::thread::scope(|scope| {
+            let _release = GateRelease(Arc::clone(&gate));
             let writer = scope.spawn(|| eng_ref.ingest_segment_from_docs(&replacement, 1));
             {
                 let mut state = gate.0.lock().unwrap();
@@ -6079,6 +6174,277 @@ mod tests {
         assert!(outcomes.1.is_err(), "unprimed detached reader must fail closed");
         drop((reader, eng));
         let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A crash image taken after the primary WAL append but before its SHM publication
+    /// (same generation, extra frames replayed) must not pair the new primary content
+    /// with the old companion and stamp: both hydrated paths fail closed.
+    #[test]
+    fn include_private_unpublished_wal_reader_fails_closed() {
+        fn copy_tree(from: &Path, to: &Path) {
+            fs::create_dir_all(to).unwrap();
+            for entry in fs::read_dir(from).unwrap() {
+                let entry = entry.unwrap();
+                let dest = to.join(entry.file_name());
+                if entry.file_type().unwrap().is_dir() {
+                    copy_tree(&entry.path(), &dest);
+                } else {
+                    fs::copy(entry.path(), dest).unwrap();
+                }
+            }
+        }
+        let base = std::env::temp_dir().join(format!("talon_priv_unpub_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let schema: IndexSchema = serde_json::from_value(serde_json::json!({
+            "fields": { "title": "title", "notes": "private" }
+        }))
+        .unwrap();
+        let dir = base.join("index");
+        {
+            let eng = TalonEngine::create_empty(&dir, schema.clone()).unwrap();
+            let docs = eng
+                .mapper()
+                .parse_docs(br#"[{"id":1,"title":"Old Title","notes":"oldterm"}]"#)
+                .unwrap();
+            eng.upsert_batch_live(docs).unwrap();
+            eng.flush_l0(1).unwrap();
+            eng.sync_wal().unwrap();
+        }
+        // Crash image: append the replacement to the WAL, then restore the published
+        // labels (state.shm and all of private/) from before that write.
+        let saved_shm = fs::read(dir.join("state.shm")).unwrap();
+        let saved_private = base.join("saved-private");
+        copy_tree(&dir.join("private"), &saved_private);
+        {
+            let eng = TalonEngine::open(&dir).unwrap();
+            let docs = eng
+                .mapper()
+                .parse_docs(br#"[{"id":1,"title":"Replacement Title","notes":"newterm"}]"#)
+                .unwrap();
+            eng.upsert_batch_live(docs).unwrap();
+        }
+        fs::write(dir.join("state.shm"), saved_shm).unwrap();
+        fs::remove_dir_all(dir.join("private")).unwrap();
+        copy_tree(&saved_private, &dir.join("private"));
+        let reader = TalonEngine::open_read_only_live(&dir).unwrap();
+        let req = SearchRequest {
+            query: QueryKind::Terms {
+                terms: vec!["oldterm".into()],
+                require_all: true,
+                field_mask: FieldMask::All,
+                highlight: false,
+            },
+            include_docs: true,
+            include_private: true,
+            ..Default::default()
+        };
+        assert!(
+            reader.search(&req).is_err(),
+            "unpublished WAL content must not pair under the old stamp"
+        );
+        assert!(
+            reader.search_unclamped(&req).is_err(),
+            "unpublished WAL content must not pair under the old stamp"
+        );
+        drop(reader);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// Holding the stamp mutex (as a slow `sync_wal` does during its durable stamp
+    /// write) must not block a writer-handle hydrated search past its deadline: both
+    /// methods return promptly while the mutex is still held.
+    #[test]
+    fn include_private_stamp_lock_held_search_returns_promptly() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+        let dir = std::env::temp_dir().join(format!("talon_priv_lock_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let schema: IndexSchema = serde_json::from_value(serde_json::json!({
+            "fields": { "title": "title", "notes": "private" }
+        }))
+        .unwrap();
+        let eng = TalonEngine::create_empty(&dir, schema).unwrap();
+        let docs =
+            eng.mapper().parse_docs(br#"[{"id":1,"title":"Item","notes":"secretterm"}]"#).unwrap();
+        eng.upsert_batch_live(docs).unwrap();
+        let req = SearchRequest {
+            query: QueryKind::Terms {
+                terms: vec!["secretterm".into()],
+                require_all: true,
+                field_mask: FieldMask::All,
+                highlight: false,
+            },
+            include_docs: true,
+            include_private: true,
+            ..Default::default()
+        };
+        let held = eng.private_synced.lock();
+        let (tx, rx) = mpsc::channel();
+        let eng_ref = &eng;
+        let req_ref = &req;
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let _ = tx.send((eng_ref.search(req_ref), eng_ref.search_unclamped(req_ref)));
+            });
+            let received = rx.recv_timeout(Duration::from_secs(5));
+            drop(held);
+            let (via_search, via_unclamped) =
+                received.expect("hydrated search blocked past 5s on the held stamp lock");
+            assert!(via_search.is_err(), "held stamp lock must fail closed: {via_search:?}");
+            assert!(via_unclamped.is_err(), "held stamp lock must fail closed: {via_unclamped:?}");
+        });
+        drop(eng);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A transient companion sync failure during a maintenance advance must be
+    /// finishable by a later successful sync, without a document write or reopen.
+    #[test]
+    fn include_private_pending_maintenance_advance_finishes_on_sync() {
+        let dir = std::env::temp_dir().join(format!("talon_priv_pend_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let schema: IndexSchema = serde_json::from_value(serde_json::json!({
+            "fields": { "title": "title", "notes": "private" }
+        }))
+        .unwrap();
+        let eng = TalonEngine::create_empty(&dir, schema).unwrap();
+        let docs =
+            eng.mapper().parse_docs(br#"[{"id":1,"title":"Item","notes":"secretterm"}]"#).unwrap();
+        eng.upsert_batch_live(docs).unwrap();
+        let before = eng.version();
+        eng.flush_l0(1).unwrap();
+        let after = eng.version();
+        assert_ne!(before, after, "flush must bump the generation");
+        eng.sync_wal().unwrap();
+        assert_eq!(read_private_sync(&dir.join("private")), Some(after));
+        // Simulate the stamp lagging at `before` while primary published `after`.
+        *eng.private_synced.lock() = Some(before);
+        write_private_sync(&dir.join("private"), before.0, before.1).unwrap();
+        let req = SearchRequest {
+            query: QueryKind::Terms {
+                terms: vec!["secretterm".into()],
+                require_all: true,
+                field_mask: FieldMask::All,
+                highlight: false,
+            },
+            include_docs: true,
+            include_private: true,
+            ..Default::default()
+        };
+        assert!(eng.search(&req).is_err(), "lagging stamp must fail closed");
+        // The maintenance advance fails on a transient companion sync error...
+        maintenance::tests::fail_sync_after(0);
+        eng.advance_private_sync(before, after);
+        maintenance::tests::clear_sync_failures();
+        assert_eq!(read_private_sync(&dir.join("private")), Some(before));
+        // ...and the next successful sync finishes confirming it.
+        eng.sync_wal().unwrap();
+        assert_eq!(
+            read_private_sync(&dir.join("private")),
+            Some(after),
+            "successful sync must finish the pending advance"
+        );
+        assert_eq!(eng.search(&req).unwrap().hits.len(), 1);
+        assert_eq!(eng.search_unclamped(&req).unwrap().hits.len(), 1);
+        drop(eng);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A failed primary delete append (the second WAL append of the delete) must not let a
+    /// live reader report the still-present document as a completed zero-hit result.
+    #[test]
+    fn include_private_failed_delete_never_reports_missing_document() {
+        let dir = std::env::temp_dir().join(format!("talon_priv_del_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let schema: IndexSchema = serde_json::from_value(serde_json::json!({
+            "fields": { "title": "title", "notes": "private" }
+        }))
+        .unwrap();
+        let eng = TalonEngine::create_empty(&dir, schema).unwrap();
+        let docs =
+            eng.mapper().parse_docs(br#"[{"id":1,"title":"Item","notes":"secretterm"}]"#).unwrap();
+        eng.upsert_batch_live(docs).unwrap();
+        let reader = TalonEngine::open_read_only_live(&dir).unwrap();
+        let req = SearchRequest {
+            query: QueryKind::Terms {
+                terms: vec!["secretterm".into()],
+                require_all: true,
+                field_mask: FieldMask::All,
+                highlight: false,
+            },
+            include_docs: true,
+            include_private: true,
+            ..Default::default()
+        };
+        assert_eq!(reader.search(&req).unwrap().hits.len(), 1, "prime the reader");
+        // Writes during the delete on this thread: make_room, first append, the other
+        // engine's make_room, second append. Fail the second append.
+        maintenance::tests::fail_write_after(3);
+        let deleted = eng.delete_live(1);
+        maintenance::tests::clear_write_failures();
+        assert!(deleted.is_err(), "delete must fail on the injected second append");
+        for resp in [reader.search(&req), reader.search_unclamped(&req)] {
+            match resp {
+                Err(_) => {}
+                Ok(resp) => {
+                    assert!(
+                        resp.hits.iter().any(|h| h.doc.as_ref().is_some_and(|d| d.title == "Item")),
+                        "failed delete reported as a completed zero-hit result: {resp:?}"
+                    );
+                }
+            }
+        }
+        drop((reader, eng));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A live reader whose primary refresh silently failed keeps the old snapshot; pair
+    /// pinning must refuse it (its version is behind the stamp) on both hydrated paths,
+    /// then serve the update once the WAL is readable again.
+    #[cfg(unix)]
+    #[test]
+    fn include_private_stale_primary_after_failed_refresh_fails_closed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("talon_priv_stale_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let schema: IndexSchema = serde_json::from_value(serde_json::json!({
+            "fields": { "title": "title", "notes": "private" }
+        }))
+        .unwrap();
+        let eng = TalonEngine::create_empty(&dir, schema).unwrap();
+        let doc = |title: &str, notes: &str| {
+            let payload = format!(r#"[{{"id":1,"title":"{title}","notes":"{notes}"}}]"#);
+            eng.mapper().parse_docs(payload.as_bytes()).unwrap()
+        };
+        eng.upsert_batch_live(doc("Old Title", "oldsecret")).unwrap();
+        eng.flush_l0(1).unwrap();
+        let reader = TalonEngine::open_read_only_live(&dir).unwrap();
+        let req = |term: &str| SearchRequest {
+            query: QueryKind::Terms {
+                terms: vec![term.into()],
+                require_all: true,
+                field_mask: FieldMask::All,
+                highlight: false,
+            },
+            include_docs: true,
+            include_private: true,
+            ..Default::default()
+        };
+        assert_eq!(reader.search(&req("oldsecret")).unwrap().hits.len(), 1, "prime the reader");
+        eng.upsert_batch_live(doc("New Title", "newsecret")).unwrap();
+        let wal = dir.join("l0.wal");
+        fs::set_permissions(&wal, fs::Permissions::from_mode(0o000)).unwrap();
+        let via_search = reader.search(&req("newsecret"));
+        let via_unclamped = reader.search_unclamped(&req("newsecret"));
+        fs::set_permissions(&wal, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(via_search.is_err(), "stale primary must fail closed: {via_search:?}");
+        assert!(via_unclamped.is_err(), "stale primary must fail closed: {via_unclamped:?}");
+        let resp = reader.search(&req("newsecret")).unwrap();
+        assert_eq!(resp.hits.len(), 1);
+        assert_eq!(resp.hits[0].doc.as_ref().unwrap().title, "New Title");
+        drop((reader, eng));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// When the on-disk stamp write fails after both WAL appends succeeded, the writer must
