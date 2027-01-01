@@ -311,13 +311,16 @@ impl EngineManifest {
                 // No `upgrade` advice here: rebuilding and exporting both read this manifest
                 // first, so neither can get past a failed hash check. What remains is a
                 // verified backup, or the documents as they were originally sent.
-                return Err(wrong(format!(
+                // Typed as Damaged (still InvalidData) so live-reader refresh propagates
+                // it immediately instead of silently retaining the previous snapshot.
+                return Err(Damaged::new(format!(
                     "generation {} of '{}' failed its manifest hash check (it says {}, the manifest as written hashes to {}), so the index is damaged and was not opened; restore the index from a verified backup, or rebuild it from the original source documents, and search it only once a manifest that passes its hash check is in place",
                     manifest.generation,
                     root_dir.join("manifest.json").display(),
                     manifest.hash,
                     computed,
-                )));
+                ))
+                .into());
             }
         }
         for ManifestSegment { name, tombstone_file } in &manifest.segments {

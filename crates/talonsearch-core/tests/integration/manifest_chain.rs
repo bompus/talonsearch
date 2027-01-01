@@ -128,6 +128,32 @@ fn a_damaged_head_blocks_publication_until_a_valid_head_is_restored() {
     assert_eq!(eng.search_parsed("chain", 10).unwrap().total_hits, 6);
 }
 
+/// A live reader opened before a flush must report a damaged head as a damaged-index
+/// error on its next search, never silently serve its stale snapshot.
+#[test]
+fn a_live_reader_reports_a_damaged_head_instead_of_serving_stale_results() {
+    let dir = TempDir::of("chain", "live_damaged", false);
+    let eng = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
+    eng.upsert(docs(1..=3)).unwrap();
+    eng.flush_l0(1).unwrap();
+    let reader = TalonEngine::open_read_only_live(&dir.0).unwrap();
+    assert_eq!(reader.search_parsed("chain", 10).unwrap().total_hits, 3, "prime the reader");
+
+    eng.upsert(docs(4..=6)).unwrap();
+    eng.flush_l0(1).unwrap();
+    let mut edited = manifest(&dir.0);
+    edited["next_seg_id"] = Value::from(edited["next_seg_id"].as_u64().unwrap() + 1);
+    std::fs::write(dir.0.join("manifest.json"), serde_json::to_vec_pretty(&edited).unwrap())
+        .unwrap();
+
+    let error = reader.search_parsed("chain", 10).unwrap_err();
+    assert!(
+        talonsearch_core::is_damaged(&error),
+        "live reader must surface the damaged head, got: {error}"
+    );
+    drop((reader, eng));
+}
+
 #[test]
 fn a_reformatted_manifest_still_verifies() {
     let dir = TempDir::of("chain", "reformatted", false);
