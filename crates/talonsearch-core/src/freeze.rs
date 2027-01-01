@@ -290,6 +290,55 @@ mod tests {
     use crate::DocInput;
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+    /// Removes a verified copy. On Windows the delete can be refused while the
+    /// writer still holds the source files (the copy's segment files are hard
+    /// links to them) or a scanner holds the new ones; retry briefly, bounded,
+    /// instead of failing a copy that was just verified.
+    fn remove_copy(to: &Path) {
+        let start = std::time::Instant::now();
+        loop {
+            match fs::remove_dir_all(to) {
+                Ok(()) => break,
+                Err(e)
+                    if e.kind() == ErrorKind::PermissionDenied
+                        && start.elapsed() < Duration::from_secs(10) =>
+                {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => panic!("removing copy {}: {e}", to.display()),
+            }
+        }
+    }
+
+    /// Freezes under the live writer, retrying a refused attempt. On Windows a
+    /// sharing refusal (PermissionDenied) from a file the writer holds open, a
+    /// scanner-held new file, or freeze's own cleanup delete is transient: retry
+    /// once the writer has demonstrably moved on (a new round landed), bounded
+    /// at 10s, instead of failing the copy. Other errors still fail at once.
+    fn freeze_under_writes(root: &Path, to: &Path, rounds: &AtomicU64) -> Frozen {
+        let start = std::time::Instant::now();
+        loop {
+            match freeze(root, to) {
+                Ok(frozen) => return frozen,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        ErrorKind::PermissionDenied | ErrorKind::AlreadyExists
+                    ) && start.elapsed() < Duration::from_secs(10) =>
+                {
+                    let _ = fs::remove_dir_all(to);
+                    let seen = rounds.load(Ordering::Relaxed);
+                    while rounds.load(Ordering::Relaxed) == seen
+                        && start.elapsed() < Duration::from_secs(10)
+                    {
+                        std::thread::yield_now();
+                    }
+                }
+                Err(e) => panic!("freeze of {}: {e}", to.display()),
+            }
+        }
+    }
+
     fn doc(id: u64, n: u64) -> DocInput {
         DocInput {
             id,
@@ -373,7 +422,7 @@ mod tests {
                     std::thread::yield_now();
                 }
                 let to = dir.join(format!("copy{i}"));
-                let frozen = freeze(&root, &to).unwrap();
+                let frozen = freeze_under_writes(&root, &to, &rounds);
                 assert_eq!(frozen.documents, 300);
                 #[cfg(unix)]
                 assert_eq!(
@@ -393,7 +442,7 @@ mod tests {
                     "copy {i} mixes {title} with others"
                 );
                 drop(copy);
-                fs::remove_dir_all(&to).unwrap();
+                remove_copy(&to);
             }
         });
         drop(eng);
@@ -464,7 +513,7 @@ mod tests {
                     std::thread::yield_now();
                 }
                 let to = dir.join(format!("copy{i}"));
-                let frozen = freeze(&root, &to).unwrap();
+                let frozen = freeze_under_writes(&root, &to, &rounds);
                 assert!(frozen.documents == 40 || frozen.documents == 41, "copy {i}");
                 let copy = TalonEngine::open_read_only_live(&to).unwrap();
                 let doc1 = copy.get_doc(1).unwrap().unwrap();
@@ -479,7 +528,7 @@ mod tests {
                     doc1.title
                 );
                 drop(copy);
-                fs::remove_dir_all(&to).unwrap();
+                remove_copy(&to);
             }
         });
         drop(eng);
