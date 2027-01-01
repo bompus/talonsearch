@@ -3293,48 +3293,8 @@ impl EngineCore {
     pub fn search(&self, req: &SearchRequest) -> std::io::Result<SearchResponse> {
         self.schema.check_customer_filter(&req.filter)?;
         whole(|| {
-            if req.include_private {
-                if let Some(priv_eng) = self.private_engine()? {
-                    let keys = self.mapper.has_string_ids();
-                    let mut resp = if req.include_docs {
-                        // Pin a pair known to belong to the same completed write, so hits,
-                        // scores and hydrated docs agree. Only this path touches primary.
-                        let clock = req.clock();
-                        let (priv_snap, primary) = self.pin_private_pair(&priv_eng, &clock)?;
-                        let allow_first = req.clock().used_bytes() == 0;
-                        let inner = SearchRequest { include_docs: false, ..req.clone() };
-                        let mut found = execute_search_multi(
-                            &priv_snap.segments,
-                            &priv_snap.tombstones,
-                            &priv_snap.l0,
-                            &priv_eng.schema,
-                            &inner,
-                            keys,
-                        )?;
-                        self.crash_point("before private hydration", None);
-                        Self::hydrate_private_with_groups_in(
-                            &primary,
-                            &mut found.hits,
-                            found.groups.as_deref_mut().map(Vec::as_mut_slice),
-                            req,
-                            allow_first,
-                        )?;
-                        found
-                    } else {
-                        priv_eng.maybe_refresh_reader()?;
-                        let priv_snap = priv_eng.snap.load_full();
-                        execute_search_multi(
-                            &priv_snap.segments,
-                            &priv_snap.tombstones,
-                            &priv_snap.l0,
-                            &priv_eng.schema,
-                            req,
-                            keys,
-                        )?
-                    };
-                    resp.include_private = true;
-                    return Ok(resp);
-                }
+            if let Some(found) = self.search_private(req, execute_search_multi)? {
+                return Ok(found);
             }
             self.maybe_refresh_reader()?;
             let s = self.snap.load();
@@ -3344,6 +3304,65 @@ impl EngineCore {
             resp.include_private = req.include_private;
             Ok(resp)
         })
+    }
+
+    /// The answer of the private index, when `req` asks for that and there is one.
+    #[expect(clippy::type_complexity, reason = "the two searches that it takes have this type")]
+    fn search_private(
+        &self,
+        req: &SearchRequest,
+        execute: fn(
+            &[Arc<MmapSegment>],
+            &[SegmentTombstones],
+            &L0Memtable,
+            &IndexSchema,
+            &SearchRequest,
+            bool,
+        ) -> std::io::Result<SearchResponse>,
+    ) -> std::io::Result<Option<SearchResponse>> {
+        if !req.include_private {
+            return Ok(None);
+        }
+        let Some(engine) = self.private_engine()? else { return Ok(None) };
+        let (private, primary) = if req.include_docs {
+            // Of one finished write, so that hits, scores and documents agree.
+            self.pin_private_pair(&engine, &req.clock())?
+        } else {
+            engine.maybe_refresh_reader()?;
+            let private = engine.snap.load_full();
+            (Arc::clone(&private), private)
+        };
+        let keys = self.mapper.has_string_ids();
+        let run = |req: &SearchRequest| {
+            let EngineSnapshot { segments, tombstones, l0, .. } = &*private;
+            let found = execute(segments, tombstones, l0, &engine.schema, req, keys);
+            self.crash_point("before private hydration", None);
+            found
+        };
+        Self::run_private(&primary, req, run).map(Some)
+    }
+
+    /// Runs `req` on a private view, and takes the documents of its hits from `primary`.
+    fn run_private(
+        primary: &EngineSnapshot,
+        req: &SearchRequest,
+        run: impl FnOnce(&SearchRequest) -> std::io::Result<SearchResponse>,
+    ) -> std::io::Result<SearchResponse> {
+        if !req.include_docs {
+            // As it is: a filter can hold many thousand customers, which would be copied for each search.
+            return run(req).map(|found| SearchResponse { include_private: true, ..found });
+        }
+        let allow_first = req.clock().used_bytes() == 0;
+        let mut found = run(&SearchRequest { include_docs: false, ..req.clone() })?;
+        Self::hydrate_private_with_groups_in(
+            primary,
+            &mut found.hits,
+            found.groups.as_deref_mut().map(Vec::as_mut_slice),
+            req,
+            allow_first,
+        )?;
+        found.include_private = true;
+        Ok(found)
     }
 
     /// Searches the index as it is now, any number of times, also from several threads. All answers come
@@ -3357,41 +3376,17 @@ impl EngineCore {
         Ok(move |req: &SearchRequest| {
             self.schema.check_customer_filter(&req.filter)?;
             whole(|| {
-                if req.include_private {
-                    let priv_opt = private.as_ref().map_err(query::PrivateError::error)?;
-                    if let Some((ref ps, ref pschema)) = priv_opt {
-                        let mut resp = if req.include_docs {
-                            let allow_first = req.clock().used_bytes() == 0;
-                            let inner = SearchRequest { include_docs: false, ..req.clone() };
-                            let mut found = execute_search_multi(
-                                &ps.segments,
-                                &ps.tombstones,
-                                &ps.l0,
-                                pschema,
-                                &inner,
-                                keys,
-                            )?;
-                            Self::hydrate_private_with_groups_in(
-                                &s,
-                                &mut found.hits,
-                                found.groups.as_deref_mut().map(Vec::as_mut_slice),
-                                req,
-                                allow_first,
-                            )?;
-                            found
-                        } else {
-                            execute_search_multi(
-                                &ps.segments,
-                                &ps.tombstones,
-                                &ps.l0,
-                                pschema,
-                                req,
-                                keys,
-                            )?
-                        };
-                        resp.include_private = true;
-                        return Ok(resp);
-                    }
+                let private = if req.include_private {
+                    private.as_ref().map_err(query::PrivateError::error)?.as_ref()
+                } else {
+                    None
+                };
+                if let Some((private, schema)) = private {
+                    let run = |req: &SearchRequest| {
+                        let EngineSnapshot { segments, tombstones, l0, .. } = &**private;
+                        execute_search_multi(segments, tombstones, l0, schema, req, keys)
+                    };
+                    return Self::run_private(&s, req, run);
                 }
                 let mut resp = execute_search_multi(
                     &s.segments,
@@ -3411,48 +3406,10 @@ impl EngineCore {
     pub fn search_unclamped(&self, req: &SearchRequest) -> std::io::Result<SearchResponse> {
         self.schema.check_customer_filter(&req.filter)?;
         whole(|| {
-            if req.include_private {
-                if let Some(priv_eng) = self.private_engine()? {
-                    let keys = self.mapper.has_string_ids();
-                    let mut resp = if req.include_docs {
-                        // Pin a pair known to belong to the same completed write, so hits,
-                        // scores and hydrated docs agree. Only this path touches primary.
-                        let clock = req.clock();
-                        let (priv_snap, primary) = self.pin_private_pair(&priv_eng, &clock)?;
-                        let allow_first = req.clock().used_bytes() == 0;
-                        let inner = SearchRequest { include_docs: false, ..req.clone() };
-                        let mut found = crate::query::execute_search_multi_unclamped(
-                            &priv_snap.segments,
-                            &priv_snap.tombstones,
-                            &priv_snap.l0,
-                            &priv_eng.schema,
-                            &inner,
-                            keys,
-                        )?;
-                        self.crash_point("before private hydration", None);
-                        Self::hydrate_private_with_groups_in(
-                            &primary,
-                            &mut found.hits,
-                            found.groups.as_deref_mut().map(Vec::as_mut_slice),
-                            req,
-                            allow_first,
-                        )?;
-                        found
-                    } else {
-                        priv_eng.maybe_refresh_reader()?;
-                        let priv_snap = priv_eng.snap.load_full();
-                        crate::query::execute_search_multi_unclamped(
-                            &priv_snap.segments,
-                            &priv_snap.tombstones,
-                            &priv_snap.l0,
-                            &priv_eng.schema,
-                            req,
-                            keys,
-                        )?
-                    };
-                    resp.include_private = true;
-                    return Ok(resp);
-                }
+            if let Some(found) =
+                self.search_private(req, crate::query::execute_search_multi_unclamped)?
+            {
+                return Ok(found);
             }
             self.maybe_refresh_reader()?;
             let s = self.snap.load();
@@ -7905,6 +7862,14 @@ mod tests {
             stale_hits[0].doc.is_none(),
             "primary doc belonging to shop 2 must never be hydrated into shop 1's hit"
         );
+
+        // A search without documents gets the request as it is, and not a copy of its long lists.
+        let hits_only = SearchRequest { include_docs: false, ..req_shop1.clone() };
+        let found = EngineCore::run_private(&snap, &hits_only, |req| {
+            assert!(std::ptr::eq(req, &raw const hits_only));
+            Ok(SearchResponse::default())
+        });
+        assert!(found.unwrap().include_private);
 
         // The companion holds ID 1 under shop 1 again, while the primary holds it under shop 2. They
         // are of different writes, so a search of several indexes does not answer from them.
