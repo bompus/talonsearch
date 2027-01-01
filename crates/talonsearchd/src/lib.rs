@@ -1116,6 +1116,23 @@ impl IndexRegistry {
         talonsearch_core::sync_dir(&self.data_dir)
     }
 
+    // On coarse filesystems a new directory can have the same parent stamp as the
+    // previous scan. Known unfinished directories already have their own retry stamps.
+    fn has_new_index_dir(&self, cat: &Catalog) -> bool {
+        fs::read_dir(&self.data_dir).is_ok_and(|entries| {
+            entries.flatten().any(|entry| {
+                let file_name = entry.file_name();
+                let Some(name) = file_name.to_str() else { return false };
+                !cat.indexes.contains_key(name)
+                    && is_valid_index_name(name)
+                    && !self.pending_dirs.lock().contains_key(name)
+                    && !self.is_managed(name)
+                    && find_alias_ci(&cat.aliases, name).is_none()
+                    && entry.path().is_dir()
+            })
+        })
+    }
+
     /// In `--read-only-live` mode, reloads `aliases.json` and opens/reopens/drops physical indexes
     /// when another writer process has created, replaced, or deleted indexes or updated aliases.
     pub(crate) fn refresh_read_only_live(&self, target_hints: &[&str]) {
@@ -1133,7 +1150,6 @@ impl IndexRegistry {
         }
         if !needs_refresh {
             let cat = self.catalog.load();
-            let outdated = self.outdated.lock();
             let index_changed = |name: &str, served: &Arc<Served>| {
                 !self.is_managed(name)
                     && (!has_physical_dir(&self.data_dir, name)
@@ -1141,8 +1157,10 @@ impl IndexRegistry {
             };
             if target_hints.is_empty() {
                 needs_refresh =
-                    cat.indexes.iter().any(|(name, served)| index_changed(name, served));
+                    cat.indexes.iter().any(|(name, served)| index_changed(name, served))
+                        || self.has_new_index_dir(&cat);
             } else {
+                let outdated = self.outdated.lock();
                 for &hint in target_hints {
                     let resolved = cat.resolve_name(hint);
                     if let Some(served) = cat.indexes.get(resolved) {
@@ -7785,6 +7803,7 @@ mod tests {
         // Simulate an in-progress build: directory exists without `manifest.json` yet.
         let pending_dir = dir.join("built");
         fs::create_dir(&pending_dir).unwrap();
+        *reader.live_stamp.lock() = Some(LiveStamp::read(&dir));
         // Reader polls `GET /indexes` while the directory has no manifest, recording the root stamp.
         assert_eq!(
             http_call(&reader, "GET", "/indexes", "", b""),
@@ -8864,6 +8883,8 @@ mod tests {
             }
         }
         assert!(TalonEngine::is_outdated(&legacy).unwrap());
+        // Model a filesystem whose parent directory stamp did not change on creation.
+        *reader.live_stamp.lock() = Some(LiveStamp::read(&dir));
         assert_eq!(
             http_call(&reader, "GET", "/indexes", "", b""),
             ("200".into(), serde_json::json!([]))

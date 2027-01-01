@@ -35,6 +35,7 @@ What changed for users between releases of TalonSearch.
 
 ### Fixed
 
+- In `--read-only-live` mode, `/indexes` and `/health` now find new indexes even when the data directory's timestamp stays the same.
 - **MariaDB Galera binlog following & `talonsearch check` diagnostics:** MariaDB Galera nodes with `log_bin = ON` and `wsrep_on = ON` are no longer falsely refused when `log_slave_updates = OFF` (MariaDB's wsrep applier unconditionally enables binlogging for Galera writesets; async replicas and MySQL/Percona Galera still require `log_slave_updates = ON`), and `talonsearch check` now runs server-setting and replication-grant checks for live `table` sources up front just as it does for `follow`.
 - **SQLite extension on SQLite `< 3.46.0`:** disable `LIMIT`/`OFFSET` pushdown before SQLite 3.46.0 so queries combining `MATCH` with same-table column comparisons (such as `WHERE docs MATCH 'mug' AND price >= in_stock LIMIT 7`) no longer drop matching rows on older system SQLite builds (including Ubuntu 24.04's SQLite 3.45.1).
 
