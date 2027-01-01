@@ -7233,6 +7233,48 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// The stamp of the companion is of another write than the index. Nothing is damaged, so the answer is a
+    /// `503`, and one of a damaged index stays a `500`.
+    #[test]
+    fn a_private_search_that_meets_a_write_answers_503() {
+        let dir = std::env::temp_dir().join(format!("talon_busy_pair_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let open = |ro| {
+            IndexRegistry::open(dir.clone(), false, ro, Vec::new(), None, SlowLog::new(None, false))
+                .unwrap()
+        };
+        let writer = open(false);
+        let schema = br#"{"schema":{"fields":{"title":"title","notes":"private"}}}"#;
+        let doc = br#"[{"id":1,"title":"Mug","notes":"old"}]"#;
+        for (name, writes) in [("a", 1), ("b", 2)] {
+            let index = format!("/indexes/{name}");
+            assert_eq!(http_call(&writer, "POST", &index, "", schema).0, "201");
+            for _ in 0..writes {
+                let (status, said) =
+                    http_call(&writer, "POST", &format!("{index}/documents"), "", doc);
+                assert_eq!(status, "200", "{said}");
+            }
+        }
+        let reader = open(true);
+        let ask = || {
+            let one = br#"{"q":"old","include_private":true,"include_docs":true}"#;
+            let several =
+                br#"{"q":"old","include_private":true,"include_docs":true,"indexes":["a"]}"#;
+            [("/indexes/a/search", &one[..]), ("/search", &several[..])]
+                .map(|(route, body)| http_call(&reader, "POST", route, "", body))
+        };
+        for (status, said) in ask() {
+            assert_eq!((&*status, &said["hits"][0]["doc"]["title"]), ("200", &"Mug".into()));
+        }
+        let stamp = |name: &str| dir.join(name).join("private").join("primary.sync");
+        fs::copy(stamp("b"), stamp("a")).unwrap();
+        for (status, said) in ask() {
+            assert_eq!((&*status, &said["code"]), ("503", &"index_busy".into()), "{said}");
+        }
+        drop((reader, writer));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn locked_physical_index_blocks_alias_collision_and_preserves_existing_alias() {
         let dir = std::env::temp_dir().join(format!("talon_alias_locked_{}", std::process::id()));

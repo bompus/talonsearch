@@ -172,6 +172,7 @@ const AS_SENT = [
   "snippet_chars",
 ] as const;
 
+const WORTH_ANOTHER_TRY = new Set<unknown>(["search_timeout", "index_busy"]);
 const INTERNAL_ERROR = {
   ok: false,
   code: "internal_error",
@@ -819,8 +820,8 @@ export function createTalonHandler(
       if (err instanceof BadRequestError) {
         return jsonResponse(400, { ok: false, code: err.code, error: err.message }, corsOrigin);
       }
-      // Of an index here or of a server. The caller can ask for less and gets an answer then.
-      if (err instanceof Error && "code" in err && err.code === "search_timeout") {
+      // Of an index here or of a server. The caller can ask for less, or again, and gets an answer then.
+      if (err instanceof Error && "code" in err && WORTH_ANOTHER_TRY.has(err.code)) {
         const error = err instanceof TalonHttpError ? err.detail : err.message;
         return jsonResponse(503, { ok: false, code: err.code, error }, corsOrigin);
       }

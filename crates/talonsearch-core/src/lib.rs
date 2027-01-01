@@ -3145,7 +3145,8 @@ impl EngineCore {
     ) -> std::io::Result<(Arc<EngineSnapshot>, Arc<EngineSnapshot>)> {
         let ticks = crate::clock::Ticks::new(clock);
         let fail_closed = || {
-            std::io::Error::other(
+            std::io::Error::new(
+                ErrorKind::ResourceBusy,
                 "private index changed while pinning a consistent snapshot; retry the search",
             )
         };

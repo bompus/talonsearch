@@ -128,6 +128,13 @@ test("an index in the same process throws, and 0 sets no limit", () => {
   expect(index.search("tea").hits).toHaveLength(20);
 }, 30_000);
 
+test("a search route answers 503 for an index that is busy", async () => {
+  const busy = Object.assign(new Error("retry the search"), { code: "index_busy" });
+  const handler = createTalonHandler({ search: () => Promise.reject(busy) });
+  const res = await handler(new Request("http://x/search?q=tea"));
+  expect([res.status, await res.json()]).toMatchObject([503, { code: "index_busy" }]);
+});
+
 test("a search route answers 503", async () => {
   for (const handler of [
     createTalonHandler({ search: async (q) => index.search(q, { search_timeout_ms: 3 }) }),

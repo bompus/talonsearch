@@ -158,14 +158,17 @@ impl<'a> SeveralIndexes<'a> {
 
     /// The companion of each index, what is in it, and the primary with the documents of its hits, from
     /// one finished write of that index as for [`crate::EngineCore::search`]. Fails when an index gives
-    /// no such pair in a few tries.
+    /// no such pair in a few tries, and when the time of `clock` is up.
     #[expect(clippy::type_complexity, reason = "it is taken apart where it is made")]
     fn pairs(
         &self,
         clock: &Clock,
     ) -> io::Result<(Vec<Arc<EngineSnapshot>>, Vec<Arc<EngineSnapshot>>, IndexSchema)> {
+        let ticks = crate::clock::Ticks::new(clock);
         let mut schema = None;
         let pair = |engine: &&TalonEngine| {
+            // The time starts before a companion is looked up, as that can open it again.
+            ticks.look();
             let Some(companion) = engine.private_engine()? else {
                 engine.maybe_refresh_reader()?;
                 let primary = Self::pin(engine);
@@ -203,7 +206,7 @@ impl<'a> SeveralIndexes<'a> {
             };
             let keys = self.mapper().has_string_ids();
             let req = &*self.with_number(req);
-            let allow_first = want_docs && req.clock().used_bytes() == 0;
+            let allow_first = want_docs && clock.used_bytes() == 0;
             let effective = if want_docs {
                 Cow::Owned(SearchRequest { include_docs: false, ..req.clone() })
             } else {
@@ -213,7 +216,6 @@ impl<'a> SeveralIndexes<'a> {
             let mut found =
                 execute_spelled(&self.parts(&now, &clock), schema, &effective, keys, false)?;
             if let Some(primaries) = primary_now {
-                let clock = req.clock();
                 let ticks = crate::clock::Ticks::new(&clock);
                 let per_index_filters: Vec<Cow<'_, crate::doc::FilterSpec>> = self
                     .engines

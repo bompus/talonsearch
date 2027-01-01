@@ -251,12 +251,13 @@ fn found<T>(read: std::io::Result<T>, answer: impl FnOnce(T) -> Answer) -> Answe
     read.map_or_else(unanswered, answer)
 }
 
-/// Why there is no answer: the search was stopped, invalid, or a part of the index cannot be read.
+/// Why there is no answer: the search was stopped, invalid, met a write, or a part of the index cannot be read.
 fn unanswered(e: std::io::Error) -> Answer {
     let code = match () {
         () if is_search_timeout(&e) => "search_timeout",
         () if is_search_too_large(&e) => "invalid_request",
         () if e.kind() == std::io::ErrorKind::InvalidInput && !is_damaged(&e) => "invalid_request",
+        () if e.kind() == std::io::ErrorKind::ResourceBusy && !is_damaged(&e) => "index_busy",
         () => "index_damaged",
     };
     Answer::err_code(code, e)
@@ -756,6 +757,36 @@ mod tests {
         drop(engine);
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    /// The companion has a write that the primary does not. Nothing is damaged, so the caller can try again.
+    #[test]
+    fn a_private_search_that_meets_a_write_is_told_to_try_again() {
+        let dir = std::env::temp_dir().join(format!("talon_busy_pair_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let schema =
+            serde_json::from_value(json!({ "fields": { "title": "title", "notes": "private" } }));
+        let engine = TalonEngine::create_empty(&dir, schema.unwrap()).unwrap();
+        let docs = || engine.mapper().parse_docs(br#"[{"id":1,"title":"Mug","notes":"old"}]"#);
+        engine.upsert_batch_live(docs().unwrap()).unwrap();
+        let search = r#""op":"search","q":"old","include_private":true,"include_docs":true"#;
+        let ask = || -> [Value; 2] {
+            let one = run(&engine, engine.mapper(), &format!("{{{search}}}"));
+            let several = format!(r#"{{{search},"indexes":["a"]}}"#);
+            let several = run_on_several(1, || Ok(vec![&engine]), |mapper| mapper, &several);
+            [one, several].map(|said| serde_json::from_slice(&said).unwrap())
+        };
+        for said in ask() {
+            assert_eq!(said["search"]["hits"][0]["doc"]["title"], "Mug", "{said}");
+        }
+        let companion = engine.private.as_ref().unwrap().load_full();
+        companion.upsert_batch_live(docs().unwrap()).unwrap();
+        for said in ask() {
+            assert_eq!(said["code"], "index_busy", "{said}");
+        }
+        drop((companion, engine));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// The short ways to read a command, and to search without JSON, get the same odd inputs as the long one.
     #[test]
     fn a_short_way_does_what_the_long_one_does() {

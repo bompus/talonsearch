@@ -92,6 +92,7 @@ A call that the engine refuses throws a `TalonSearchException`. Its message says
 | ----------------- | ---------------------------------------------------------------------- | --------------------------------------------- |
 | `invalid_request` | A search or document is wrong, such as a field that is not in the list | Correct the call                              |
 | `search_timeout`  | A search or completion took too long                                   | Narrow the search or raise `searchTimeoutMs`  |
+| `index_busy`      | A private search met a write                                           | Search again                                  |
 | `index_damaged`   | The engine could not answer a search or read an index file             | Check the message before rebuilding the index |
 | `error`           | The index cannot be opened or written, for example on a full phone     | Read the message                              |
 
