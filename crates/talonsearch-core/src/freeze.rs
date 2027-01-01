@@ -690,9 +690,9 @@ mod tests {
         }
     }
 
-    /// Both indexes have the same generation, and the second's log is as long as the first's.
+    /// The log of the other index is longer than what the first one published, with and without a writer. Windows
+    /// does not rename a folder while a reader has files of it open.
     #[cfg(unix)]
-    /// The log of the other index is longer than what the first one published, with and without a writer.
     #[test]
     fn a_bundle_of_a_replaced_index_has_the_documents_of_before() {
         for has_writer in [true, false] {
@@ -715,6 +715,8 @@ mod tests {
         }
     }
 
+    /// Both indexes have the same generation, and the second's log is as long as the first's.
+    #[cfg(unix)]
     #[test]
     fn a_reader_does_not_mix_in_an_index_that_replaced_its_own() {
         let dir = std::env::temp_dir().join(format!("talon_replaced_{}", std::process::id()));
