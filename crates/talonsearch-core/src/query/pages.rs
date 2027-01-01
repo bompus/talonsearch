@@ -58,6 +58,8 @@ pub struct HitPages {
 pub(crate) enum PrivateError {
     Damaged(crate::checked::Damaged),
     HalfPublished,
+    /// No private and primary view of one finished write.
+    Unpaired(io::ErrorKind, String),
 }
 
 impl PrivateError {
@@ -67,6 +69,7 @@ impl PrivateError {
             Self::HalfPublished => io::Error::other(
                 "private index is out of sync after a failed write; reopen the index to rebuild it",
             ),
+            Self::Unpaired(kind, why) => io::Error::new(*kind, why.clone()),
         }
     }
 }
@@ -77,6 +80,8 @@ impl PrivateError {
 pub struct IndexState {
     pub(crate) primary: Arc<EngineSnapshot>,
     pub(crate) private: Result<Option<(Arc<EngineSnapshot>, IndexSchema)>, PrivateError>,
+    /// Why `primary` cannot give the documents of hits in `private`. The two can be of different writes then.
+    pub(crate) unpaired: Option<PrivateError>,
 }
 
 impl fmt::Debug for IndexState {
@@ -86,6 +91,21 @@ impl fmt::Debug for IndexState {
 }
 
 impl IndexState {
+    /// What `req` searches instead of the primary, if anything.
+    pub(crate) fn private_for(
+        &self,
+        req: &SearchRequest,
+    ) -> io::Result<Option<&(Arc<EngineSnapshot>, IndexSchema)>> {
+        if !req.include_private {
+            return Ok(None);
+        }
+        let private = self.private.as_ref().map_err(PrivateError::error)?;
+        match &self.unpaired {
+            Some(why) if req.include_docs => Err(why.error()),
+            _ => Ok(private.as_ref()),
+        }
+    }
+
     /// A document as it was then.
     pub fn get_doc(&self, id: u64) -> io::Result<Option<DocInput>> {
         crate::whole(|| EngineCore::get_doc_in_snap(&self.primary, id))
@@ -170,12 +190,9 @@ impl HitPages {
             ));
         }
         schema.check_customer_filter(&req.filter)?;
-        let (snap, hydrate, mut priv_schema) = match state.private {
-            Ok(Some((ps, pschema))) if req.include_private => {
-                (ps, Some(state.primary), Some(pschema))
-            }
-            Err(why) if req.include_private => return Err(why.error()),
-            _ => (state.primary, None, None),
+        let (snap, hydrate, mut priv_schema) = match state.private_for(&req)?.cloned() {
+            Some((ps, pschema)) => (ps, Some(state.primary), Some(pschema)),
+            None => (state.primary, None, None),
         };
         if limit == Some(0) {
             return Ok((Vec::new(), None));
@@ -276,12 +293,9 @@ impl HitPages {
             ));
         }
         schema.check_customer_filter(&req.filter)?;
-        let (snap, hydrate, mut priv_schema) = match state.private {
-            Ok(Some((ps, pschema))) if req.include_private => {
-                (ps, Some(state.primary), Some(pschema))
-            }
-            Err(why) if req.include_private => return Err(why.error()),
-            _ => (state.primary, None, None),
+        let (snap, hydrate, mut priv_schema) = match state.private_for(&req)?.cloned() {
+            Some((ps, pschema)) => (ps, Some(state.primary), Some(pschema)),
+            None => (state.primary, None, None),
         };
         let clock = req.clock();
         let (req, near, schema_without_synonyms) = {

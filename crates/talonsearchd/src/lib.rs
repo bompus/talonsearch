@@ -2381,10 +2381,12 @@ fn dispatch_heterogeneous_msearch(
             }
         }
     }
-    let searches: Vec<_> = match resolved.iter().map(|(_, eng, _)| eng.search_now()).collect() {
-        Ok(searches) => searches,
-        Err(e) => return write_failed(json_buf, INDEX_DAMAGED, &e),
-    };
+    let searches: Vec<_> =
+        match resolved.iter().map(|(_, eng, _)| eng.search_now_within(deadline.as_ref())).collect()
+        {
+            Ok(searches) => searches,
+            Err(e) => return write_failed(json_buf, INDEX_DAMAGED, &e),
+        };
     let run = |(idx, (slot, req)): (usize, &(usize, SearchRequest))| {
         let (name, eng, _) = &resolved[*slot];
         reg.search_with(&searches[*slot], name, eng, req).map_err(|e| (idx, e))
@@ -4383,7 +4385,7 @@ fn dispatch_http_with_admitted(
                     }
                 }
             }
-            let search = match eng.search_now() {
+            let search = match eng.search_now_within(deadline.as_ref()) {
                 Ok(search) => search,
                 Err(e) => return write_failed(json_buf, INDEX_DAMAGED, &e),
             };

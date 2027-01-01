@@ -3255,17 +3255,19 @@ impl EngineCore {
             std::thread::yield_now();
         }
         ticks.look();
-        Err(lasting.or_else(|| self.unreadable_for_pair()).unwrap_or_else(|| match has_writer {
-            Ok(true) => changed(),
-            Ok(false) => left_by_writer(),
-            // There can be one, so another try can help.
-            Err(e) => busy(&format!("{}; {e}", changed())),
-        }))
+        Err(lasting.or_else(|| self.unreadable_for_pair(&ticks)).unwrap_or_else(
+            || match has_writer {
+                Ok(true) => changed(),
+                Ok(false) => left_by_writer(),
+                // There can be one, so another try can help.
+                Err(e) => busy(&format!("{}; {e}", changed())),
+            },
+        ))
     }
 
     /// An error when a live reader cannot open one of the files that the newest private and primary
     /// snapshots are read from, or that tell whether they belong together.
-    fn unreadable_for_pair(&self) -> Option<std::io::Error> {
+    fn unreadable_for_pair(&self, ticks: &crate::clock::Ticks<'_>) -> Option<std::io::Error> {
         self.shm_reader.as_ref()?;
         let mut files = vec![PathBuf::from("private").join(PRIVATE_SYNC_FILE)];
         for part in ["", "private"].map(Path::new) {
@@ -3278,6 +3280,8 @@ impl EngineCore {
             }
         }
         files.into_iter().find_map(|name| {
+            // An index can have many.
+            ticks.look();
             let e = own_file::open_read_regular(&self.root_dir.join(&name)).err()?;
             // The writer replaces these files, and a missing one is not refused.
             (e.kind() != ErrorKind::NotFound).then(|| {
@@ -3376,17 +3380,22 @@ impl EngineCore {
         &self,
     ) -> std::io::Result<impl Fn(&SearchRequest) -> std::io::Result<SearchResponse> + Sync + '_>
     {
-        let IndexState { primary: s, private } = self.state()?;
+        self.search_now_within(None)
+    }
+
+    /// As [`search_now`](Self::search_now), and fails with a timeout when `deadline`, that of the whole request,
+    /// is over before the index could be looked at. Each search still has to get it in its own request.
+    pub fn search_now_within(
+        &self,
+        deadline: Option<&Deadline>,
+    ) -> std::io::Result<impl Fn(&SearchRequest) -> std::io::Result<SearchResponse> + Sync + '_>
+    {
+        let state = self.state_within(deadline)?;
         let keys = self.mapper.has_string_ids();
         Ok(move |req: &SearchRequest| {
             self.schema.check_customer_filter(&req.filter)?;
             whole(|| {
-                let private = if req.include_private {
-                    private.as_ref().map_err(query::PrivateError::error)?.as_ref()
-                } else {
-                    None
-                };
-                if let Some((private, schema)) = private {
+                if let Some((private, schema)) = state.private_for(req)? {
                     let clock = req.clock();
                     let run = |req: &SearchRequest| {
                         let EngineSnapshot { segments, tombstones, l0, .. } = &**private;
@@ -3394,8 +3403,9 @@ impl EngineCore {
                             segments, tombstones, l0, schema, req, keys, false, &clock,
                         )
                     };
-                    return Self::run_private(&s, req, &clock, run);
+                    return Self::run_private(&state.primary, req, &clock, run);
                 }
+                let s = &state.primary;
                 let mut resp = execute_search_multi(
                     &s.segments,
                     &s.tombstones,
@@ -3472,10 +3482,31 @@ impl EngineCore {
 
     /// The index as it is now.
     pub fn state(&self) -> std::io::Result<IndexState> {
-        // Capture the companion before the primary so upserted documents are present
-        // in the primary. A batch can still serve its public queries without the companion.
+        self.state_within(None)
+    }
+
+    fn state_within(&self, deadline: Option<&Deadline>) -> std::io::Result<IndexState> {
+        // It looks a few times at most, so without a deadline this needs no limit.
+        let clock = crate::clock::Clock::new(Some(0), deadline);
+        let mut pair = None;
+        let mut unpaired = None;
         let private = match whole(|| {
+            crate::clock::Ticks::new(&clock).look();
             let Some(engine) = self.private_engine()? else { return Ok(None) };
+            match whole(|| self.pin_private_pair(&engine, &clock)) {
+                Ok((private, primary)) => {
+                    pair = Some(primary);
+                    return Ok(Some((private, engine.schema.clone())));
+                }
+                Err(e) if is_search_timeout(&e) => return Err(e),
+                Err(e) => {
+                    unpaired = Some(match checked::known(&e) {
+                        Some(why) => query::PrivateError::Damaged(why),
+                        None => query::PrivateError::Unpaired(e.kind(), e.to_string()),
+                    });
+                }
+            }
+            // The other searches do not need a pair.
             engine.maybe_refresh_reader()?;
             Ok(Some((engine.snap.load_full(), engine.schema.clone())))
         }) {
@@ -3490,8 +3521,13 @@ impl EngineCore {
                 }
             }
         };
-        whole(|| self.maybe_refresh_reader())?;
-        Ok(IndexState { primary: self.snap.load_full(), private })
+        let primary = if let Some(primary) = pair {
+            primary
+        } else {
+            whole(|| self.maybe_refresh_reader())?;
+            self.snap.load_full()
+        };
+        Ok(IndexState { primary, private, unpaired })
     }
 
     /// Finds the IDs of all documents that `req` matches, `limit` of them at most when there is one. They
@@ -6929,6 +6965,29 @@ mod tests {
         eng.private.as_ref().unwrap().load().delete_live(1).unwrap();
         // The writer could still go on.
         assert_eq!(reader.search(&req).unwrap_err().kind(), ErrorKind::ResourceBusy);
+        for engine in [&reader, &eng] {
+            let batch = engine.search_now().unwrap();
+            assert_eq!(batch(&req).unwrap_err().kind(), ErrorKind::ResourceBusy);
+            // The time of the whole request is over, and another try would not get more of it.
+            let over = Deadline::after(1);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            assert!(is_search_timeout(&engine.search_now_within(Some(&over)).err().unwrap()));
+            let state = || engine.state().unwrap();
+            let by_id = |hit: &SearchHit| hit.id.to_string();
+            for refused in [
+                engine.first_hits_in(state(), req.clone(), None),
+                engine.first_hits_by(state(), req.clone(), &by_id, false),
+            ] {
+                assert_eq!(refused.unwrap_err().kind(), ErrorKind::ResourceBusy);
+            }
+            // Searches that need no document from the other index go on.
+            let only_ids = SearchRequest { include_docs: false, ..req.clone() };
+            assert_eq!(batch(&only_ids).unwrap().hits.len(), 1);
+            assert_eq!(engine.first_hits(only_ids, None).unwrap().0.len(), 1);
+            let public =
+                SearchRequest { include_docs: true, ..crate::parser::parse_query("item", 10) };
+            assert_eq!(batch(&public).unwrap().hits.len(), 2);
+        }
         drop(eng);
         let several = SeveralIndexes::new(vec![("a", &reader)]).unwrap();
         for refused in [reader.search(&req), reader.search_unclamped(&req), several.search(&req)] {
