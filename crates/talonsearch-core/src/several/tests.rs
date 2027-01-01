@@ -859,6 +859,47 @@ fn a_two_write_move_is_seen_between_its_writes_and_never_torn() {
     });
 }
 
+/// Delete the only match immediately after its snapshot is pinned. An explicit private
+/// request keeps that snapshot even on a public-only schema. Ordinary requests retry.
+#[test]
+fn explicit_private_capture_on_public_indexes_takes_one_pass() {
+    let dir = TempDir::of("several", "public_one_pass", false);
+    let schema = IndexSchema::default();
+    assert!(!schema.fields.has_private());
+    let (a, b) = (dir.create("a", &schema), dir.create("b", &schema));
+    let several = SeveralIndexes::new(vec![("a", &a), ("b", &b)]).unwrap();
+    let prepare = || {
+        a.upsert_batch_live(vec![DocInput {
+            id: 7,
+            title: "quixotic".to_owned(),
+            ..DocInput::default()
+        }])
+        .unwrap();
+        *a.crash_test.lock() = Some(std::sync::Arc::new(|core, at, _| {
+            if at == "after pinning an index" {
+                *core.crash_test.lock() = None;
+                core.delete_live(7).unwrap();
+            }
+        }));
+    };
+    for include_private in [false, true] {
+        prepare();
+        let mut search = parse_query("quixotic", 10);
+        search.include_private = include_private;
+        let hits = several.search(&search).unwrap().total_hits;
+        assert!(a.crash_test.lock().is_none());
+        prepare();
+        let mut complete = CompleteRequest::new("quix");
+        complete.include_private = include_private;
+        let words = several.complete(&complete).unwrap().completions;
+        assert!(a.crash_test.lock().is_none());
+        assert_eq!(
+            (hits, words),
+            if include_private { (1, vec!["quixotic".to_owned()]) } else { (0, vec![]) }
+        );
+    }
+}
+
 /// Capture never waits for a writer: beside a writer paused mid-ingest under its write lock,
 /// search and complete answer from the pre-write snapshots promptly, even with a 20 ms limit.
 #[test]

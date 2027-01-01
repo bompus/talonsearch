@@ -78,11 +78,16 @@ impl<'a> SeveralIndexes<'a> {
         self.engines[0].schema()
     }
 
+    fn pin(engine: &crate::EngineCore) -> Arc<EngineSnapshot> {
+        let snapshot = engine.snap.load_full();
+        engine.crash_point("after pinning an index", Some(&snapshot));
+        snapshot
+    }
+
     /// What each index has now, plus the companion full-view schema when `include_private` is active.
     ///
-    /// With `include_private` this is the previous per-index capture, unchanged: each companion
-    /// is refreshed and pinned in turn, and `search` pins the primaries afterwards for hydration
-    /// with the same plain capture. Neither retries nor charges `clock`.
+    /// With `include_private`, pin each companion in turn, or each primary if there are
+    /// no private fields. Document hydration also pins the primaries in a single pass.
     ///
     /// Without it, capture is optimistic and never waits for a writer: refresh every reader
     /// once, load every snapshot, load them all again, and accept the first set only if every
@@ -103,7 +108,7 @@ impl<'a> SeveralIndexes<'a> {
         clock: &Clock,
     ) -> io::Result<(Vec<Arc<EngineSnapshot>>, Option<IndexSchema>)> {
         if include_private {
-            return self.plain(true);
+            return self.plain(self.schema().fields.has_private());
         }
         crate::clock::Ticks::new(clock).look();
         for &engine in &self.engines {
@@ -112,7 +117,7 @@ impl<'a> SeveralIndexes<'a> {
         loop {
             crate::clock::Ticks::new(clock).look();
             let first: Vec<Arc<EngineSnapshot>> =
-                self.engines.iter().map(|e| e.snap.load_full()).collect();
+                self.engines.iter().map(|e| Self::pin(e)).collect();
             // The second pass compares on the fly and keeps no snapshots of its own.
             let same =
                 self.engines.iter().zip(&first).all(|(e, a)| Arc::ptr_eq(a, &e.snap.load_full()));
@@ -139,7 +144,7 @@ impl<'a> SeveralIndexes<'a> {
             if include_private && priv_schema.is_none() {
                 priv_schema = Some(target.schema().clone());
             }
-            snaps.push(target.snap.load_full());
+            snaps.push(Self::pin(target));
         }
         Ok((snaps, priv_schema))
     }
@@ -155,16 +160,14 @@ impl<'a> SeveralIndexes<'a> {
             )));
         }
         whole(|| {
-            let use_private = req.include_private && self.schema().fields.has_private();
             // One clock for capture and execution, so both share the request's time budget.
             let clock = req.clock();
             // Snapshot companion views before primary so upserted docs are always present in primary.
-            let (now, priv_schema) = self.now(use_private, &clock)?;
-            let primary_now =
-                if use_private && req.include_docs { Some(self.plain(false)?.0) } else { None };
+            let (now, priv_schema) = self.now(req.include_private, &clock)?;
+            let want_docs = priv_schema.is_some() && req.include_docs;
+            let primary_now = if want_docs { Some(self.plain(false)?.0) } else { None };
             let keys = self.mapper().has_string_ids();
             let req = &*self.with_number(req);
-            let want_docs = use_private && req.include_docs;
             let allow_first = want_docs && req.clock().used_bytes() == 0;
             let effective = if want_docs {
                 Cow::Owned(SearchRequest { include_docs: false, ..req.clone() })
@@ -240,9 +243,8 @@ impl<'a> SeveralIndexes<'a> {
     pub fn complete(&self, req: &CompleteRequest) -> io::Result<Completions> {
         self.schema().check_customer_filter(&req.filter)?;
         whole(|| {
-            let use_private = req.include_private && self.schema().fields.has_private();
             let clock = req.clock();
-            let (now, priv_schema) = self.now(use_private, &clock)?;
+            let (now, priv_schema) = self.now(req.include_private, &clock)?;
             let limit = req.limit.clamp(1, MAX_COMPLETIONS);
             let parts = self.parts(&now, &clock);
             let schema = priv_schema.as_ref().unwrap_or_else(|| self.schema());
