@@ -5646,8 +5646,7 @@ struct MdInlineScratch {
     tail_index: InlineTailIndex,
     bracket_stack: Vec<BracketFrame>,
     close_bracket: FxHashMap<usize, (usize, bool)>,
-    /// `(open, close, tail_end)` sorted by `open` before passes 2 and 3.
-    link_tails: Vec<(usize, usize, usize)>,
+    link_tails: FxHashMap<usize, (usize, usize)>,
     skip_at: FxHashMap<usize, usize>,
     star_openers: Vec<DelimRun>,
     under_openers: Vec<DelimRun>,
@@ -5657,10 +5656,78 @@ struct MdInlineScratch {
     ref_label_buf: String,
 }
 
-/// `(start_or_open, mid, end)` lookup in a vector sorted by its first element.
+/// Forward-only cursor over `(start, mid, end)` spans sorted by start. `get` peeks: it
+/// skips spans starting before `key` and returns the span at `key` without consuming it,
+/// so repeated queries at the same key (the `!` then `[` of an image link) both hit. The
+/// index only moves forward across a pass, keeping lookups amortized O(1) per span.
+struct SpanCursor<'a> {
+    spans: &'a [(usize, usize, usize)],
+    idx: usize,
+}
+
+impl<'a> SpanCursor<'a> {
+    fn new(spans: &'a [(usize, usize, usize)]) -> Self {
+        Self { spans, idx: 0 }
+    }
+
+    #[inline]
+    fn get(&mut self, key: usize) -> Option<(usize, usize)> {
+        while self.idx < self.spans.len() && self.spans[self.idx].0 < key {
+            self.idx += 1;
+        }
+        self.spans.get(self.idx).filter(|e| e.0 == key).map(|e| (e.1, e.2))
+    }
+}
+
+fn probe_backslash(s: &[u8]) -> Option<usize> {
+    memchr::memchr(b'\\', s)
+}
+
+fn probe_backslash_backtick(s: &[u8]) -> Option<usize> {
+    memchr::memchr2(b'\\', b'`', s)
+}
+
+fn probe_open_bracket(s: &[u8]) -> Option<usize> {
+    memchr::memchr(b'[', s)
+}
+
+fn probe_close_bracket(s: &[u8]) -> Option<usize> {
+    memchr::memchr(b']', s)
+}
+
+fn probe_brackets_bang(s: &[u8]) -> Option<usize> {
+    memchr::memchr3(b'[', b']', b'!', s)
+}
+
+fn probe_trio(s: &[u8]) -> Option<usize> {
+    memchr::memchr3(b'\\', b'`', b'[', s)
+}
+
+fn probe_delims(s: &[u8]) -> Option<usize> {
+    memchr::memchr3(b'*', b'_', b'~', s)
+}
+
+/// One jump probe's cached next hit: `Some(Some(pos))` is the next hit at `pos`,
+/// `Some(None)` means the suffix is exhausted (never rescanned), and `None` means not
+/// yet computed. A cached hit behind the scan position is recomputed forward from
+/// there, so each probe scans every byte at most once across a whole pass.
+type ProbeCache = Option<Option<usize>>;
+
 #[inline]
-fn sorted_span_get(v: &[(usize, usize, usize)], key: usize) -> Option<(usize, usize)> {
-    v.binary_search_by_key(&key, |e| e.0).ok().map(|idx| (v[idx].1, v[idx].2))
+fn cached_next(
+    cache: &mut ProbeCache,
+    bytes: &[u8],
+    from: usize,
+    probe: fn(&[u8]) -> Option<usize>,
+) -> Option<usize> {
+    match cache {
+        Some(Some(pos)) if *pos >= from => return Some(*pos),
+        Some(None) => return None,
+        _ => {}
+    }
+    let hit = probe(&bytes[from..]).map(|off| from + off);
+    *cache = Some(hit);
+    hit
 }
 
 struct DelimRun {
@@ -5841,6 +5908,10 @@ fn strip_inline_markdown_into<F: FnMut(&str)>(
             scratch.close_bracket.clear();
         }
 
+        let mut probe_bs: ProbeCache = None;
+        let mut probe_open: ProbeCache = None;
+        let mut probe_trio_cache: ProbeCache = None;
+        let mut probe_close: ProbeCache = None;
         let mut i = 0usize;
         while i < bytes.len() {
             match bytes[i] {
@@ -5877,7 +5948,7 @@ fn strip_inline_markdown_into<F: FnMut(&str)>(
                             if let Some(tail_end) =
                                 parse_inline_link_tail(bytes, i + 1, &scratch.tail_index)
                             {
-                                scratch.link_tails.push((frame.open, i, tail_end));
+                                scratch.link_tails.insert(frame.open, (i, tail_end));
                                 i = tail_end;
                                 continue;
                             }
@@ -5887,46 +5958,41 @@ fn strip_inline_markdown_into<F: FnMut(&str)>(
                 }
                 _ => {
                     i += 1;
+                    // Cached probes: each scans its suffix at most once across the pass.
+                    // A `]` with no open bracket changes nothing, so it need not stop the jump.
+                    let mut next = bytes.len();
                     if !has_backtick && !has_backslash {
-                        // A `]` with no open bracket changes nothing, so it need not stop the jump.
-                        i = if scratch.bracket_stack.is_empty() {
-                            memchr::memchr(b'[', &bytes[i..])
-                        } else {
-                            memchr::memchr2(b'[', b']', &bytes[i..])
+                        if let Some(p) = cached_next(&mut probe_open, bytes, i, probe_open_bracket)
+                        {
+                            next = next.min(p);
                         }
-                        .map_or(bytes.len(), |off| i + off);
                     } else if !has_bracket {
-                        i = memchr::memchr2(b'\\', b'`', &bytes[i..])
-                            .map_or(bytes.len(), |off| i + off);
-                    } else {
-                        let first_off = memchr::memchr3(b'\\', b'`', b'[', &bytes[i..]);
-                        let second_off = if scratch.bracket_stack.is_empty() {
-                            None
-                        } else {
-                            memchr::memchr(b']', &bytes[i..])
-                        };
-                        i += match (first_off, second_off) {
-                            (Some(left_off), Some(right_off)) => left_off.min(right_off),
-                            (Some(only_off), None) | (None, Some(only_off)) => only_off,
-                            (None, None) => bytes.len() - i,
-                        };
+                        if let Some(p) =
+                            cached_next(&mut probe_bs, bytes, i, probe_backslash_backtick)
+                        {
+                            next = next.min(p);
+                        }
+                    } else if let Some(p) = cached_next(&mut probe_trio_cache, bytes, i, probe_trio)
+                    {
+                        next = next.min(p);
                     }
+                    if has_bracket && !scratch.bracket_stack.is_empty() {
+                        if let Some(p) =
+                            cached_next(&mut probe_close, bytes, i, probe_close_bracket)
+                        {
+                            next = next.min(p);
+                        }
+                    }
+                    i = next;
                 }
             }
         }
 
-        scratch.link_tails.sort_unstable_by_key(|e| e.0);
-
         // Resolve defined reference links (`[text][ref]`, `[label][]`, shortcut `[label]`) once
         // for brackets that did not already parse as a valid inline `[text](...)` link.
-        // The sorted inline-tail prefix stays searchable while ref tails append after it.
         if need_refs {
-            let inline_tail_count = scratch.link_tails.len();
             for (&open, &(close, has_inner)) in &scratch.close_bracket {
-                if scratch.link_tails[..inline_tail_count]
-                    .binary_search_by_key(&open, |e| e.0)
-                    .is_ok()
-                {
+                if scratch.link_tails.contains_key(&open) {
                     continue;
                 }
                 let next = close + 1;
@@ -5940,7 +6006,7 @@ fn strip_inline_markdown_into<F: FnMut(&str)>(
                                     &mut scratch.ref_label_buf,
                                 )
                             {
-                                scratch.link_tails.push((open, close, end + 1));
+                                scratch.link_tails.insert(open, (close, end + 1));
                             }
                         } else if !ref_has_inner
                             && matches_defined_ref_label_buf(
@@ -5949,7 +6015,7 @@ fn strip_inline_markdown_into<F: FnMut(&str)>(
                                 &mut scratch.ref_label_buf,
                             )
                         {
-                            scratch.link_tails.push((open, close, end + 1));
+                            scratch.link_tails.insert(open, (close, end + 1));
                         }
                         continue;
                     }
@@ -5961,10 +6027,9 @@ fn strip_inline_markdown_into<F: FnMut(&str)>(
                         &mut scratch.ref_label_buf,
                     )
                 {
-                    scratch.link_tails.push((open, close, close + 1));
+                    scratch.link_tails.insert(open, (close, close + 1));
                 }
             }
-            scratch.link_tails.sort_unstable_by_key(|e| e.0);
         }
     }
 
@@ -5985,6 +6050,12 @@ fn strip_inline_markdown_into<F: FnMut(&str)>(
         scratch.tilde_openers.clear();
 
         let simple_delim_scan = !has_code_spans && !has_link_tails && !has_backslash;
+        let mut code_cursor = SpanCursor::new(&scratch.code_spans);
+        let probe_a: fn(&[u8]) -> Option<usize> =
+            if has_code_spans { probe_backslash_backtick } else { probe_backslash };
+        let mut cache_a: ProbeCache = None;
+        let mut cache_b: ProbeCache = None;
+        let mut cache_c: ProbeCache = None;
         let mut i = 0usize;
         while i < bytes.len() {
             match bytes[i] {
@@ -5999,7 +6070,7 @@ fn strip_inline_markdown_into<F: FnMut(&str)>(
                     i += 2;
                 }
                 b'`' if has_code_spans => {
-                    if let Some((_, after)) = sorted_span_get(&scratch.code_spans, i) {
+                    if let Some((_, after)) = code_cursor.get(i) {
                         i = after;
                     } else {
                         while i < bytes.len() && bytes[i] == b'`' {
@@ -6008,7 +6079,7 @@ fn strip_inline_markdown_into<F: FnMut(&str)>(
                     }
                 }
                 b'!' if has_link_tails && bytes.get(i + 1) == Some(&b'[') => {
-                    if let Some((close, after)) = sorted_span_get(&scratch.link_tails, i + 1) {
+                    if let Some(&(close, after)) = scratch.link_tails.get(&(i + 1)) {
                         scratch.skip_at.insert(close, after);
                         i += 2;
                     } else {
@@ -6016,7 +6087,7 @@ fn strip_inline_markdown_into<F: FnMut(&str)>(
                     }
                 }
                 b'[' if has_link_tails => {
-                    if let Some((close, after)) = sorted_span_get(&scratch.link_tails, i) {
+                    if let Some(&(close, after)) = scratch.link_tails.get(&i) {
                         scratch.skip_at.insert(close, after);
                     }
                     i += 1;
@@ -6101,33 +6172,32 @@ fn strip_inline_markdown_into<F: FnMut(&str)>(
                     } else if !has_code_spans && !has_link_tails {
                         // Only backslash escapes and delimiters need arm processing here; the
                         // code-span/link arms are inactive without their maps.
-                        let delim_off = memchr::memchr3(b'*', b'_', b'~', &bytes[i..]);
-                        let backslash_off = memchr::memchr(b'\\', &bytes[i..]);
-                        i += match (delim_off, backslash_off) {
-                            (Some(left_off), Some(right_off)) => left_off.min(right_off),
-                            (Some(only_off), None) | (None, Some(only_off)) => only_off,
-                            (None, None) => bytes.len() - i,
-                        };
+                        let mut next = bytes.len();
+                        if let Some(p) = cached_next(&mut cache_a, bytes, i, probe_a) {
+                            next = next.min(p);
+                        }
+                        if let Some(p) = cached_next(&mut cache_c, bytes, i, probe_delims) {
+                            next = next.min(p);
+                        }
+                        i = next;
                     } else {
                         // Jump to the next byte any arm above can act on, per active feature.
-                        let mut next_off = bytes.len() - i;
-                        let first_off = if has_code_spans {
-                            memchr::memchr2(b'\\', b'`', &bytes[i..])
-                        } else {
-                            memchr::memchr(b'\\', &bytes[i..])
-                        };
-                        if let Some(off) = first_off {
-                            next_off = next_off.min(off);
+                        // Cached probes scan each suffix at most once (see `cached_next`).
+                        let mut next = bytes.len();
+                        if let Some(p) = cached_next(&mut cache_a, bytes, i, probe_a) {
+                            next = next.min(p);
                         }
                         if has_link_tails {
-                            if let Some(off) = memchr::memchr3(b'[', b']', b'!', &bytes[i..]) {
-                                next_off = next_off.min(off);
+                            if let Some(p) =
+                                cached_next(&mut cache_b, bytes, i, probe_brackets_bang)
+                            {
+                                next = next.min(p);
                             }
                         }
-                        if let Some(off) = memchr::memchr3(b'*', b'_', b'~', &bytes[i..]) {
-                            next_off = next_off.min(off);
+                        if let Some(p) = cached_next(&mut cache_c, bytes, i, probe_delims) {
+                            next = next.min(p);
                         }
-                        i += next_off;
+                        i = next;
                     }
                 }
             }
@@ -6150,6 +6220,12 @@ fn strip_inline_markdown_into<F: FnMut(&str)>(
         scratch.prose.clear();
     }
 
+    let mut code_cursor = SpanCursor::new(&scratch.code_spans);
+    let probe_a3: fn(&[u8]) -> Option<usize> =
+        if has_code_spans { probe_backslash_backtick } else { probe_backslash };
+    let mut cache_a3: ProbeCache = None;
+    let mut cache_b3: ProbeCache = None;
+    let mut cache_c3: ProbeCache = None;
     let mut i = 0usize;
     let mut run_start = 0usize;
 
@@ -6182,38 +6258,35 @@ fn strip_inline_markdown_into<F: FnMut(&str)>(
             if has_code_spans || has_link_tails {
                 // Jump to the next byte an arm below can act on, per active feature:
                 // escapes always; backticks with code spans; links with link tails;
-                // delimiters only when some were stripped.
-                let mut next_off = bytes.len() - i;
-                let first_off = if has_code_spans {
-                    memchr::memchr2(b'\\', b'`', &bytes[i..])
-                } else {
-                    memchr::memchr(b'\\', &bytes[i..])
-                };
-                if let Some(off) = first_off {
-                    next_off = next_off.min(off);
+                // delimiters only when some were stripped. Cached probes scan each
+                // suffix at most once (see `cached_next`).
+                let mut next = bytes.len();
+                if let Some(p) = cached_next(&mut cache_a3, bytes, i, probe_a3) {
+                    next = next.min(p);
                 }
                 if has_link_tails {
-                    if let Some(off) = memchr::memchr3(b'[', b']', b'!', &bytes[i..]) {
-                        next_off = next_off.min(off);
+                    if let Some(p) = cached_next(&mut cache_b3, bytes, i, probe_brackets_bang) {
+                        next = next.min(p);
                     }
                 }
                 if any_stripped {
-                    if let Some(off) = memchr::memchr3(b'*', b'_', b'~', &bytes[i..]) {
-                        next_off = next_off.min(off);
+                    if let Some(p) = cached_next(&mut cache_c3, bytes, i, probe_delims) {
+                        next = next.min(p);
                     }
                 }
-                i += next_off;
+                i = next;
             } else if any_stripped {
                 // Only backslash escapes and stripped delimiters need processing here.
-                let delim_off = memchr::memchr3(b'*', b'_', b'~', &bytes[i..]);
-                let backslash_off = memchr::memchr(b'\\', &bytes[i..]);
-                i += match (delim_off, backslash_off) {
-                    (Some(left_off), Some(right_off)) => left_off.min(right_off),
-                    (Some(only_off), None) | (None, Some(only_off)) => only_off,
-                    (None, None) => bytes.len() - i,
-                };
+                let mut next = bytes.len();
+                if let Some(p) = cached_next(&mut cache_c3, bytes, i, probe_delims) {
+                    next = next.min(p);
+                }
+                if let Some(p) = cached_next(&mut cache_a3, bytes, i, probe_a3) {
+                    next = next.min(p);
+                }
+                i = next;
             } else {
-                i = memchr::memchr(b'\\', &bytes[i..]).map_or(bytes.len(), |off| i + off);
+                i = cached_next(&mut cache_a3, bytes, i, probe_backslash).unwrap_or(bytes.len());
             }
             continue;
         }
@@ -6245,7 +6318,7 @@ fn strip_inline_markdown_into<F: FnMut(&str)>(
                 run_start = i;
             }
             b'`' if has_code_spans => {
-                if let Some((end, after)) = sorted_span_get(&scratch.code_spans, i) {
+                if let Some((end, after)) = code_cursor.get(i) {
                     let mut ticks = 1usize;
                     while i + ticks < bytes.len() && bytes[i + ticks] == b'`' {
                         ticks += 1;
@@ -6262,7 +6335,7 @@ fn strip_inline_markdown_into<F: FnMut(&str)>(
                 }
             }
             b'!' if has_link_tails && bytes.get(i + 1) == Some(&b'[') => {
-                if let Some((close, after)) = sorted_span_get(&scratch.link_tails, i + 1) {
+                if let Some(&(close, after)) = scratch.link_tails.get(&(i + 1)) {
                     flush_run!(i);
                     scratch.skip_at.insert(close, after);
                     i += 2;
@@ -6272,7 +6345,7 @@ fn strip_inline_markdown_into<F: FnMut(&str)>(
                 }
             }
             b'[' if has_link_tails => {
-                if let Some((close, after)) = sorted_span_get(&scratch.link_tails, i) {
+                if let Some(&(close, after)) = scratch.link_tails.get(&i) {
                     flush_run!(i);
                     scratch.skip_at.insert(close, after);
                     i += 1;
@@ -7632,6 +7705,87 @@ echo "real_code_output"
             strip_inline_markdown("See [![Logo](logo.png)](https://example.com) and `page_url`."),
             "See Logo and page_url."
         );
+    }
+
+    #[test]
+    fn inline_stripping_is_linear_on_link_plus_emphasis_without_backslash() {
+        // A valid link activates the link-aware jumps in passes 2 and 3; with no
+        // backslash anywhere, an uncached backslash probe rescans the suffix per gap.
+        let mut input = String::from("[guide](/target) ");
+        for _ in 0..300_000 {
+            input.push_str("*a* ");
+        }
+        let started = Instant::now();
+        let out = strip_inline_markdown(&input);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "link-plus-emphasis took {:?} on {} bytes",
+            started.elapsed(),
+            input.len()
+        );
+        assert!(out.starts_with("guide a a a"), "unexpected output start: {out:.40}");
+        assert_eq!(out.matches('a').count(), 300_000);
+    }
+
+    #[test]
+    fn inline_stripping_is_linear_on_unmatched_brackets_with_code_spans() {
+        // Unmatched `[` keeps the bracket stack open; code spans in every repetition
+        // keep pass 1 probing for a `]` that never comes.
+        let mut input = String::with_capacity(200_000 * 9);
+        for _ in 0..200_000 {
+            input.push_str("a[x `y` ");
+        }
+        let started = Instant::now();
+        let out = strip_inline_markdown(&input);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "unmatched-brackets-with-code took {:?} on {} bytes",
+            started.elapsed(),
+            input.len()
+        );
+        assert_eq!(out.matches('x').count(), 200_000);
+    }
+
+    #[test]
+    fn inline_stripping_is_linear_on_repeated_code_spans_and_emphasis() {
+        // Many short code spans (lookup-heavy) and many emphasized words (delimiter
+        // matching plus the emission backslash probe) stay linear.
+        let code_spans = "`x` ".repeat(100_000);
+        let started = Instant::now();
+        let out = strip_inline_markdown(&code_spans);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "repeated code spans took {:?} on {} bytes",
+            started.elapsed(),
+            code_spans.len()
+        );
+        assert_eq!(out.matches('x').count(), 100_000);
+
+        let emphasis = "*word* ".repeat(300_000);
+        let started = Instant::now();
+        let out = strip_inline_markdown(&emphasis);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "repeated emphasis took {:?} on {} bytes",
+            started.elapsed(),
+            emphasis.len()
+        );
+        assert_eq!(out.matches("word").count(), 300_000);
+
+        // Repeated defined reference links resolve through the same linear path.
+        let mut md = String::from("# Refs\n\n");
+        for _ in 0..50_000 {
+            md.push_str("[x][r] ");
+        }
+        md.push_str("\n\n[r]: /url\n");
+        let started = Instant::now();
+        let docs = extract_markdown(&md, "/refs", "refs", true);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "repeated reference links took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(docs.iter().map(|d| d.body.matches('x').count()).sum::<usize>(), 50_000);
     }
 
     #[test]
