@@ -712,9 +712,8 @@ pub struct EngineCore {
     /// Last primary `(generation, wal_offset)` confirmed committed into `private/`. Serializes
     /// updates to `private/primary.sync` so `sync_wal` and maintenance never stamp ahead of it.
     private_synced: Mutex<Option<(u64, u64)>>,
-    /// Last `(private, primary)` snapshot pair verified consistent by `pin_private_pair`.
-    /// Served as-is while a writer is mid-publish or this reader's directory was replaced,
-    /// so pinning never waits on a writer.
+    /// A live reader can keep its verified pair if its original directory is replaced
+    /// and neither mapped index has advanced. Attached searches never use this cache.
     pinned_private_pair: Mutex<Option<(Arc<EngineSnapshot>, Arc<EngineSnapshot>)>>,
     #[cfg(test)]
     crash_test: Mutex<Option<maintenance::Hook>>,
@@ -2670,11 +2669,24 @@ impl EngineCore {
         primary_detached || priv_detached
     }
 
-    /// The retained verified pair, if this handle has ever pinned one. Only pairs that
-    /// passed every check in `pin_private_pair` are ever stored here, so serving one when
-    /// detached or mid-publish cannot resurrect an unverified straddle.
-    fn retained_pair(&self) -> Option<(Arc<EngineSnapshot>, Arc<EngineSnapshot>)> {
-        self.pinned_private_pair.lock().clone()
+    /// A replacement directory has its own versions. Check the original mappings instead.
+    /// A later write to either index can invalidate the customer's access to a cached hit.
+    fn detached_pair(
+        &self,
+        priv_eng: &TalonEngine,
+    ) -> Option<(Arc<EngineSnapshot>, Arc<EngineSnapshot>)> {
+        let shm = self.shm_reader.as_ref()?;
+        if !shm.is_replaced() && shm.is_still(&self.root_dir.join("state.shm")) {
+            return None;
+        }
+        let (private, primary) = self.pinned_private_pair.lock().clone()?;
+        if shm.snapshot_versions() != (primary.generation, primary.wal_offset)
+            || priv_eng.shm_reader.as_ref()?.snapshot_versions()
+                != (private.generation, private.wal_offset)
+        {
+            return None;
+        }
+        Some((private, primary))
     }
 
     /// Identity of the index directories this handle opened (device + inode of the primary
@@ -2709,10 +2721,9 @@ impl EngineCore {
     /// (`primary_provenance_ok`), and the index directory identity is unchanged across
     /// the capture (`pair_identity`, rechecked before caching). A few immediate attempts absorb a write completing
     /// mid-capture; the request clock is checked between attempts, so an expired deadline
-    /// returns the usual timeout error. If no attempt verifies — a writer is mid-publish,
-    /// paused, or this reader's directory was replaced — the last verified pair is served
-    /// as-is (stale but consistent, like a live reader's retained snapshot), and with no
-    /// verified pair yet the search fails closed at once instead of occupying a worker.
+    /// returns the usual timeout error. If no attempt verifies, an attached index fails
+    /// closed. A previous search may predate a completed ownership change. Only a reader
+    /// detached from its primary directory may reuse an unchanged pair.
     /// The stamp and both `state.shm` files are on disk, so this holds for cross-process
     /// live readers, not just in-process handles. This is the single-index capture a
     /// multi-index variant can reuse per index.
@@ -2731,13 +2742,13 @@ impl EngineCore {
         // and the clock is still honored first. With none retained, fail closed.
         if self.pair_detached(priv_eng) {
             ticks.look();
-            return self.retained_pair().ok_or_else(fail_closed);
+            return self.detached_pair(priv_eng).ok_or_else(fail_closed);
         }
         let identity = self.pair_identity(priv_eng);
         for _ in 0..3 {
             ticks.look();
             if self.pair_detached(priv_eng) {
-                return self.retained_pair().ok_or_else(fail_closed);
+                return self.detached_pair(priv_eng).ok_or_else(fail_closed);
             }
             let covered = self.private_covered_version();
             priv_eng.maybe_refresh_reader()?;
@@ -2754,15 +2765,14 @@ impl EngineCore {
                 && self.primary_provenance_ok(&primary)
             {
                 let pair = (priv_snap, primary);
-                *self.pinned_private_pair.lock() = Some(pair.clone());
+                if self.shm_reader.is_some() {
+                    *self.pinned_private_pair.lock() = Some(pair.clone());
+                }
                 return Ok(pair);
             }
             std::thread::yield_now();
         }
         ticks.look();
-        if self.pair_detached(priv_eng) || self.pinned_private_pair.lock().is_some() {
-            return self.retained_pair().ok_or_else(fail_closed);
-        }
         Err(fail_closed())
     }
 
@@ -5569,11 +5579,9 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// Pauses segment ingestion right after the primary generation is published but before the
-    /// companion ingests the batch. Neither search flavor may return the old companion's hit
-    /// hydrated with the replacement document, and neither may block on the writer: each
-    /// promptly serves the previously verified pair instead. Once the write completes, the
-    /// removed term no longer matches.
+    /// Prime a hydrated search, optionally reassign its document, then pause publication of
+    /// a segment between the primary and companion. Both search methods must finish without
+    /// the writer, and no completed reassignment may be rolled back by a cached response.
     #[test]
     fn include_private_pair_survives_paused_segment_ingest() {
         use std::sync::mpsc;
@@ -5581,163 +5589,87 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("talon_priv_pause_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let schema: IndexSchema = serde_json::from_value(serde_json::json!({
-            "fields": { "title": "title", "notes": "private" }
+            "fields": { "title": "title", "notes": "private", "shop": "customer" },
+            "require_customer_filter": true
         }))
         .unwrap();
-        let eng = TalonEngine::create_empty(&dir, schema).unwrap();
-        let doc = |title: &str, notes: &str| {
-            let payload = format!(r#"[{{"id":1,"title":"{title}","notes":"{notes}"}}]"#);
-            eng.mapper().parse_docs(payload.as_bytes()).unwrap()
+        let writer = TalonEngine::create_empty(&dir, schema).unwrap();
+        let doc = |id: u64, shop: u32, notes: &str| {
+            let data = serde_json::json!([{"id":id, "shop":shop, "title":"Item", "notes":notes}]);
+            writer.mapper().docs_from_value(data).unwrap()
         };
-        eng.upsert_batch_live(doc("Old Title", "oldterm")).unwrap();
-        eng.flush_l0(1).unwrap();
-        #[cfg(unix)]
-        let reader = TalonEngine::open_read_only_live(&dir).unwrap();
-        #[cfg(unix)]
-        let priv_arc = eng.private.as_ref().unwrap().load_full();
-
-        // Round 1: `search` querying the term the replacement batch removes.
-        // Round 2: `search_unclamped` querying the term round 1's batch removed.
-        // Round 3: same, through a live-reader handle (pair pinning must hold across handles,
-        // whose only shared state is the on-disk stamps).
-        #[allow(unused_mut, reason = "the not(unix) retain below mutates it")]
-        let mut rounds = [
-            ("Replacement Title", "newterm", "oldterm", false, false),
-            ("Final Title", "finalterm", "newterm", true, false),
-            ("Third Title", "thirdterm", "finalterm", true, true),
-        ]
-        .into_iter()
-        .collect::<Vec<_>>();
-        #[cfg(not(unix))]
-        rounds.retain(|&(_, _, _, _, via_reader)| !via_reader);
-        let mut prev_title = "Old Title";
-        for (title, notes, stale_term, unclamped, via_reader) in rounds {
-            let replacement = doc(title, notes);
-            // (paused, released) gate the hook waits on.
-            let gate = Arc::new((std::sync::Mutex::new((false, false)), std::sync::Condvar::new()));
-            let paused_once = std::sync::atomic::AtomicBool::new(false);
-            let hook_gate = Arc::clone(&gate);
-            // Writer-handle rounds pause right after the primary snapshot is stored. The
-            // reader round pauses the companion's own commit instead: by then the primary
-            // manifest and `state.shm` are published too, so the reader can see the new
-            // primary while the companion is still behind.
-            let pause_at = if via_reader { "before the manifest" } else { "after the log" };
-            let hook: maintenance::Hook = Arc::new(move |_core, at, _| {
-                if at == pause_at && !paused_once.swap(true, Ordering::SeqCst) {
-                    let mut state = hook_gate.0.lock().unwrap();
-                    state.0 = true;
-                    hook_gate.1.notify_all();
-                    while !state.1 {
-                        state = hook_gate.1.wait(state).unwrap();
+        let mut req = crate::parser::parse_query("oldterm", 10);
+        req.include_private = true;
+        req.include_docs = true;
+        req.filter.tenant_id = Some(1);
+        let mut failures = Vec::new();
+        for via_reader in [false, true] {
+            if via_reader && !cfg!(unix) {
+                continue;
+            }
+            for reassign in [false, true] {
+                writer.ingest_segment_from_docs(&doc(1, 1, "oldterm"), 1).unwrap();
+                let reader = via_reader.then(|| TalonEngine::open_read_only_live(&dir).unwrap());
+                let handle = reader.as_ref().unwrap_or(&writer);
+                let primed = handle.search(&req).unwrap();
+                assert_eq!(primed.hits.len(), 1);
+                assert_eq!(primed.hits[0].doc.as_ref().unwrap().tenant_id, 1);
+                let batch = if reassign {
+                    writer.ingest_segment_from_docs(&doc(1, 2, "oldterm"), 1).unwrap();
+                    // Leave the primed handle untouched until the unrelated write pauses.
+                    doc(2, 2, "unrelated")
+                } else {
+                    doc(1, 1, "newterm")
+                };
+                let companion = writer.private.as_ref().unwrap().load_full();
+                let (target, pause_at) = if via_reader {
+                    (&companion.core, "before the manifest")
+                } else {
+                    (&writer.core, "after the log")
+                };
+                let (paused, started) = mpsc::channel();
+                let (release, resume) = mpsc::channel::<()>();
+                let resume = std::sync::Mutex::new(resume);
+                *target.crash_test.lock() = Some(Arc::new(move |_, at, _| {
+                    if at == pause_at {
+                        let _ = paused.send(());
+                        let _ = resume.lock().unwrap().recv_timeout(Duration::from_secs(10));
                     }
-                }
-            });
-            #[cfg(unix)]
-            let target: Arc<EngineCore> =
-                if via_reader { Arc::clone(&priv_arc.core) } else { Arc::clone(&eng.core) };
-            #[cfg(not(unix))]
-            let target: Arc<EngineCore> = Arc::clone(&eng.core);
-            *target.crash_test.lock() = Some(hook);
-            let req = SearchRequest {
-                query: QueryKind::Terms {
-                    terms: vec![stale_term.into()],
-                    require_all: true,
-                    field_mask: FieldMask::All,
-                    highlight: false,
-                },
-                include_docs: true,
-                include_private: true,
-                ..Default::default()
-            };
-            // Prime this handle's retained verified pair with the pre-write state.
-            #[cfg(unix)]
-            let primed = if via_reader {
-                reader.search_unclamped(&req)
-            } else if unclamped {
-                eng.search_unclamped(&req)
-            } else {
-                eng.search(&req)
-            };
-            #[cfg(not(unix))]
-            let primed = if unclamped { eng.search_unclamped(&req) } else { eng.search(&req) };
-            let primed = primed.unwrap();
-            assert_eq!(primed.hits.len(), 1);
-            assert_eq!(primed.hits[0].doc.as_ref().unwrap().title, prev_title);
-            let eng = &eng;
-            #[cfg(unix)]
-            let reader = &reader;
-            let during = std::thread::scope(|scope| {
-                let writer = scope.spawn(|| eng.ingest_segment_from_docs(&replacement, 1));
-                {
-                    let mut state = gate.0.lock().unwrap();
-                    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-                    while !state.0 {
-                        assert!(std::time::Instant::now() < deadline, "writer never paused");
-                        state = gate.1.wait_timeout(state, Duration::from_millis(100)).unwrap().0;
-                    }
-                }
-                let (res_tx, res_rx) = mpsc::channel();
-                let req_ref = &req;
-                let searcher = scope.spawn(move || {
-                    let req = req_ref;
-                    #[cfg(unix)]
-                    let resp = if via_reader {
-                        reader.search_unclamped(req)
-                    } else if unclamped {
-                        eng.search_unclamped(req)
-                    } else {
-                        eng.search(req)
-                    };
-                    #[cfg(not(unix))]
-                    let resp =
-                        if unclamped { eng.search_unclamped(&req) } else { eng.search(&req) };
-                    let _ = res_tx.send(resp);
+                }));
+                let during = std::thread::scope(|scope| {
+                    let write = scope.spawn(|| writer.ingest_segment_from_docs(&batch, 1));
+                    started.recv_timeout(Duration::from_secs(5)).expect("writer never paused");
+                    let (tx, rx) = mpsc::channel();
+                    let req = &req;
+                    scope.spawn(move || {
+                        let _ = tx.send([handle.search(req), handle.search_unclamped(req)]);
+                    });
+                    let result = rx.recv_timeout(Duration::from_secs(2));
+                    drop(release);
+                    write.join().unwrap().unwrap();
+                    result.expect("search waited for the paused writer")
                 });
-                let started = std::time::Instant::now();
-                let resp = res_rx.recv_timeout(Duration::from_secs(5));
-                let elapsed = started.elapsed();
-                {
-                    let mut state = gate.0.lock().unwrap();
-                    state.1 = true;
-                    gate.1.notify_all();
+                *target.crash_test.lock() = None;
+                for (method, result) in ["search", "search_unclamped"].into_iter().zip(during) {
+                    if !result.is_err_and(|err| err.to_string().contains("retry the search")) {
+                        failures.push((via_reader, reassign, method));
+                    }
                 }
-                let resp = resp.expect("search hung on the paused writer");
-                let _ = writer.join();
-                let _ = searcher.join();
-                (resp, elapsed)
-            });
-            *target.crash_test.lock() = None;
-            assert!(
-                during.1 < Duration::from_secs(2),
-                "search blocked on the paused writer for {during:?}"
-            );
-            let resp = during.0.unwrap();
-            assert_eq!(resp.hits.len(), 1, "retained pair must serve the pre-write hit: {resp:?}");
-            assert_eq!(
-                resp.hits[0].doc.as_ref().unwrap().title,
-                prev_title,
-                "must never hydrate the old hit with the replacement document"
-            );
-            #[cfg(unix)]
-            let after = if via_reader {
-                reader.search_unclamped(&req)
-            } else if unclamped {
-                eng.search_unclamped(&req)
-            } else {
-                eng.search(&req)
-            };
-            #[cfg(not(unix))]
-            let after = if unclamped { eng.search_unclamped(&req) } else { eng.search(&req) };
-            assert!(
-                after.unwrap().hits.is_empty(),
-                "stale term {stale_term:?} must not match once the completed write removed it"
-            );
-            prev_title = title;
+                for after in [handle.search(&req), handle.search_unclamped(&req)] {
+                    assert!(after.unwrap().hits.is_empty());
+                }
+                if reassign {
+                    let mut other = req.clone();
+                    other.filter.tenant_id = Some(2);
+                    let found = handle.search(&other).unwrap();
+                    assert_eq!(found.hits.len(), 1);
+                    assert_eq!(found.hits[0].doc.as_ref().unwrap().tenant_id, 2);
+                }
+            }
         }
-        #[cfg(unix)]
-        drop(reader);
-        drop(eng);
+        drop(writer);
         let _ = fs::remove_dir_all(&dir);
+        assert!(failures.is_empty(), "expected a retry (reader, reassigned, method): {failures:?}");
     }
 
     /// A live reader's no-document private searches must not refresh (or fail on) the primary:
@@ -6005,10 +5937,9 @@ mod tests {
         };
         // The replacement's stamp (flushed, wal offset 0) sorts below the original reader's
         // primary version (extra WAL write after its flush).
-        let old = make("index", "Original Title", "replacedterm", true);
+        let old = make("index", "Earlier Title", "replacedterm", true);
         let new = make("new", "Replacement Title", "replacedterm", false);
-        drop((old, new));
-        let reader = TalonEngine::open_read_only_live(&base.join("index")).unwrap();
+        let stale = TalonEngine::open_read_only_live(&base.join("index")).unwrap();
         let req = SearchRequest {
             query: QueryKind::Terms {
                 terms: vec!["replacedterm".into()],
@@ -6020,12 +5951,26 @@ mod tests {
             include_private: true,
             ..Default::default()
         };
+        let earlier = stale.search(&req).unwrap();
+        assert_eq!(earlier.hits[0].doc.as_ref().unwrap().title, "Earlier Title");
+        let updated = old
+            .mapper()
+            .parse_docs(br#"[{"id":1,"title":"Original Title","notes":"replacedterm"}]"#)
+            .unwrap();
+        old.upsert_batch_live(updated).unwrap();
+        drop((old, new));
+        let reader = TalonEngine::open_read_only_live(&base.join("index")).unwrap();
         let primed = reader.search(&req).unwrap();
         assert_eq!(primed.hits.len(), 1);
         assert_eq!(primed.hits[0].doc.as_ref().unwrap().title, "Original Title");
 
         fs::rename(base.join("index"), base.join("previous")).unwrap();
         fs::rename(base.join("new"), base.join("index")).unwrap();
+        // Both readers lost their directory. Only one verified the final write to it.
+        for result in [stale.search(&req), stale.search_unclamped(&req)] {
+            assert!(result.is_err_and(|err| err.to_string().contains("retry the search")));
+        }
+        drop(stale);
         for resp in [reader.search(&req), reader.search_unclamped(&req)] {
             let resp = resp.unwrap();
             assert_eq!(resp.hits.len(), 1);
