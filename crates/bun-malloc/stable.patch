@@ -266,35 +266,42 @@ index 25faa649..767d4320 100644
      }
  }
 diff --git a/src/malloc/tests/own_process.rs b/src/malloc/tests/own_process.rs
-index bcbf9f68..166da673 100644
+index bcbf9f68..22e27273 100644
 --- a/src/malloc/tests/own_process.rs
 +++ b/src/malloc/tests/own_process.rs
 @@ -11,6 +11,7 @@ use std::thread;
  
  use bun_malloc::*;
  use process::in_own_process;
-+use process::resident::is_resident;
++use process::resident::{has_own_memory, is_resident};
  
  const KIB: usize = 1024;
  const MIB: usize = 1024 * KIB;
-@@ -60,25 +61,182 @@ fn page_size() -> usize {
+@@ -60,25 +61,189 @@ fn page_size() -> usize {
      unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize }
  }
  
 +#[test]
-+fn a_page_that_was_only_read_is_not_resident() {
++fn a_page_that_was_only_read_has_no_memory_of_its_own() {
 +    let (size, access) = (page_size(), libc::PROT_READ | libc::PROT_WRITE);
 +    let flags = libc::MAP_PRIVATE | libc::MAP_ANON;
-+    // SAFETY: the mapping is new, and only this test uses it.
++    // SAFETY: the mapping is new.
++    let page = unsafe { libc::mmap(at(0), size, access, flags, -1, 0) };
++    assert_ne!(page, libc::MAP_FAILED, "{}", std::io::Error::last_os_error());
++    let page = page.cast::<u8>();
++    let Some(untouched) = has_own_memory(page.addr()) else {
++        eprintln!("skipped: this system has no PAGEMAP_SCAN (Linux 6.7)");
++        return;
++    };
++    assert!(!untouched);
++    // SAFETY: only this test uses the page.
 +    unsafe {
-+        let page = libc::mmap(at(0), size, access, flags, -1, 0).cast::<u8>();
-+        assert!(!is_resident(page.addr()));
 +        assert_eq!(page.read_volatile(), 0);
-+        assert!(!is_resident(page.addr()));
++        assert_eq!(has_own_memory(page.addr()), Some(false));
 +        page.write_volatile(1);
-+        assert!(is_resident(page.addr()));
-+        libc::madvise(page.cast(), size, libc::MADV_DONTNEED);
-+        assert!(!is_resident(page.addr()));
++        assert_eq!(has_own_memory(page.addr()), Some(true));
++        assert_eq!(libc::madvise(page.cast(), size, libc::MADV_DONTNEED), 0);
++        assert_eq!(has_own_memory(page.addr()), Some(false));
 +    }
 +}
 +
@@ -474,7 +481,7 @@ index bcbf9f68..166da673 100644
  }
  
  #[test]
-@@ -195,15 +353,21 @@ fn a_thread_does_not_take_the_pages_of_an_earlier_thread_with_its_record() {
+@@ -195,15 +360,21 @@ fn a_thread_does_not_take_the_pages_of_an_earlier_thread_with_its_record() {
  fn what_is_freed_in_the_swept_pages_of_a_sleeping_thread_is_given_back() {
      in_own_process(|| {
          Opt::PurgeHolesMinInterval.set(0);
@@ -498,7 +505,7 @@ index bcbf9f68..166da673 100644
          }
          mi_on_thread_idle_end();
      });
-@@ -212,13 +376,26 @@ fn what_is_freed_in_the_swept_pages_of_a_sleeping_thread_is_given_back() {
+@@ -212,13 +383,26 @@ fn what_is_freed_in_the_swept_pages_of_a_sleeping_thread_is_given_back() {
  #[test]
  fn what_is_freed_in_a_swept_orphan_is_given_back() {
      in_own_process(|| {
@@ -542,41 +549,48 @@ index db08cadf..24f2e880 100644
  pub(crate) fn in_own_process(body: impl FnOnce()) {
 diff --git a/src/malloc/tests/process/resident.rs b/src/malloc/tests/process/resident.rs
 new file mode 100644
-index 00000000..c20aa800
+index 00000000..6aaa9c97
 --- /dev/null
 +++ b/src/malloc/tests/process/resident.rs
-@@ -0,0 +1,58 @@
+@@ -0,0 +1,72 @@
 +//! What memory a process has of its own.
 +
-+/// Whether the page of `address` has memory of its own. `mincore` also counts the system's page of zeros, which is
-+/// there once anybody has read the page, such as an agent of a hosted runner that reads the memory of every process.
++use std::os::fd::AsRawFd;
++
++/// `struct pm_scan_arg` of Linux.
++#[repr(C)]
++#[derive(Default)]
++struct Scan {
++    size: u64,
++    flags: u64,
++    start: u64,
++    end: u64,
++    walk_end: u64,
++    regions: u64,
++    regions_len: u64,
++    max_pages: u64,
++    inverted: u64,
++    all_of: u64,
++    any_of: u64,
++    returned: u64,
++}
++
++/// Whether the page of `address` has memory of its own, or `None` where the system cannot tell. `mincore` also counts
++/// the system's page of zeros, which is there once anybody has read the page, such as an agent of a hosted runner that
++/// reads the memory of every process.
 +#[expect(unsafe_code)]
-+pub(crate) fn is_resident(address: usize) -> bool {
-+    /// `struct pm_scan_arg` and `PAGEMAP_SCAN`, since Linux 6.7.
-+    #[repr(C)]
-+    #[derive(Default)]
-+    struct Scan {
-+        size: u64,
-+        flags: u64,
-+        start: u64,
-+        end: u64,
-+        walk_end: u64,
-+        regions: u64,
-+        regions_len: u64,
-+        max_pages: u64,
-+        inverted: u64,
-+        all_of: u64,
-+        any_of: u64,
-+        returned: u64,
-+    }
++pub(crate) fn has_own_memory(address: usize) -> Option<bool> {
++    /// `PAGEMAP_SCAN`, since Linux 6.7.
 +    const SCAN: u64 = 0xc060_6610;
 +    const PRESENT: u64 = 1 << 3;
 +    const ZEROS: u64 = 1 << 5;
-+    // SAFETY: no preconditions.
-+    let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize };
++    std::thread_local! {
++        static PAGES: Option<std::fs::File> = std::fs::File::open("/proc/self/pagemap").ok();
++    }
++    let size = page_size();
 +    let start = address & !(size - 1);
 +    let mut region = [0u64; 3];
-+    let scan = Scan {
++    let mut scan = Scan {
 +        size: size_of::<Scan>() as u64,
 +        start: start as u64,
 +        end: (start + size) as u64,
@@ -587,22 +601,29 @@ index 00000000..c20aa800
 +        returned: PRESENT,
 +        ..Scan::default()
 +    };
-+    std::thread_local! {
-+        static PAGES: std::fs::File = std::fs::File::open("/proc/self/pagemap").unwrap();
-+    }
-+    let found = PAGES.with(|pages| {
-+        // SAFETY: the system writes one region at most.
-+        unsafe { libc::ioctl(std::os::fd::AsRawFd::as_raw_fd(pages), SCAN as _, &raw const scan) }
-+    });
-+    if found >= 0 {
-+        return found > 0;
-+    }
-+    let mut state = 0;
-+    // SAFETY: the range is one page.
-+    let known = unsafe {
-+        libc::mincore(core::ptr::with_exposed_provenance_mut(start), size, &raw mut state) == 0
-+    };
-+    known && state & 1 != 0
++    let scan: *mut Scan = &raw mut scan;
++    PAGES.with(|pages| {
++        // SAFETY: the system writes to `scan`, and one region at most.
++        let found = unsafe { libc::ioctl(pages.as_ref()?.as_raw_fd(), SCAN as _, scan) };
++        (found >= 0).then_some(found > 0)
++    })
++}
++
++/// As `has_own_memory`, and what `mincore` says where that cannot tell.
++#[expect(unsafe_code)]
++pub(crate) fn is_resident(address: usize) -> bool {
++    has_own_memory(address).unwrap_or_else(|| {
++        let (size, mut state) = (page_size(), 0);
++        let page = core::ptr::with_exposed_provenance_mut(address & !(size - 1));
++        // SAFETY: the range is one page.
++        unsafe { libc::mincore(page, size, &raw mut state) == 0 && state & 1 != 0 }
++    })
++}
++
++#[expect(unsafe_code)]
++fn page_size() -> usize {
++    // SAFETY: no preconditions.
++    unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize }
 +}
 diff --git a/src/malloc/thread.rs b/src/malloc/thread.rs
 index ca54605d..b4047f1d 100644

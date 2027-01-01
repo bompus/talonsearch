@@ -11,7 +11,7 @@ use std::thread;
 
 use bun_malloc::*;
 use process::in_own_process;
-use process::resident::is_resident;
+use process::resident::{has_own_memory, is_resident};
 
 const KIB: usize = 1024;
 const MIB: usize = 1024 * KIB;
@@ -62,19 +62,26 @@ fn page_size() -> usize {
 }
 
 #[test]
-fn a_page_that_was_only_read_is_not_resident() {
+fn a_page_that_was_only_read_has_no_memory_of_its_own() {
     let (size, access) = (page_size(), libc::PROT_READ | libc::PROT_WRITE);
     let flags = libc::MAP_PRIVATE | libc::MAP_ANON;
-    // SAFETY: the mapping is new, and only this test uses it.
+    // SAFETY: the mapping is new.
+    let page = unsafe { libc::mmap(at(0), size, access, flags, -1, 0) };
+    assert_ne!(page, libc::MAP_FAILED, "{}", std::io::Error::last_os_error());
+    let page = page.cast::<u8>();
+    let Some(untouched) = has_own_memory(page.addr()) else {
+        eprintln!("skipped: this system has no PAGEMAP_SCAN (Linux 6.7)");
+        return;
+    };
+    assert!(!untouched);
+    // SAFETY: only this test uses the page.
     unsafe {
-        let page = libc::mmap(at(0), size, access, flags, -1, 0).cast::<u8>();
-        assert!(!is_resident(page.addr()));
         assert_eq!(page.read_volatile(), 0);
-        assert!(!is_resident(page.addr()));
+        assert_eq!(has_own_memory(page.addr()), Some(false));
         page.write_volatile(1);
-        assert!(is_resident(page.addr()));
-        libc::madvise(page.cast(), size, libc::MADV_DONTNEED);
-        assert!(!is_resident(page.addr()));
+        assert_eq!(has_own_memory(page.addr()), Some(true));
+        assert_eq!(libc::madvise(page.cast(), size, libc::MADV_DONTNEED), 0);
+        assert_eq!(has_own_memory(page.addr()), Some(false));
     }
 }
 
