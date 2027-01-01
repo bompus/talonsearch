@@ -130,9 +130,14 @@ fn freeze_with(root: &Path, to: &Path, refusals: &mut Refusals) -> io::Result<Fr
     })
 }
 
-/// The generation and log length that the writer published last.
-fn published(root: &Path) -> Option<(u64, u64)> {
-    ShmReader::open(&root.join("state.shm")).ok().map(|s| s.snapshot_versions())
+/// The generation and log length that the writer published last. Fails when Windows refuses the file for now,
+/// which says nothing about the index.
+fn published(root: &Path) -> io::Result<Option<(u64, u64)>> {
+    match ShmReader::open(&root.join("state.shm")) {
+        Ok(state) => Ok(Some(state.snapshot_versions())),
+        Err(e) if is_refused_for_now(&e) => Err(e),
+        Err(_) => Ok(None),
+    }
 }
 
 /// Fails when that cannot be told.
@@ -179,7 +184,7 @@ fn try_freeze(root: &Path, to: &Path, refusals: &mut Refusals) -> io::Result<Opt
     let read = read_manifest(root)?;
     let raw_manifest = &read.2;
     let manifest = EngineManifest::read(root, raw_manifest)?;
-    let before = published(root);
+    let before = published(root)?;
     fs::write(to.join("manifest.json"), raw_manifest)?;
     let mut files = vec![PathBuf::from("manifest.json"), PathBuf::from("l0.wal")];
     let schema_path = root.join("schema.json");
@@ -238,7 +243,7 @@ fn try_freeze(root: &Path, to: &Path, refusals: &mut Refusals) -> io::Result<Opt
         Err(e) => return Err(e),
     }
     // The file too: an index that was put in place of this one can have the same generation.
-    if read_manifest(root)? != read || length.is_none() && published(root) != before {
+    if read_manifest(root)? != read || length.is_none() && published(root)? != before {
         return Ok(None);
     }
     let whole = whole_writes(&log);
@@ -276,7 +281,7 @@ fn try_freeze(root: &Path, to: &Path, refusals: &mut Refusals) -> io::Result<Opt
             return Ok(None);
         }
         let expected_sync = expected_sync.unwrap();
-        let priv_before = published(&priv_src);
+        let priv_before = published(&priv_src)?;
         // A legacy stamp carries no companion evidence; the freeze verified this exact
         // companion snapshot (the recheck below confirms `published` did not move), so
         // the copy gets evidence established from the frozen contents instead of the
@@ -302,8 +307,8 @@ fn try_freeze(root: &Path, to: &Path, refusals: &mut Refusals) -> io::Result<Opt
         // Re-check primary, `private/` SHM, and `primary.sync` after freezing `private/` so both
         // snapshots come from one quiet moment (including same-count in-place updates).
         if read_manifest(root)? != read
-            || published(root) != before
-            || published(&priv_src) != priv_before
+            || published(root)? != before
+            || published(&priv_src)? != priv_before
             || crate::read_private_sync(&priv_src) != Some(expected_sync)
         {
             return Ok(None);
@@ -443,7 +448,7 @@ mod tests {
         eng.upsert_batch_live(vec![doc(2, 1)]).unwrap();
         drop(eng);
         drop(ShmWriter::open_or_create(&root.join("state.shm"), generation, length).unwrap());
-        assert_eq!(published(&root), Some((generation, length)));
+        assert_eq!(published(&root).unwrap(), Some((generation, length)));
         // Something that cannot be opened as a file is in the place of the lock.
         let (lock, aside) = (root.join("writer.lock"), dir.join("aside"));
         fs::rename(&lock, &aside).unwrap();
@@ -499,6 +504,15 @@ mod tests {
         // A reader that opens the copy gives up on a part sooner than this.
         let eng = TalonEngine::open(&root).unwrap();
         eng.flush_l0(1).unwrap();
+        // What a writer published is refused for longer than an index may keep changing.
+        fs::remove_dir_all(&to).unwrap();
+        let held = alone(&root.join("state.shm"));
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(4));
+            drop(held);
+        });
+        assert_eq!(freeze(&root, &to).unwrap().documents, 1);
+        release.join().unwrap();
         drop(eng);
         let folders = fs::read_dir(&root).unwrap().map(|entry| entry.unwrap().path());
         let segment = folders.filter(|path| path.join("meta.json").exists()).max().unwrap();
@@ -585,7 +599,7 @@ mod tests {
         assert_eq!(ids(), [1]);
         old.upsert_batch_live(vec![doc(2, 1)]).unwrap();
         new.upsert_batch_live(vec![doc(4, 1)]).unwrap();
-        let versions = |name: &str| published(&dir.join(name)).unwrap();
+        let versions = |name: &str| published(&dir.join(name)).unwrap().unwrap();
         assert_eq!(versions("index"), versions("new"));
         drop((old, new));
         fs::rename(dir.join("index"), dir.join("previous")).unwrap();
