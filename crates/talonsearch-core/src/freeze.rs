@@ -38,7 +38,8 @@ fn is_refused_for_now(e: &io::Error) -> bool {
     cfg!(windows) && (e.kind() == ErrorKind::PermissionDenied || e.raw_os_error() == Some(32))
 }
 
-fn again_while_refused<T>(step: impl Fn() -> io::Result<T>) -> io::Result<T> {
+/// Runs `step` again while Windows refuses it for now, so it has to be one that can be run again.
+pub fn again_while_refused<T>(step: impl Fn() -> io::Result<T>) -> io::Result<T> {
     let start = Instant::now();
     loop {
         match step() {
@@ -55,20 +56,46 @@ pub fn remove_copy(copy: &Path) -> io::Result<()> {
     again_while_refused(|| fs::remove_dir_all(copy))
 }
 
-/// The refusals of one copy.
+/// The refusals of one copy, with those of the private index in it.
 #[derive(Default)]
 struct Refusals {
     first: Option<Instant>,
     count: u32,
+    /// A step was refused for as long as one may be.
+    spent: bool,
 }
 
 impl Refusals {
+    fn step<T>(&mut self, step: impl Fn() -> io::Result<T>) -> io::Result<T> {
+        again_while_refused(step).inspect_err(|e| self.spent |= is_refused_for_now(e))
+    }
+
     /// Whether to begin again after `e`. Large indexes get a few tries too, each of which can take long.
     fn allow(&mut self, e: &io::Error) -> bool {
         self.count += 1;
         let first = *self.first.get_or_insert_with(Instant::now);
-        is_refused_for_now(e) && (self.count <= 5 || first.elapsed() < REFUSED)
+        is_refused_for_now(e) && !self.spent && (self.count <= 5 || first.elapsed() < REFUSED)
     }
+}
+
+/// Runs `attempt` until it gives something. `None` is for an index that changed meanwhile.
+fn until_it_holds_still<T>(
+    refusals: &mut Refusals,
+    mut attempt: impl FnMut(&mut Refusals) -> io::Result<Option<T>>,
+) -> io::Result<T> {
+    let mut changes = 0;
+    while changes < 200 {
+        match attempt(refusals) {
+            Ok(Some(done)) => return Ok(done),
+            Ok(None) => {
+                changes += 1;
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) if refusals.allow(&e) => std::thread::sleep(Duration::from_millis(50)),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::other("the index kept changing while it was copied"))
 }
 
 /// Puts the index in `root` as it is now into the new directory `to`, and opens it there to see that
@@ -81,28 +108,26 @@ pub fn freeze(root: &Path, to: &Path) -> io::Result<Frozen> {
 }
 
 fn freeze_with(root: &Path, to: &Path, refusals: &mut Refusals) -> io::Result<Frozen> {
-    if again_while_refused(|| TalonEngine::is_outdated(root))? {
+    if refusals.step(|| TalonEngine::is_outdated(root))? {
         // The error names the command that builds it again.
         TalonEngine::open_read_only_live(root)?;
     }
-    for _ in 0..200 {
+    until_it_holds_still(refusals, |refusals| {
         // Windows can still be deleting the last try.
-        again_while_refused(|| create_private_dir(to))?;
+        refusals.step(|| create_private_dir(to))?;
         let frozen = try_freeze(root, to, refusals);
-        if let Ok(Some(done)) = frozen {
-            return Ok(done);
+        if let Ok(Some(_)) = frozen {
+            return frozen;
         }
-        remove_copy(to)?;
+        refusals.step(|| fs::remove_dir_all(to))?;
         match frozen {
             // The writer has moved on, and may have deleted a file that was about to be linked.
-            Ok(_) => {}
-            Err(e) if e.kind() == ErrorKind::NotFound && root.join("manifest.json").exists() => {}
-            Err(e) if refusals.allow(&e) => std::thread::sleep(Duration::from_millis(50)),
-            Err(e) => return Err(e),
+            Err(e) if e.kind() == ErrorKind::NotFound && root.join("manifest.json").exists() => {
+                Ok(None)
+            }
+            frozen => frozen,
         }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    Err(io::Error::other("the index kept changing while it was copied"))
+    })
 }
 
 /// The generation and log length that the writer published last.
@@ -223,6 +248,13 @@ fn try_freeze(root: &Path, to: &Path, refusals: &mut Refusals) -> io::Result<Opt
         // The stamp must cover exactly the primary version being frozen; the frozen
         // copy carries that stamp, with companion evidence established from the frozen
         // contents when the source stamp is a legacy one without any.
+        // A refused stamp would look like one that is not there, and so like a change.
+        let stamp = crate::own_file::open_read_regular(&priv_src.join(crate::PRIVATE_SYNC_FILE));
+        if let Err(e) = stamp {
+            if is_refused_for_now(&e) {
+                return Err(e);
+            }
+        }
         let expected_sync = crate::read_private_sync(&priv_src);
         if expected_sync.map(|s| s.primary) != Some((manifest.generation, whole as u64)) {
             return Ok(None);
@@ -362,6 +394,27 @@ mod tests {
     }
 
     #[test]
+    fn a_copy_stops_after_enough_changes_and_refusals_are_not_changes() {
+        let mut left = 199;
+        let held = until_it_holds_still(&mut Refusals::default(), |_| {
+            left -= 1;
+            match left {
+                0.. => Ok(None),
+                -1 if cfg!(windows) => Err(ErrorKind::PermissionDenied.into()),
+                _ => Ok(Some(())),
+            }
+        });
+        held.unwrap();
+        let mut tries = 0;
+        let moving = until_it_holds_still::<()>(&mut Refusals::default(), |_| {
+            tries += 1;
+            Ok(None)
+        });
+        assert!(moving.unwrap_err().to_string().contains("kept changing"));
+        assert_eq!(tries, 200);
+    }
+
+    #[test]
     fn a_directory_that_is_there_is_left_as_it_is() {
         let dir = std::env::temp_dir().join(format!("talon_freeze_there_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -404,6 +457,41 @@ mod tests {
         remove_copy(&to).unwrap();
         held.join().unwrap();
         assert!(!to.exists());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_copy_with_a_private_index_waits_once_for_a_file_that_stays_refused() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("talon_freeze_kept_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (root, to) = (dir.join("index"), dir.join("copy"));
+        let fields = serde_json::json!({ "fields": { "title": "title", "notes": "private" } });
+        let schema: IndexSchema = serde_json::from_value(fields).unwrap();
+        let eng = TalonEngine::create_empty(&root, schema).unwrap();
+        let docs = eng.mapper().parse_docs(br#"[{"id":1,"title":"Item","notes":"secret"}]"#);
+        eng.upsert_batch_live(docs.unwrap()).unwrap();
+        drop(eng);
+        let alone = |file: &str| {
+            let path = root.join("private").join(file);
+            fs::File::options().read(true).share_mode(0).open(path).unwrap()
+        };
+        let held = alone("manifest.json");
+        let start = Instant::now();
+        assert!(is_refused_for_now(&freeze(&root, &to).unwrap_err()));
+        assert!(start.elapsed() < REFUSED * 2, "{:?}", start.elapsed());
+        assert!(!to.exists());
+        drop(held);
+        // Longer than an index may keep changing.
+        let held = alone(crate::PRIVATE_SYNC_FILE);
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(4));
+            drop(held);
+        });
+        assert_eq!(freeze(&root, &to).unwrap().documents, 1);
+        release.join().unwrap();
         fs::remove_dir_all(&dir).unwrap();
     }
 

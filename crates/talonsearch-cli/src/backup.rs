@@ -26,7 +26,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use talonsearch_core::freeze::{
-    check_file, create_private_dir, freeze, inspect, lock_out_writers, remove_copy, Frozen,
+    again_while_refused, check_file, create_private_dir, freeze, inspect, lock_out_writers,
+    remove_copy, Frozen,
 };
 use talonsearch_core::own_file::open_or_create;
 use talonsearch_core::{is_file_of_index, sync_dir, unpack_frames, FramePacker};
@@ -651,6 +652,7 @@ fn copy_to_store(
     let mut packer = FramePacker::new((cores / 4).clamp(1, 4));
     for file in &frozen.files {
         let path = frozen_dir.join(file);
+        let open = || again_while_refused(|| File::open(&path));
         let name = file.to_string_lossy().replace('\\', "/");
         if !is_file_of_index(&name) {
             return Err(fail(format!(
@@ -667,7 +669,7 @@ fn copy_to_store(
             .map(|(_, h)| h.clone());
         // The last backup has checked the others.
         if before.is_none() {
-            check_file(frozen_dir, file)?;
+            again_while_refused(|| check_file(frozen_dir, file))?;
         }
         let like = last.as_ref().and_then(|b| b.files.get(&name));
         let mut found = match &before {
@@ -677,13 +679,13 @@ fn copy_to_store(
         // One like it is there, so hash it first: a copy of a file that the store has would need space
         // for nothing.
         if found.is_none() && like.is_some_and(|f| f.size == size) {
-            let hash = copy_hashed(&mut File::open(&path)?, &mut io::sink())?;
+            let hash = copy_hashed(&mut open()?, &mut io::sink())?;
             found = store.find(&hash, size, like)?;
         }
         let is_new = found.is_none();
         let mut stored_file = match found {
             Some(file) => file,
-            None => store.write_new(&mut File::open(&path)?, &mut packer, like)?,
+            None => store.write_new(&mut open()?, &mut packer, like)?,
         };
         if before.is_some_and(|b| b != stored_file.sha256) {
             return Err(fail(format!(
