@@ -605,7 +605,7 @@ impl EngineCore {
     /// earlier batches, so no later commit may report success.
     fn sync_write_held(&self, token: &str, mut docs: Vec<DocInput>) -> io::Result<()> {
         // They come out of a hash table.
-        docs.sort_unstable_by_key(|d| d.id);
+        crate::sort::unstable_by(&mut docs, |a, b| a.id.cmp(&b.id));
         self.sync_write(token, docs).inspect_err(|_| *self.sync.lock() = None)
     }
 

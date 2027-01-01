@@ -114,7 +114,7 @@ impl Recorder {
         let segments_started = self.segments_started.get().unwrap_or(matched);
         let segments_done = self.segments_done.get().unwrap_or(segments_started);
         let mut segments = std::mem::take(&mut *self.segments.lock());
-        segments.sort_unstable_by_key(|&(i, _)| i);
+        crate::sort::unstable_by(&mut segments, |a, b| a.0.cmp(&b.0));
         SearchProfile {
             total_ms: ms(self.started, end),
             prepare_ms: ms(self.started, segments_started),

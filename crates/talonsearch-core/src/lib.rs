@@ -153,7 +153,8 @@ pub use crate::html::{decode_attr_entities, decode_entities as decode_html_entit
 pub use crate::ids_request::IdsRequest;
 pub use crate::ingest::{ArrivingBatch, SyncReport, UpdateReport};
 pub use crate::json::{
-    changed_number, read_asked, read_json, read_json_object, with_all_digits, Asked, AskedFilter,
+    changed_number, from_text, read_asked, read_json, read_json_object, with_all_digits, Asked,
+    AskedFilter,
 };
 pub use crate::maintenance::{set_memory_sweep, FillThreads, JobStats};
 pub use crate::mapping::{
@@ -2964,7 +2965,7 @@ impl EngineCore {
             }
         }
         // Sort segment reads by (seg_idx, internal_id) so each zstd block is unpacked once.
-        order.sort_unstable_by_key(|s| s.place);
+        crate::sort::unstable_by(&mut order, |a, b| a.place.cmp(&b.place));
         for (pos, slot) in order.into_iter().enumerate() {
             let is_first = allow_first && pos == 0;
             if !is_first {

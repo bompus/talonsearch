@@ -81,7 +81,7 @@ pub extern "C" fn open() -> *const u8 {
         let schema = if schema.is_empty() {
             Ok(IndexSchema::default())
         } else {
-            serde_json::from_str(schema).map_err(|e| e.to_string())
+            talonsearch_core::from_text(schema).map_err(|e| e.to_string())
         };
         let index = schema.and_then(|s| new_index(s).map_err(|e| e.to_string()));
         match index {

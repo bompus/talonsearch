@@ -746,7 +746,7 @@ fn compute_fuzzy_compound_slots(
                                         }
                                     }
                                     for edges in map.values_mut() {
-                                        edges.sort_unstable_by(|a, b| {
+                                        crate::sort::unstable_by(edges, |a, b| {
                                             a.2.cmp(&b.2)
                                                 .then_with(|| a.0.cmp(b.0))
                                                 .then_with(|| a.1.cmp(b.1))
@@ -758,7 +758,7 @@ fn compute_fuzzy_compound_slots(
 
                                 let mut m1_keys: Vec<(&str, u8)> =
                                     left_by_mid.iter().map(|(&m1, &(d1, _))| (m1, d1)).collect();
-                                m1_keys.sort_unstable_by(|a, b| {
+                                crate::sort::unstable_by(&mut m1_keys, |a, b| {
                                     a.1.cmp(&b.1).then_with(|| a.0.cmp(b.0))
                                 });
 
@@ -1517,7 +1517,7 @@ impl Planner<'_> {
                         m.map(|(tid, meta)| ScoredMeta::with_global_idf(tid, meta, idf))
                     })
                     .collect();
-                metas.sort_unstable_by_key(|m| m.tid);
+                crate::sort::unstable_by(&mut metas, |a, b| a.tid.cmp(&b.tid));
                 any_hit |= !metas.is_empty();
                 metas
             })

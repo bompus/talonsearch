@@ -349,7 +349,7 @@ impl MatchingIds {
             let end = (start + SCORED_TEXT_BATCH).min(locs.len());
             let chunk = &locs[start..end];
             let mut order: Vec<usize> = (0..chunk.len()).collect();
-            order.sort_unstable_by_key(|&i| chunk[i]);
+            crate::sort::unstable_by(&mut order, |&a, &b| chunk[a].cmp(&chunk[b]));
             let mut keys: Vec<Option<String>> = vec![None; chunk.len()];
             let (segments, l0) = (snap.segments(), &snap.l0);
             budget.run(|clock| {

@@ -116,6 +116,23 @@ pub fn read_json_object(raw: &[u8]) -> serde_json::Result<Map<String, Value>> {
     }
 }
 
+/// Serde's reader of texts. In a web page it is the one of bytes, or the page would download all of it twice.
+#[cfg(not(target_family = "wasm"))]
+pub(crate) fn reader(text: &str) -> serde_json::Deserializer<serde_json::de::StrRead<'_>> {
+    serde_json::Deserializer::from_str(text)
+}
+#[cfg(target_family = "wasm")]
+pub(crate) fn reader(text: &str) -> serde_json::Deserializer<serde_json::de::SliceRead<'_>> {
+    serde_json::Deserializer::from_slice(text.as_bytes())
+}
+
+/// As `serde_json::from_str`, with [`reader`].
+pub fn from_text<'a, T: Deserialize<'a>>(text: &'a str) -> serde_json::Result<T> {
+    let mut reader = reader(text);
+    let value = T::deserialize(&mut reader)?;
+    reader.end().map(|()| value)
+}
+
 /// Reads a JSON text whose fields are known, with what `read_json` refuses in the parts that are `Asked`.
 pub fn read_asked<T: DeserializeOwned>(raw: &[u8]) -> Result<T, String> {
     if let Some(number) = changed_number(raw) {
@@ -123,7 +140,7 @@ pub fn read_asked<T: DeserializeOwned>(raw: &[u8]) -> Result<T, String> {
     }
     // One look at the whole text is less work than one at each part.
     std::str::from_utf8(raw)
-        .map_or_else(|_| serde_json::from_slice(raw), serde_json::from_str)
+        .map_or_else(|_| serde_json::from_slice(raw), from_text)
         .map_err(|e| e.to_string())
 }
 
@@ -630,7 +647,7 @@ pub(crate) fn fields_of(json: &str) -> serde_json::Result<Vec<(Cow<'_, str>, &st
     {
         return Ok(fields);
     }
-    serde_json::from_str(json).map(|Fields(fields)| fields)
+    from_text(json).map(|Fields(fields)| fields)
 }
 
 #[cfg(test)]

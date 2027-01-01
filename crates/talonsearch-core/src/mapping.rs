@@ -343,7 +343,7 @@ pub(crate) fn try_parse_extra(extra: &str) -> Option<Map<String, Value>> {
     if extra.is_empty() {
         return Some(Map::new());
     }
-    serde_json::from_str(extra).ok()
+    crate::json::from_text(extra).ok()
 }
 
 /// `text.starts_with(name)`, with less work for a name of 8 to 16 bytes, as most have with their quotes and colon.
@@ -1057,7 +1057,7 @@ impl DocMapper {
         match field.and_then(|(at, role)| self.sent(doc, kept(at), at, role)) {
             Some(Sent::Number(number)) => number.into(),
             Some(Sent::Text(text)) => text.into(),
-            Some(Sent::Other { json, .. }) => serde_json::from_str(json).unwrap_or_default(),
+            Some(Sent::Other { json, .. }) => crate::json::from_text(json).unwrap_or_default(),
             None => Value::Null,
         }
     }
@@ -2051,7 +2051,7 @@ impl Serialize for Sent<'_> {
             Self::Other { json, .. } => {
                 let json = on_one_line(json);
                 let json: &RawValue =
-                    serde_json::from_str(&json).map_err(serde::ser::Error::custom)?;
+                    crate::json::from_text(&json).map_err(serde::ser::Error::custom)?;
                 json.serialize(s)
             }
         }

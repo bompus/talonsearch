@@ -526,7 +526,7 @@ pub(crate) fn read_extra(
     for (name, json) in extra.fields.as_ref().map_err(|e| wrong(e))? {
         let Some((at, kind)) = fields.find(name) else {
             if !json.starts_with('"') || json.contains('\\') {
-                serde_json::from_str::<Skipped>(json).map_err(|e| wrong(&e))?;
+                crate::json::from_text::<Skipped>(json).map_err(|e| wrong(&e))?;
                 if is_too_deep(json.as_bytes()) {
                     return Err(wrong(&"recursion limit exceeded"));
                 }
@@ -546,7 +546,7 @@ pub(crate) fn read_extra(
         {
             Given::Other(number.into())
         } else {
-            let mut value = serde_json::Deserializer::from_str(json);
+            let mut value = crate::json::reader(json);
             AnyGiven::<true>.deserialize(&mut value).map_err(|e| wrong(&e))?
         };
         is_doubtful |= matches!(&given, Given::Other(value) if has_doubtful(value));

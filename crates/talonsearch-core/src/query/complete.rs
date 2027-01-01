@@ -853,7 +853,9 @@ impl CjkHeavyHitters {
                 (delta > 0.0).then_some((delta, key, cand))
             })
             .collect();
-        ordered.sort_unstable_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        crate::sort::unstable_by(&mut ordered, |a, b| {
+            b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1))
+        });
         for (delta, key, cand) in ordered {
             let entry = if let Some(existing) = self.entries.get_mut(&key) {
                 existing.count += delta;
@@ -868,7 +870,7 @@ impl CjkHeavyHitters {
                 })
             };
             let mut forms: Vec<(String, u32)> = cand.forms.into_iter().collect();
-            forms.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            crate::sort::unstable_by(&mut forms, |a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
             for (form, count) in forms {
                 if let Some(existing) = entry.forms.get_mut(form.as_str()) {
                     *existing = existing.saturating_add(count);
@@ -1078,7 +1080,7 @@ fn complete_cjk(
             if !all_present {
                 continue;
             }
-            lists.sort_unstable_by_key(|l| l.len());
+            crate::sort::unstable_by(&mut lists, |a, b| a.len().cmp(&b.len()));
             let table_filter = TableFilter::new(l0_part, &part_filter, &ticks);
             let mut p1_local = CjkHeavyHitters::default();
             let mut p1_helpful = 0usize;
@@ -1193,7 +1195,7 @@ fn complete_cjk(
             if allowed_docs.is_empty() {
                 continue;
             }
-            metas.sort_unstable_by_key(|m| m.df);
+            crate::sort::unstable_by(&mut metas, |a, b| a.df.cmp(&b.df));
             let rarest_df = metas[0].df;
             let bp = BitPacker4x::new();
             let mut cursors: Vec<PostingCursor<'_>> = metas

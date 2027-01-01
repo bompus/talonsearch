@@ -1171,7 +1171,7 @@ pub(super) fn surfaces_near_everywhere(
 
     let mut out: Vec<(String, String, u8)> =
         best.into_iter().map(|((surface, stem), dist)| (surface, stem, dist)).collect();
-    out.sort_unstable_by(|a, b| {
+    crate::sort::unstable_by(&mut out, |a, b| {
         a.2.cmp(&b.2).then_with(|| a.0.cmp(&b.0)).then_with(|| a.1.cmp(&b.1))
     });
     out
