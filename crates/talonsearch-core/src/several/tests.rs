@@ -940,6 +940,36 @@ fn capture_does_not_wait_for_a_blocked_writer() {
     *a.crash_test.lock() = None;
 }
 
+/// A writer holds the lock before submitting batch preparation to Rayon. A search already
+/// on the only worker must be able to finish while the writer still holds that lock.
+#[test]
+fn a_search_leaves_the_only_worker_free_for_a_locked_batch() {
+    let dir = TempDir::of("several", "one_worker", false);
+    let engine = dir.create("a", &IndexSchema::default());
+    let batch: Vec<_> =
+        (0..100).map(|id| DocInput { id, title: "mug".into(), ..DocInput::default() }).collect();
+    engine.upsert(batch.clone()).unwrap();
+    let twice = SeveralIndexes::new(vec![("a", &engine), ("b", &engine)]).unwrap();
+    let mut req = parse_query("mug", 10);
+    req.search_timeout_ms = Some(0);
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|threads| {
+        // On timeout, unlock before the scope joins the blocked search.
+        let _writer = engine.write_lock.lock();
+        threads.spawn(|| {
+            let _ = tx.send(pool.install(|| twice.search(&req)));
+        });
+        let found = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the only worker waited for the writer")
+            .unwrap();
+        assert_eq!(found.hits.len(), req.limit);
+        let written = pool.install(|| engine.upsert_batch_locked(batch)).unwrap();
+        assert_eq!(written, 100);
+    });
+}
+
 /// Private capture — companions and hydration primaries alike — is the plain per-index
 /// capture: under continuous writes it returns promptly even with no time limit, because it
 /// never retries for validation. The searcher runs on its own thread with a timed receive,
