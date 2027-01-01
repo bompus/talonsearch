@@ -81,7 +81,8 @@ impl<'a> SeveralIndexes<'a> {
     /// What each index has now, plus the companion full-view schema when `include_private` is active.
     ///
     /// With `include_private` this is the previous per-index capture, unchanged: each companion
-    /// is refreshed and pinned in turn, and `search` pins the primaries afterwards for hydration.
+    /// is refreshed and pinned in turn, and `search` pins the primaries afterwards for hydration
+    /// with the same plain capture. Neither retries nor charges `clock`.
     ///
     /// Without it, capture is optimistic and never waits for a writer: refresh every reader
     /// once, load every snapshot, load them all again, and accept the first set only if every
@@ -102,18 +103,7 @@ impl<'a> SeveralIndexes<'a> {
         clock: &Clock,
     ) -> io::Result<(Vec<Arc<EngineSnapshot>>, Option<IndexSchema>)> {
         if include_private {
-            let mut snaps = Vec::with_capacity(self.engines.len());
-            let mut priv_schema = None;
-            for &engine in &self.engines {
-                let priv_eng = engine.private_engine()?;
-                let target: &crate::EngineCore = priv_eng.as_deref().map_or(engine, |p| p);
-                target.maybe_refresh_reader()?;
-                if priv_schema.is_none() {
-                    priv_schema = Some(target.schema().clone());
-                }
-                snaps.push(target.snap.load_full());
-            }
-            return Ok((snaps, priv_schema));
+            return self.plain(true);
         }
         crate::clock::Ticks::new(clock).look();
         for &engine in &self.engines {
@@ -123,14 +113,35 @@ impl<'a> SeveralIndexes<'a> {
             crate::clock::Ticks::new(clock).look();
             let first: Vec<Arc<EngineSnapshot>> =
                 self.engines.iter().map(|e| e.snap.load_full()).collect();
-            let second: Vec<Arc<EngineSnapshot>> =
-                self.engines.iter().map(|e| e.snap.load_full()).collect();
-            if first.iter().zip(&second).all(|(a, b)| Arc::ptr_eq(a, b)) {
+            // The second pass compares on the fly and keeps no snapshots of its own.
+            let same =
+                self.engines.iter().zip(&first).all(|(e, a)| Arc::ptr_eq(a, &e.snap.load_full()));
+            if same {
                 return Ok((first, None));
             }
             #[cfg(not(target_family = "wasm"))]
             std::thread::yield_now();
         }
+    }
+
+    /// Per-index capture in list order: refresh then pin each index in turn, with no validation
+    /// and no retries. Private companions and the primaries that hydrate them keep exactly this.
+    fn plain(
+        &self,
+        include_private: bool,
+    ) -> io::Result<(Vec<Arc<EngineSnapshot>>, Option<IndexSchema>)> {
+        let mut snaps = Vec::with_capacity(self.engines.len());
+        let mut priv_schema = None;
+        for &engine in &self.engines {
+            let priv_eng = if include_private { engine.private_engine()? } else { None };
+            let target: &crate::EngineCore = priv_eng.as_deref().map_or(engine, |p| p);
+            target.maybe_refresh_reader()?;
+            if include_private && priv_schema.is_none() {
+                priv_schema = Some(target.schema().clone());
+            }
+            snaps.push(target.snap.load_full());
+        }
+        Ok((snaps, priv_schema))
     }
 
     /// Like [`crate::EngineCore::search`]. Each hit names its index. Equal scores come in the order of a single
@@ -149,11 +160,8 @@ impl<'a> SeveralIndexes<'a> {
             let clock = req.clock();
             // Snapshot companion views before primary so upserted docs are always present in primary.
             let (now, priv_schema) = self.now(use_private, &clock)?;
-            let primary_now = if use_private && req.include_docs {
-                Some(self.now(false, &clock)?.0)
-            } else {
-                None
-            };
+            let primary_now =
+                if use_private && req.include_docs { Some(self.plain(false)?.0) } else { None };
             let keys = self.mapper().has_string_ids();
             let req = &*self.with_number(req);
             let want_docs = use_private && req.include_docs;

@@ -830,6 +830,8 @@ fn a_two_write_move_is_seen_between_its_writes_and_never_torn() {
     std::thread::scope(|threads| {
         let _finished = SetOnDrop(std::sync::Arc::clone(&done));
         threads.spawn(|| {
+            // Guarded on this side too: a writer panic still releases the search loop.
+            let _finished = SetOnDrop(std::sync::Arc::clone(&done));
             for _ in 0..40 {
                 if done.load(std::sync::atomic::Ordering::Relaxed) {
                     break;
@@ -936,6 +938,62 @@ fn capture_does_not_wait_for_a_blocked_writer() {
         release.store(true, Ordering::Relaxed);
     });
     *a.crash_test.lock() = None;
+}
+
+/// Private capture — companions and hydration primaries alike — is the plain per-index
+/// capture: under continuous writes it returns promptly even with no time limit, because it
+/// never retries for validation. The searcher runs on its own thread with a timed receive,
+/// and Drop guards on both sides stop the writer and report failure instead of hanging.
+#[test]
+fn private_capture_returns_promptly_under_churn() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = TempDir::of("several", "private_churn", false);
+    let schema: IndexSchema =
+        serde_json::from_value(json!({ "fields": { "title": "title", "notes": "private" } }))
+            .unwrap();
+    let eng = dir.create("a", &schema);
+    let docs = |title: &str, notes: &str| {
+        eng.mapper()
+            .parse_docs(format!(r#"[{{"id":1,"title":"{title}","notes":"{notes}"}}]"#).as_bytes())
+            .unwrap()
+    };
+    eng.upsert_batch_live(docs("First Title", "oldterm")).unwrap();
+    let several = SeveralIndexes::new(vec![("a", &eng)]).unwrap();
+    let mut req = parse_query("oldterm", 10);
+    req.include_private = true;
+    req.include_docs = true;
+    req.search_timeout_ms = Some(0);
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::scope(|threads| {
+        let _finished = SetOnDrop(std::sync::Arc::clone(&stop));
+        threads.spawn(|| {
+            let _finished = SetOnDrop(std::sync::Arc::clone(&stop));
+            let mut flip = false;
+            while !stop.load(Ordering::Relaxed) {
+                flip = !flip;
+                let next = if flip {
+                    docs("Second Title", "newterm")
+                } else {
+                    docs("First Title", "oldterm")
+                };
+                eng.upsert_batch_live(next).unwrap();
+            }
+        });
+        let (tx, req, several) = (&tx, &req, &several);
+        threads.spawn(move || {
+            for _ in 0..100 {
+                let found = several.search(req).unwrap();
+                assert!(found.total_hits <= 1, "{found:?}");
+            }
+            let _ = tx.send(());
+        });
+        match rx.recv_timeout(std::time::Duration::from_secs(10)) {
+            Ok(()) => {}
+            Err(e) => panic!("private searches under churn did not finish promptly: {e}"),
+        }
+        stop.store(true, Ordering::Relaxed);
+    });
 }
 
 fn refused(indexes: Vec<(&str, &TalonEngine)>) -> String {
