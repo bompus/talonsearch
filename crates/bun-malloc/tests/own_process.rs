@@ -11,7 +11,7 @@ use std::thread;
 
 use bun_malloc::*;
 use process::in_own_process;
-use process::resident::{has_own_memory, is_resident};
+use process::resident::has_own_memory;
 
 const KIB: usize = 1024;
 const MIB: usize = 1024 * KIB;
@@ -59,6 +59,17 @@ fn statistic(name: &str) -> usize {
 fn page_size() -> usize {
     // SAFETY: no preconditions.
     unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize }
+}
+
+fn is_resident(address: usize) -> bool {
+    let (page, mut state) = (at(address & !(page_size() - 1)), 0);
+    // SAFETY: the range is one page.
+    if unsafe { libc::mincore(page, 1, &raw mut state) } != 0 {
+        // With domains, free memory is unmapped.
+        let error = std::io::Error::last_os_error().raw_os_error();
+        assert_eq!(error, cfg!(bun_hardened_malloc).then_some(libc::ENOMEM));
+    }
+    has_own_memory(address).unwrap_or(state & 1 != 0)
 }
 
 #[test]
