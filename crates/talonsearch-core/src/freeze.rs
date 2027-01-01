@@ -26,7 +26,15 @@ pub fn create_private_dir(dir: &Path) -> io::Result<()> {
     let mut new = fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut new, 0o700);
-    new.create(dir)
+    new.create(dir)?;
+    // The folder around it can have given it a list that lets others in despite the mode.
+    #[cfg(target_os = "macos")]
+    if let Err(e) = crate::rights::access_list::remove(dir) {
+        fs::remove_dir(dir)?;
+        let why = format!("cannot take the access list of {} away: {e}", dir.display());
+        return Err(io::Error::new(e.kind(), why));
+    }
+    Ok(())
 }
 
 /// How long a step that Windows refuses for now is tried again.

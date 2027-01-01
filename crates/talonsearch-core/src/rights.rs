@@ -35,6 +35,63 @@ pub fn take_rights(new: &Path, old: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// The access lists of macOS. They come before the mode, and can let users in or keep them out whatever it
+/// says. A new folder can get one from the folder around it.
+#[cfg(target_os = "macos")]
+#[expect(unsafe_code, reason = "the standard library knows no access lists")]
+pub(crate) mod access_list {
+    use std::ffi::{c_char, c_int, c_void, CString};
+    use std::io;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::Path;
+
+    extern "C" {
+        fn acl_get_file(path: *const c_char, kind: c_int) -> *mut c_void;
+        fn acl_set_file(path: *const c_char, kind: c_int, list: *mut c_void) -> c_int;
+        fn acl_init(entries: c_int) -> *mut c_void;
+        fn acl_free(list: *mut c_void) -> c_int;
+    }
+
+    /// `ACL_TYPE_EXTENDED`, the only kind that macOS has.
+    const EXTENDED: c_int = 0x100;
+
+    pub(crate) fn is_there(path: &Path) -> io::Result<bool> {
+        let path = CString::new(path.as_os_str().as_bytes())?;
+        // SAFETY: the path ends with a zero.
+        let list = unsafe { acl_get_file(path.as_ptr(), EXTENDED) };
+        if !list.is_null() {
+            // SAFETY: `acl_get_file` made it, and nothing uses it after this.
+            unsafe { acl_free(list) };
+            return Ok(true);
+        }
+        let e = io::Error::last_os_error();
+        // It has none, or the file system has no such lists.
+        match e.raw_os_error() {
+            Some(libc::ENOENT | libc::ENOTSUP | libc::EOPNOTSUPP) => Ok(false),
+            _ => Err(e),
+        }
+    }
+
+    /// Takes the list away, so that the mode alone decides, also for what is made in the folder later.
+    pub(crate) fn remove(path: &Path) -> io::Result<()> {
+        if !is_there(path)? {
+            return Ok(());
+        }
+        let path = CString::new(path.as_os_str().as_bytes())?;
+        // SAFETY: it only makes an empty list.
+        let empty = unsafe { acl_init(0) };
+        if empty.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the path ends with a zero, and the list is from `acl_init`.
+        let rc = unsafe { acl_set_file(path.as_ptr(), EXTENDED, empty) };
+        let result = if rc == 0 { Ok(()) } else { Err(io::Error::last_os_error()) };
+        // SAFETY: as above, and nothing uses it after this.
+        unsafe { acl_free(empty) };
+        result
+    }
+}
+
 #[cfg(unix)]
 mod unix {
     use std::fs;
@@ -97,6 +154,9 @@ mod unix {
         Ok(false)
     }
 
+    #[cfg(target_os = "macos")]
+    use super::access_list::is_there as has_access_list;
+
     /// Gives the folder and all in it to the user and the group of `was`, which only the administrator can do.
     fn give(path: &Path, was: &fs::Metadata) -> io::Result<()> {
         if fs::symlink_metadata(path)?.is_dir() {
@@ -114,7 +174,7 @@ mod unix {
                 "the old folder was a link, and those around its target may be closed".into(),
             );
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         for (dir, which) in [(old, "old"), (new, "new")] {
             match has_access_list(dir) {
                 Ok(false) => {}
@@ -226,6 +286,45 @@ mod tests {
             let wanted = if is_open { 0o750 } else { 0o700 };
             let mode = fs::metadata(&new).unwrap().mode() & 0o777;
             assert_eq!(mode, wanted, "old {of_old:?}, inherited {inherited}");
+        }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// On macOS a list decides before the mode does. The old folder can have one that keeps users out, and the
+    /// folder around the new one can give it one that lets them in.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_folder_stays_closed_when_it_or_the_old_one_has_an_access_list() {
+        let root = std::env::temp_dir().join(format!("talon_lists_{}", std::process::id()));
+        let add = |entry: &str, dir: &Path| {
+            let mut chmod = std::process::Command::new("/bin/chmod");
+            assert!(chmod.arg("+a").arg(entry).arg(dir).status().unwrap().success());
+        };
+        for (of_old, inherited) in [(false, false), (true, false), (false, true)] {
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(&root).unwrap();
+            let (old, new) = (root.join("old"), root.join("new"));
+            fs::create_dir(&old).unwrap();
+            fs::set_permissions(&old, fs::Permissions::from_mode(0o750)).unwrap();
+            if of_old {
+                add("group:everyone deny delete_child", &old);
+            }
+            if inherited {
+                let entry =
+                    "group:everyone allow list,search,readattr,file_inherit,directory_inherit";
+                add(entry, &root);
+                fs::create_dir(root.join("other")).unwrap();
+                assert!(access_list::is_there(&root.join("other")).unwrap());
+            }
+            create_dir_for(&new, &old).unwrap();
+            fs::write(new.join("meta.json"), "").unwrap();
+            for made in [new.clone(), new.join("meta.json")] {
+                assert!(!access_list::is_there(&made).unwrap(), "{}", made.display());
+            }
+            take_rights(&new, &old).unwrap();
+            assert!(!access_list::is_there(&new).unwrap());
+            let wanted = if of_old { 0o700 } else { 0o750 };
+            assert_eq!(fs::metadata(&new).unwrap().mode() & 0o777, wanted, "list: {of_old}");
         }
         fs::remove_dir_all(&root).unwrap();
     }
