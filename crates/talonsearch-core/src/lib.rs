@@ -519,7 +519,10 @@ pub fn is_file_of_index(name: &str) -> bool {
         return !rest.starts_with("private/") && is_file_of_index(rest);
     }
     match name.split_once('/') {
-        Some((dir, file)) => is_segment_name(dir) && segment::SEGMENT_FILES.contains(&file),
+        Some((dir, file)) => {
+            is_segment_name(dir)
+                && (segment::SEGMENT_FILES.contains(&file) || segment::is_retained_file(file))
+        }
         None => is_index_file(name) && !is_segment_name(name) && name != "private",
     }
 }

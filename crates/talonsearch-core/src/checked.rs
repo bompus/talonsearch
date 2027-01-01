@@ -437,6 +437,29 @@ impl SegmentSums {
         Err(io::Error::new(io::ErrorKind::Unsupported, "disk segments are unavailable in wasm"))
     }
 
+    /// Opens a retained value file of a value-separated segment (`values.<n>.bin` and kin).
+    /// These files are hardlinks of files a source segment had checksummed under its own name,
+    /// so they are not recorded again in this segment's `sums.bin`; a missing one is an error.
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn file_named(&self, dir: &Path, name: &str) -> io::Result<Checked> {
+        let path = dir.join(name);
+        let file = crate::own_file::open_read_regular(&path)
+            .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
+        Ok(Checked {
+            mmap: Backing::map(&file)?,
+            sums: None,
+            segment: self.segment.clone(),
+            name: "values.bin",
+            damaged: Arc::clone(&self.damaged),
+            broken: None,
+        })
+    }
+
+    #[cfg(target_family = "wasm")]
+    pub(crate) fn file_named(&self, _dir: &Path, _name: &str) -> io::Result<Checked> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "disk segments are unavailable in wasm"))
+    }
+
     /// The files of the segment that no document is read from, to look for damage in them. None without
     /// checksums, as nothing would find it.
     pub(crate) fn files_beside_documents(&self, dir: &Path) -> Vec<Result<Checked, &'static str>> {

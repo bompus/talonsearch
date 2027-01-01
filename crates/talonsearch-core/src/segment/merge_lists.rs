@@ -11,7 +11,7 @@ use super::packed_lists::ListsTogether;
 use super::{
     learn_dict, partition_count, read_for_merge, write_segment, ArenaStrMap, ChunkDocs, Counts,
     DocPacker, FormsOfTerms, Lists, MergeKey, MmapSegment, OlderDict, OneByOne, OwnValues,
-    SegmentMeta, SegmentTombstones, WordRef, WordTable, DOC_STORE_BLOCK_SIZE,
+    PackedDocs, SegmentMeta, SegmentTombstones, WordRef, WordTable, DOC_STORE_BLOCK_SIZE,
 };
 use crate::analyzer::{count_ascii_tokens, has_accents, Analyzer};
 use crate::block_zstd::PackDict;
@@ -69,6 +69,7 @@ pub(super) fn build(
     let block_size = DOC_STORE_BLOCK_SIZE;
     // An older dictionary is taken over as it is, not learned again: blocks packed with it can then
     // be copied from their segments instead of being packed again (see `copied_block`).
+    let have_older_dict = older_dict.is_some();
     let older_dict = older_dict.map(|d| OlderDict { path: d.path, is_enough: true });
     let (words, dict) = pool.join(
         || {
@@ -97,6 +98,32 @@ pub(super) fn build(
     let found = |metas: &Vec<TermMeta>| metas.iter().map(|_| AtomicU8::new(0)).collect();
     let found = metas.iter().map(found).collect();
     let lists = SegmentLists { parts, metas, found, spellings: &spellings, sum: &in_lists };
+    // Value-separated merge: when nothing below needs the texts, retain the sources' blocks
+    // and write only handles, filter columns and the lists. Anything it cannot do falls back
+    // to packing the documents again, as before.
+    let mut tables = tables;
+    let mut lists = lists;
+    match handle_merge(
+        sources,
+        keys,
+        own,
+        index_dir,
+        schema,
+        pool,
+        threads,
+        tables,
+        lists,
+        &names,
+        block_size,
+        have_older_dict,
+        &spellings,
+    )? {
+        Ok(meta) => return Ok(Some(meta)),
+        Err((back_tables, back_lists)) => {
+            tables = back_tables;
+            lists = back_lists;
+        }
+    }
     // Of each source segment, whether its blocks were packed with this segment's dictionary and
     // stored names, so a block that stays together can be copied from it as it is.
     let can_copy: Vec<bool> = sources
@@ -185,6 +212,379 @@ pub(super) fn build(
         return Ok(None);
     }
     Ok(Some(meta))
+}
+
+/// A retained source segment (or one of a value-separated segment's retained files) that a
+/// handle merge keeps for its blocks.
+struct Ret {
+    seg: usize,
+    file: Option<usize>,
+    doc_count: u32,
+    block_size: usize,
+    has_dict: bool,
+}
+
+fn retained_id(
+    retained: &mut Vec<Ret>,
+    ids: &mut std::collections::HashMap<(usize, Option<usize>), usize>,
+    seg_at: usize,
+    file: Option<usize>,
+    seg: &MmapSegment,
+) -> usize {
+    if let Some(&id) = ids.get(&(seg_at, file)) {
+        return id;
+    }
+    let (doc_count, block_size, has_dict) = match file {
+        None => (seg.meta.doc_count, seg.docstore_block_size(), seg.docstore_dict_file.is_some()),
+        Some(f) => {
+            let r = &seg.handles.as_ref().unwrap().retained[f];
+            (r.doc_count, r.block_size, r.dict_file.is_some())
+        }
+    };
+    let id = retained.len();
+    retained.push(Ret { seg: seg_at, file, doc_count, block_size, has_dict });
+    ids.insert((seg_at, file), id);
+    id
+}
+
+/// The filter columns of one document, from its segment's filter bitmaps.
+type Scalar = (u32, u32, std::sync::Arc<str>, std::sync::Arc<str>);
+
+/// Builds the merged segment without writing its documents again: the sources' blocks are
+/// retained by hardlink, and `handles.bin` says where each document lives in them. The filter
+/// columns come from the sources' blocks once, in order, and the field lengths from the word
+/// lists, so no text is read a second time (unless the own-field columns cannot be trusted,
+/// when they are read from the documents as a packing merge reads them). `Err` hands the
+/// tables and lists back for the packing merge above, which is also where anything this
+/// cannot do ends up: spellings only the texts can settle, or a fifth or more of the
+/// documents gone (that merge is the garbage collection that rewrites the values and
+/// releases the retained blocks).
+#[expect(clippy::too_many_arguments, reason = "what to build, where and with what")]
+fn handle_merge<'a>(
+    sources: &[Arc<MmapSegment>],
+    keys: &[MergeKey],
+    own: Option<OwnValues<'_>>,
+    index_dir: &Path,
+    schema: &IndexSchema,
+    pool: &rayon::ThreadPool,
+    threads: usize,
+    tables: Vec<WordTable>,
+    lists: SegmentLists<'a>,
+    names: &Arc<[u8]>,
+    block_size: usize,
+    have_older_dict: bool,
+    spellings: &Spellings,
+) -> io::Result<Result<SegmentMeta, (Vec<WordTable>, SegmentLists<'a>)>> {
+    use std::collections::HashMap;
+    use std::sync::Arc as StdArc;
+
+    let back = |tables: Vec<WordTable>, lists: SegmentLists<'a>| Ok(Err((tables, lists)));
+    let gone: usize =
+        lists.parts.iter().map(|p| p.places.iter().filter(|&&place| place == GONE).count()).sum();
+    let any_handles = sources.iter().any(|s| s.has_handles());
+    let can_handle = have_older_dict
+        && sources.iter().all(|s| s.docstore_block_size() == block_size)
+        && !spellings.looks_for_accents
+        && (gone == 0 || (gone * 5 < keys.len() + gone && !any_handles));
+    if !can_handle || keys.is_empty() {
+        return back(tables, lists);
+    }
+    // The retained file each document's handle will name: a source's own blocks, or, for a
+    // source that is itself value-separated, the retained block its handle already names.
+    let mut retained: Vec<Ret> = Vec::new();
+    let mut ret_ids: HashMap<(usize, Option<usize>), usize> = HashMap::new();
+    let mut ultimate: Vec<(u32, u32, u32)> = Vec::with_capacity(keys.len());
+    for key in keys {
+        let seg = &sources[key.source as usize];
+        let (file, block, slot) = match seg.handle_of(key.doc as usize) {
+            Some((f, b, s)) => {
+                (retained_id(&mut retained, &mut ret_ids, key.source as usize, Some(f), seg), b, s)
+            }
+            None => (
+                retained_id(&mut retained, &mut ret_ids, key.source as usize, None, seg),
+                (key.doc as usize) / block_size,
+                (key.doc as usize) % block_size,
+            ),
+        };
+        ultimate.push((file as u32, block as u32, slot as u32));
+    }
+    if retained.len() > 1024 {
+        return back(tables, lists);
+    }
+    let cleanup = |index_dir: &Path| {
+        if let Ok(entries) = std::fs::read_dir(index_dir) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if super::is_retained_file(&name.to_string_lossy()) {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+    };
+    // The filter columns of every source document, from the sources' filter bitmaps: each
+    // document is in exactly one bitmap per field, so this permutes them without decoding
+    // any block. A segment whose bitmaps cannot be read packs its documents again instead.
+    let mut scalars: Vec<Vec<Scalar>> = sources
+        .iter()
+        .map(|s| vec![(0, 0, StdArc::from(""), StdArc::from("")); s.meta.doc_count as usize])
+        .collect();
+    let mut interned: [HashMap<String, StdArc<str>>; 2] = [HashMap::new(), HashMap::new()];
+    for (si, seg) in sources.iter().enumerate() {
+        if scalars[si].is_empty() {
+            continue;
+        }
+        if seg.check_roaring().is_err() {
+            return back(tables, lists);
+        }
+        let maps = seg.roaring();
+        let docs = scalars[si].len();
+        let mut intern = |which: usize, text: &str| -> StdArc<str> {
+            interned[which].entry(text.to_owned()).or_insert_with(|| StdArc::from(text)).clone()
+        };
+        for (value, bitmap) in &maps.tenants {
+            for d in bitmap {
+                if (d as usize) < docs {
+                    scalars[si][d as usize].0 = *value;
+                }
+            }
+        }
+        for (value, bitmap) in &maps.years {
+            if *value == 0 {
+                continue;
+            }
+            for d in bitmap {
+                if (d as usize) < docs {
+                    scalars[si][d as usize].1 = *value;
+                }
+            }
+        }
+        for (which, map) in [(0, &maps.statuses), (1, &maps.categories)] {
+            for (value, bitmap) in map {
+                if value.is_empty() {
+                    continue;
+                }
+                let arc = intern(which, value);
+                for d in bitmap {
+                    if (d as usize) < docs {
+                        if which == 0 {
+                            scalars[si][d as usize].2 = arc.clone();
+                        } else {
+                            scalars[si][d as usize].3 = arc.clone();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // The field lengths of the merged documents, counted from their texts block by block in
+    // source order: every block is unpacked once, unlike a packing merge's per-document reads.
+    let lens: Vec<[u16; 4]> = {
+        let mut lens = vec![[0u16; 4]; keys.len()];
+        let mut failed = false;
+        for part in &lists.parts {
+            let seg = part.segment;
+            let bs = seg.docstore_block_size();
+            for block in 0..seg.docstore_block_count() {
+                let docs = match seg.decode_stored_block(block, |_| true) {
+                    Ok(docs) => docs,
+                    Err(e) => {
+                        report(e);
+                        failed = true;
+                        break;
+                    }
+                };
+                for (slot, doc) in docs.iter().enumerate() {
+                    let src_doc = (block * bs + slot) as u32;
+                    if src_doc < part.first {
+                        continue;
+                    }
+                    match part.places.get((src_doc - part.first) as usize) {
+                        Some(&place) if place != GONE => {
+                            let fields = [&*doc.title, &*doc.code, &*doc.body, &*doc.heading];
+                            if spellings.left.load(Ordering::Relaxed) > 0 {
+                                spellings.find_in(fields);
+                            }
+                            lens[place as usize] = fields.map(|text| {
+                                if text.is_empty() {
+                                    0
+                                } else if text.is_ascii() {
+                                    count_ascii_tokens(text).min(u32::from(u16::MAX)) as u16
+                                } else {
+                                    let mut n = 0u16;
+                                    Analyzer::tokenize_raw_lower_packed(text, |_, _, _| {
+                                        n = n.saturating_add(1);
+                                    });
+                                    n
+                                }
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if failed {
+                break;
+            }
+        }
+        if failed {
+            return back(tables, lists);
+        }
+        lens
+    };
+    if spellings.left.load(Ordering::Relaxed) > 0 {
+        return back(tables, lists);
+    }
+    // Retain the blocks: hardlink first, so a stop here leaves the sources untouched and the
+    // new directory (which no manifest names yet) holding only unreferenced links.
+    let root = index_dir.parent().unwrap_or(index_dir);
+    let mut linked = true;
+    for (i, ret) in retained.iter().enumerate() {
+        let dir = root.join(sources[ret.seg].name());
+        let (bin, idx, dict) = match ret.file {
+            None => (dir.join("docstore.bin"), dir.join("docstore.idx"), dir.join("docstore.dict")),
+            Some(f) => (
+                dir.join(format!("values.{f}.bin")),
+                dir.join(format!("values.{f}.idx")),
+                dir.join(format!("values.{f}.dict")),
+            ),
+        };
+        let link = |from: &Path, to: &Path| -> io::Result<()> {
+            std::fs::hard_link(from, to).or_else(|_| std::fs::copy(from, to).map(|_| ()))
+        };
+        linked &= link(&bin, &index_dir.join(format!("values.{i}.bin"))).is_ok();
+        linked &= link(&idx, &index_dir.join(format!("values.{i}.idx"))).is_ok();
+        if ret.has_dict {
+            linked &= link(&dict, &index_dir.join(format!("values.{i}.dict"))).is_ok();
+        }
+        if !linked {
+            break;
+        }
+    }
+    if !linked {
+        cleanup(index_dir);
+        return back(tables, lists);
+    }
+    // The chunks: ids and filter columns in the new order, and an empty docstore whose index
+    // still counts the blocks readers expect. When the sources' own-field columns are not to
+    // be trusted, the own values are read from the documents instead, as a packing merge does.
+    let ranges = partition_count(keys.len(), threads, block_size);
+    let chunks: Vec<ChunkDocs> = match pool.install(|| {
+        ranges
+            .par_iter()
+            .map(|&(start, end)| -> io::Result<ChunkDocs> {
+                let reads_own = own.is_none() && !schema.fields.own.is_empty();
+                let mut ch = ChunkDocs {
+                    doc_ids: Vec::with_capacity(end - start),
+                    docstore: PackedDocs::default(),
+                    docstore_blocks: Vec::with_capacity((end - start).div_ceil(block_size)),
+                    names: Arc::clone(names),
+                    tenants: crate::keyed::KeyedMap::default(),
+                    statuses: crate::keyed::KeyedMap::default(),
+                    categories: crate::keyed::KeyedMap::default(),
+                    years: crate::keyed::KeyedMap::default(),
+                    own: reads_own.then(Box::default),
+                };
+                for (local, key) in keys[start..end].iter().enumerate() {
+                    ch.doc_ids.push(sources[key.source as usize].external_id(key.doc));
+                    let (tenant, year, status, category) =
+                        &scalars[key.source as usize][key.doc as usize];
+                    let local_doc = local as u32;
+                    ch.tenants.entry(*tenant).or_default().push(local_doc);
+                    let status: &str = status;
+                    let category: &str = category;
+                    for (text, map) in [(status, &mut ch.statuses), (category, &mut ch.categories)]
+                    {
+                        if let Some(v) = map.get_mut(text) {
+                            v.push(local_doc);
+                        } else if !text.is_empty() {
+                            map.insert(text.to_owned(), vec![local_doc]);
+                        }
+                    }
+                    if *year > 0 {
+                        ch.years.entry(*year).or_default().push(local_doc);
+                    }
+                    if let Some(own) = &mut ch.own {
+                        let doc = sources[key.source as usize].get_doc_by_internal_id(key.doc)?;
+                        let doc = super::DocInputBorrowed::from_doc(&doc);
+                        let extra = doc.extra.json();
+                        own.push(
+                            schema,
+                            [&doc.title, &doc.code, &doc.body, &doc.heading],
+                            &crate::own::Extras::read(&extra),
+                        )?;
+                    }
+                    if (local + 1) % block_size == 0 || local + 1 == end - start {
+                        ch.docstore_blocks.push((0, 0));
+                    }
+                }
+                Ok(ch)
+            })
+            .collect::<io::Result<Vec<_>>>()
+    }) {
+        Ok(chunks) => chunks,
+        Err(e) => {
+            report(e);
+            cleanup(index_dir);
+            return back(tables, lists);
+        }
+    };
+    // `handles.bin`, packed at the widths these retained files need.
+    let max_blocks = retained
+        .iter()
+        .map(|r| (r.doc_count as usize).div_ceil(r.block_size.max(1)))
+        .max()
+        .unwrap_or(1);
+    let (file_bits, block_bits, slot_bits) = (
+        super::bits_for(retained.len() as u64),
+        super::bits_for(max_blocks as u64),
+        super::bits_for(block_size as u64),
+    );
+    let total_bits = file_bits + block_bits + slot_bits;
+    let mut out: Vec<u8> =
+        Vec::with_capacity(24 + 12 * retained.len() + keys.len() * total_bits as usize / 8 + 8);
+    out.extend_from_slice(super::HANDLES_MAGIC);
+    for w in [retained.len() as u32, file_bits, block_bits, slot_bits, keys.len() as u32] {
+        out.extend_from_slice(&w.to_le_bytes());
+    }
+    for r in &retained {
+        out.extend_from_slice(&r.doc_count.to_le_bytes());
+        out.extend_from_slice(&(r.block_size as u32).to_le_bytes());
+        out.extend_from_slice(&u32::from(r.has_dict).to_le_bytes());
+    }
+    let (mut acc, mut nbits) = (0u64, 0u32);
+    for &(f, b, s) in &ultimate {
+        let v =
+            u64::from(s) | (u64::from(b) << slot_bits) | (u64::from(f) << (slot_bits + block_bits));
+        acc |= v << nbits;
+        nbits += total_bits;
+        while nbits >= 8 {
+            out.push(acc as u8);
+            acc >>= 8;
+            nbits -= 8;
+        }
+    }
+    if nbits > 0 {
+        out.push(acc as u8);
+    }
+    if std::fs::write(index_dir.join(super::HANDLES_FILE), &out).is_err() {
+        cleanup(index_dir);
+        return back(tables, lists);
+    }
+    super::sync_one_file(&index_dir.join(super::HANDLES_FILE))?;
+    let raw_bytes = keys.iter().map(|k| u64::from(k.raw_bytes)).sum();
+    let meta = write_segment(
+        raw_bytes,
+        pool,
+        threads,
+        chunks,
+        own,
+        &lens,
+        tables,
+        Lists::Segments(lists),
+        index_dir,
+        schema,
+    )?;
+    Ok(Ok(meta))
 }
 
 /// The compressed block of `chunk` in its source segment, when the chunk is a whole block there:

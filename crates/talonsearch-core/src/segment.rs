@@ -1216,9 +1216,29 @@ pub(crate) fn reserve_segment(root_dir: &Path, next_seg_id: &AtomicU64) -> io::R
     }
 }
 
+/// The file in which a value-separated segment lists, for each of its documents, the retained
+/// block that holds it.
+pub(crate) const HANDLES_FILE: &str = "handles.bin";
+/// Magic at the start of `handles.bin`.
+const HANDLES_MAGIC: &[u8; 4] = b"TDH1";
+
+/// Whether `name` is `handles.bin` or a retained value file (`values.<n>.bin`, `.dict` or
+/// `.idx`) of a value-separated segment. These are not in `SEGMENT_FILES`: their number varies,
+/// and `sums.bin` does not record them (see `SegmentSums::file_named`).
+pub(crate) fn is_retained_file(name: &str) -> bool {
+    name == HANDLES_FILE
+        || name.strip_prefix("values.").is_some_and(|rest| {
+            rest.rsplit_once('.').is_some_and(|(n, ext)| {
+                !n.is_empty()
+                    && n.bytes().all(|b| b.is_ascii_digit())
+                    && matches!(ext, "bin" | "dict" | "idx")
+            })
+        })
+}
+
 /// Whether a file of a segment has this name, or one that an import leaves when it fails.
 pub(crate) fn can_be_in_segment(name: &str) -> bool {
-    SEGMENT_FILES.contains(&name) || PackedDocs::is_aside(name)
+    SEGMENT_FILES.contains(&name) || PackedDocs::is_aside(name) || is_retained_file(name)
 }
 
 /// Whether a directory can be an unfinished or unused segment: every file in it has a segment
@@ -1240,7 +1260,9 @@ pub(crate) fn remove_segment_dir(dir: &Path) {
     }
 
     for file in fs::read_dir(dir).into_iter().flatten().flatten() {
-        if PackedDocs::is_aside(&file.file_name().to_string_lossy()) {
+        let name = file.file_name();
+        let name = name.to_string_lossy();
+        if PackedDocs::is_aside(&name) || is_retained_file(&name) {
             let _ = fs::remove_file(file.path());
         }
     }
@@ -3686,6 +3708,80 @@ impl MmapDocstoreIndex {
     }
 }
 
+/// One retained source segment's stored documents, hardlinked into a value-separated segment
+/// as `values.<n>.bin` with its `docstore.idx` and dictionary beside it.
+struct RetainedFile {
+    bin: Checked,
+    idx: MmapDocstoreIndex,
+    doc_count: u32,
+    block_size: usize,
+    dict_file: Option<Checked>,
+    ddict_lazy: OnceLock<Option<UnpackDict>>,
+}
+
+impl RetainedFile {
+    fn packed_block(&self, block_idx: usize) -> Option<&[u8]> {
+        let (off, len) = self.idx.get(block_idx)?;
+        self.bin.raw().get(usize::try_from(off).ok()?..)?.get(..len as usize)
+    }
+
+    fn slots(&self, block_idx: usize) -> usize {
+        self.block_size.min((self.doc_count as usize).saturating_sub(block_idx * self.block_size))
+    }
+
+    #[inline]
+    fn ddict(&self) -> Option<&UnpackDict> {
+        self.ddict_lazy
+            .get_or_init(|| {
+                let bytes = |file: &Checked| file.all().map_or_else(|_| Vec::new(), <[u8]>::to_vec);
+                self.dict_file.as_ref().map(|f| UnpackDict::new(&bytes(f)))
+            })
+            .as_ref()
+    }
+}
+
+/// How many bits a value in `0..count` needs; 0 when there is only one possible value.
+#[inline]
+const fn bits_for(count: u64) -> u32 {
+    if count <= 1 {
+        0
+    } else {
+        64 - (count - 1).leading_zeros()
+    }
+}
+
+/// The per-document handles of a value-separated segment: `handles.bin` packs, for each
+/// document in order, which retained file, block and slot in that block holds it, in
+/// `file_bits + block_bits + slot_bits` bits (≈20 for the segments merges make).
+struct Handles {
+    file: Checked,
+    retained: Vec<RetainedFile>,
+    file_bits: u32,
+    block_bits: u32,
+    slot_bits: u32,
+    /// Offset of the packed handles in `file`.
+    data_at: usize,
+}
+
+impl Handles {
+    /// `(retained file, block there, slot there)` of a document, or `None` when it is out of range.
+    fn of(&self, doc: usize) -> Option<(usize, usize, usize)> {
+        let total = self.file_bits + self.block_bits + self.slot_bits;
+        let raw = self.file.raw();
+        let bit = self.data_at * 8 + doc * total as usize;
+        let mut window = [0u8; 8];
+        let at = bit / 8;
+        let avail = raw.len().checked_sub(at)?.min(8);
+        window[..avail].copy_from_slice(&raw[at..at + avail]);
+        let value = u64::from_le_bytes(window) >> (bit & 7);
+        let slot = (value & ((1u64 << self.slot_bits) - 1)) as usize;
+        let block = ((value >> self.slot_bits) & ((1u64 << self.block_bits) - 1)) as usize;
+        let file = ((value >> (self.slot_bits + self.block_bits)) & ((1u64 << self.file_bits) - 1))
+            as usize;
+        (file < self.retained.len()).then_some((file, block, slot))
+    }
+}
+
 struct FilterMapCache {
     /// So few entries that filters with the same hash do no harm, and each segment looks here in each search.
     map: FxHashMap<Arc<FilterSpec>, (CachedFilter, usize)>,
@@ -3833,6 +3929,8 @@ pub struct StoredSegment {
     docstore_idx: MmapDocstoreIndex,
     docstore_dict_file: Option<Checked>,
     docstore_ddict_lazy: OnceLock<Option<UnpackDict>>,
+    /// The retained blocks its documents live in, when a merge separated values from this segment.
+    handles: Option<Arc<Handles>>,
     /// Set once a damaged part was read.
     damaged: Arc<OnceLock<Damaged>>,
     /// Segments of earlier versions have no checksums.
@@ -3952,12 +4050,16 @@ impl MmapSegment {
                 }
             })
         };
+        let open_dyn = |_: &str| -> io::Result<Checked> {
+            Err(io::Error::new(io::ErrorKind::NotFound, "a bundle holds no retained value files"))
+        };
         let stored = StoredSegment::open_with_loader(
             name.clone(),
             Arc::clone(&damaged),
             true,
             &open_opt,
             &open_req,
+            &open_dyn,
         )?;
         let format = stored.meta.word_rules;
         if format != WORD_RULES {
@@ -4574,12 +4676,14 @@ impl StoredSegment {
 
     fn open_with(index_dir: &Path, sums: &SegmentSums) -> io::Result<Self> {
         let open = |name| sums.file(index_dir, name);
+        let open_dyn = |name: &str| sums.file_named(index_dir, name);
         Self::open_with_loader(
             index_dir.file_name().unwrap_or_default().to_string_lossy().into_owned(),
             sums.damaged(),
             sums.are_there(),
             &open,
             &open,
+            &open_dyn,
         )
     }
 
@@ -4589,6 +4693,7 @@ impl StoredSegment {
         has_sums: bool,
         open_opt: &dyn Fn(&'static str) -> io::Result<Checked>,
         open_req: &dyn Fn(&'static str) -> io::Result<Checked>,
+        open_dyn: &dyn Fn(&str) -> io::Result<Checked>,
     ) -> io::Result<Self> {
         let meta_file = open_req("meta.json")?;
         let meta: SegmentMeta =
@@ -4661,6 +4766,16 @@ impl StoredSegment {
         if docids_count.div_ceil(of_block) > docstore_idx.count {
             return Err(docstore_idx.file.why("it has too few blocks for the documents").into());
         }
+        // Opened like the retained files, not through `sums`: most segments have no handles
+        // at all, and a missing file there is not damage.
+        let handles = match open_dyn(HANDLES_FILE) {
+            Ok(file) if !file.is_empty() => {
+                Some(Arc::new(Self::open_handles(file, meta.doc_count as usize, open_dyn)?))
+            }
+            Ok(_) => None,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
 
         Ok(Self {
             seg_id: NEXT_SEGMENT_ID.fetch_add(1, Ordering::Relaxed),
@@ -4679,9 +4794,81 @@ impl StoredSegment {
             docstore_idx,
             docstore_dict_file,
             docstore_ddict_lazy: OnceLock::new(),
+            handles,
             damaged,
             has_sums,
         })
+    }
+
+    /// Opens `handles.bin` and the retained files it names. Layout: magic, file count, the
+    /// three field widths, the document count, one (documents, block size, has dictionary)
+    /// record per retained file, then the packed handles.
+    fn open_handles(
+        file: Checked,
+        doc_count: usize,
+        open_dyn: &dyn Fn(&str) -> io::Result<Checked>,
+    ) -> io::Result<Handles> {
+        let bad =
+            |what: &str| -> io::Error { file.why(format!("bad {HANDLES_FILE}: {what}")).into() };
+        let raw = file.raw();
+        let word = |at: usize| -> io::Result<u32> {
+            raw.get(at..at + 4)
+                .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+                .ok_or_else(|| bad("truncated header"))
+        };
+        if raw.get(0..4) != Some(HANDLES_MAGIC) {
+            return Err(bad("bad magic"));
+        }
+        let (file_count, file_bits, block_bits, slot_bits, handles_docs) =
+            (word(4)?, word(8)?, word(12)?, word(16)?, word(20)?);
+        if handles_docs as usize != doc_count || file_count == 0 || file_count > 1024 {
+            return Err(bad("document or file count does not fit"));
+        }
+        let total_bits = file_bits + block_bits + slot_bits;
+        if total_bits == 0 || total_bits > 32 || (1u64 << file_bits) < u64::from(file_count) {
+            return Err(bad("handle widths do not fit"));
+        }
+        let data_at = 24 + 12 * file_count as usize;
+        let want = data_at + (doc_count * total_bits as usize).div_ceil(8);
+        if raw.len() < want {
+            return Err(bad("truncated handles"));
+        }
+        let mut retained = Vec::with_capacity(file_count as usize);
+        for i in 0..file_count as usize {
+            let at = 24 + 12 * i;
+            let (docs, block_size, has_dict) = (word(at)?, word(at + 4)?, word(at + 8)?);
+            let bin = open_dyn(&format!("values.{i}.bin"))?;
+            let idx = MmapDocstoreIndex::open(open_dyn(&format!("values.{i}.idx"))?)?;
+            let dict_file = if has_dict != 0 {
+                match open_dyn(&format!("values.{i}.dict")) {
+                    Ok(f) if !f.is_empty() => Some(f),
+                    Ok(_) => None,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                    Err(e) => return Err(e),
+                }
+            } else {
+                None
+            };
+            retained.push(RetainedFile {
+                bin,
+                idx,
+                doc_count: docs,
+                block_size: block_size.max(1) as usize,
+                dict_file,
+                ddict_lazy: OnceLock::new(),
+            });
+        }
+        Ok(Handles { file, retained, file_bits, block_bits, slot_bits, data_at })
+    }
+
+    /// Whether this segment's documents live in retained blocks of earlier segments.
+    pub(crate) const fn has_handles(&self) -> bool {
+        self.handles.is_some()
+    }
+
+    /// `(retained file, block there, slot there)` of a document of a value-separated segment.
+    pub(crate) fn handle_of(&self, doc: usize) -> Option<(usize, usize, usize)> {
+        self.handles.as_ref().and_then(|h| h.of(doc))
     }
 
     #[inline]
@@ -5057,6 +5244,13 @@ impl StoredSegment {
         let block_idx = doc_idx / bs;
         let slot = doc_idx % bs;
         let ext_id = whole(|| Ok(self.external_id(internal_doc)))?;
+        if self.handles.is_some() {
+            return self
+                .with_handle_doc_raw(doc_idx, |raw, at, retained| {
+                    stored::document(raw, &retained.idx.names, at, ext_id)
+                })
+                .ok_or_else(|| self.doc_damaged(block_idx, slot));
+        }
         self.with_docstore_block_raw(block_idx, slot, |raw, at| {
             stored::document(raw, &self.docstore_idx.names, at, ext_id)
         })
@@ -5068,6 +5262,11 @@ impl StoredSegment {
         STORED_DOC_DECODES.set(STORED_DOC_DECODES.get() + 1);
         let bs = self.docstore_block_size();
         let doc_idx = internal_doc as usize;
+        if self.handles.is_some() {
+            return self
+                .with_handle_doc_raw(doc_idx, |raw, at, _| stored::customer(raw, at))
+                .ok_or_else(|| self.doc_damaged(doc_idx / bs, doc_idx % bs));
+        }
         self.with_docstore_block_raw(doc_idx / bs, doc_idx % bs, stored::customer)
     }
 
@@ -5075,6 +5274,11 @@ impl StoredSegment {
     pub fn key_by_internal_id(&self, internal_doc: u32) -> io::Result<String> {
         let bs = self.docstore_block_size();
         let doc_idx = internal_doc as usize;
+        if self.handles.is_some() {
+            return self
+                .with_handle_doc_raw(doc_idx, |raw, at, _| stored::key(raw, at))
+                .ok_or_else(|| self.doc_damaged(doc_idx / bs, doc_idx % bs));
+        }
         self.with_docstore_block_raw(doc_idx / bs, doc_idx % bs, stored::key)
     }
 
@@ -5090,6 +5294,11 @@ impl StoredSegment {
     }
 
     pub(crate) fn packed_block(&self, block_idx: usize) -> Option<&[u8]> {
+        if self.handles.is_some() {
+            // Blocks of a value-separated segment are groups of another segment's documents;
+            // they have no packed block of their own.
+            return None;
+        }
         let (off, len) = self.docstore_idx.get(block_idx)?;
         let block = self.docstore.raw().get(usize::try_from(off).ok()?..)?.get(..len as usize)?;
         self.docstore.is_right_block(block_idx, summed(block)).then_some(block)
@@ -5103,19 +5312,58 @@ impl StoredSegment {
         slot: usize,
         f: impl FnOnce(&[u8], usize) -> Option<R>,
     ) -> io::Result<R> {
-        self.unpack_docstore_block(block_idx, slot, f).ok_or_else(|| {
-            // All of these files are small, and without one of them no block can be read.
-            let others = [self.docstore_dict_file.as_ref(), Some(&self.docstore_idx.file)];
-            if let Some(why) = others.into_iter().flatten().find_map(|file| file.all().err()) {
-                return why.into();
+        self.unpack_docstore_block(block_idx, slot, f)
+            .ok_or_else(|| self.doc_damaged(block_idx, slot))
+    }
+
+    /// The error for a document whose stored text cannot be read.
+    fn doc_damaged(&self, block_idx: usize, slot: usize) -> io::Error {
+        // All of these files are small, and without one of them no block can be read.
+        let others = [self.docstore_dict_file.as_ref(), Some(&self.docstore_idx.file)];
+        if let Some(why) = others.into_iter().flatten().find_map(|file| file.all().err()) {
+            return why.into();
+        }
+        let doc = (block_idx * self.docstore_block_size() + slot) as u32;
+        let id = if doc < self.meta.doc_count { self.external_id(doc) } else { 0 };
+        let name = &self.name;
+        let why = format!(
+            "the stored text of document {id} cannot be read: block {block_idx} of {name}/docstore.bin is damaged; write the document again, or restore the index from a backup"
+        );
+        Damaged::new(why).into()
+    }
+
+    /// Calls `f` with the unpacked retained block that holds `internal_doc`, with its place
+    /// there and the retained file it came from. `None` when the handle or block is damaged.
+    fn with_handle_doc_raw<R>(
+        &self,
+        internal_doc: usize,
+        f: impl FnOnce(&[u8], usize, &RetainedFile) -> Option<R>,
+    ) -> Option<R> {
+        let handles = self.handles.as_ref()?;
+        let (file_id, block_idx, slot) = handles.of(internal_doc)?;
+        let retained = &handles.retained[file_id];
+        let mut comp = retained.packed_block(block_idx)?;
+        let (mut alone, mut at) = (None, slot);
+        if let Some(docs) = OneByOne::of(comp, Some(retained.slots(block_idx))) {
+            comp = docs.doc(slot)?;
+            (alone, at) = (Some(slot), 0);
+        }
+        // The cache key packs the retained file under the block: segments with handles have
+        // at most 1024 retained files (checked where handles are opened).
+        let key_block = (block_idx << 10) | file_id;
+        let seg_id = self.seg_id;
+        DOC_DECODE_CACHE.with(|cell| {
+            let mut cache = cell.borrow_mut();
+            let is_open =
+                (cache.seg_id, cache.block_idx, cache.alone) == (seg_id, key_block, alone);
+            let is_there = is_open || zstd_decompress_into(comp, retained.ddict(), &mut cache.raw);
+            (cache.seg_id, cache.alone) = (seg_id, alone);
+            cache.block_idx = if is_there { key_block } else { usize::MAX };
+            let found = if is_there { f(&cache.raw, at, retained) } else { None };
+            if cache.raw.capacity() > KEPT_ROOM {
+                (cache.raw, cache.block_idx) = (Buffer::default(), usize::MAX);
             }
-            let doc = (block_idx * self.docstore_block_size() + slot) as u32;
-            let id = if doc < self.meta.doc_count { self.external_id(doc) } else { 0 };
-            let name = &self.name;
-            let why = format!(
-                "the stored text of document {id} cannot be read: block {block_idx} of {name}/docstore.bin is damaged; write the document again, or restore the index from a backup"
-            );
-            Damaged::new(why).into()
+            found
         })
     }
 
@@ -5172,6 +5420,20 @@ impl StoredSegment {
     /// The customer and the `est_doc_raw_bytes` of each document of a block, without a copy of its texts. `None`
     /// when they are packed one by one.
     fn customers_and_sizes(&self, block: usize) -> io::Result<Option<Vec<(u32, usize)>>> {
+        if self.handles.is_some() {
+            let base = block * self.docstore_block_size();
+            let mut out = Vec::with_capacity(self.slots(block));
+            for slot in 0..self.slots(block) {
+                let one = self.with_handle_doc_raw(base + slot, |raw, at, retained| {
+                    stored::customers_and_sizes(raw, &retained.idx.names)?.into_iter().nth(at)
+                });
+                match one {
+                    Some(v) => out.push(v),
+                    None => return Ok(None),
+                }
+            }
+            return Ok(Some(out));
+        }
         let packed = self.packed_block(block);
         if packed.is_some_and(|b| OneByOne::of(b, Some(self.slots(block))).is_some()) {
             return Ok(None);
@@ -5198,7 +5460,9 @@ impl StoredSegment {
     ) -> io::Result<Vec<DocInputBorrowed<'static>>> {
         let base_doc = (block_idx * self.docstore_block_size()) as u32;
         let slots = self.slots(block_idx);
-        if self.packed_block(block_idx).is_some_and(|b| OneByOne::of(b, Some(slots)).is_some()) {
+        if self.handles.is_some()
+            || self.packed_block(block_idx).is_some_and(|b| OneByOne::of(b, Some(slots)).is_some())
+        {
             let live = (0..slots).filter(|&slot| live(slot));
             let read = |slot| self.get_doc_by_internal_id(base_doc + slot as u32);
             return live.map(|slot| read(slot).map(DocInputBorrowed::from_owned)).collect();
@@ -5220,6 +5484,14 @@ impl StoredSegment {
     ) -> io::Result<R> {
         let block_size = self.docstore_block_size();
         let doc = internal_doc as usize;
+        if self.handles.is_some() {
+            return self
+                .with_handle_doc_raw(doc, |raw, at, _| {
+                    let (title, code, heading) = stored::title_code_and_heading(raw, at)?;
+                    Some(f(title, code, stored::body(raw, at)?, heading))
+                })
+                .ok_or_else(|| self.doc_damaged(doc / block_size, doc % block_size));
+        }
         self.with_docstore_block_raw(doc / block_size, doc % block_size, |raw, at| {
             let (title, code, heading) = stored::title_code_and_heading(raw, at)?;
             Some(f(title, code, stored::body(raw, at)?, heading))
@@ -5722,9 +5994,11 @@ mod tests {
         .unwrap();
         assert_eq!(meta.doc_count, 120);
         let merged = MmapSegment::open(&merged_dir).unwrap();
-        // Blocks whose documents stayed together are the sources' blocks, byte for byte.
-        assert_eq!(merged.packed_block(0), segments[0].packed_block(0));
-        assert_eq!(merged.packed_block(10), segments[1].packed_block(0));
+        // A merge with an older dictionary now separates values instead: the sources' blocks
+        // are retained and addressed by handle, so the merged segment packs no block itself.
+        // (Verbatim block copies remain the fallback path's mechanism.)
+        assert!(merged.has_handles(), "the merge should separate values");
+        assert_eq!(merged.packed_block(0), None);
         for (at, doc) in a_docs.iter().chain(&b_docs).enumerate() {
             let got = merged.get_doc_by_internal_id(at as u32).unwrap();
             assert_eq!(
@@ -5732,6 +6006,230 @@ mod tests {
                 (doc.id, doc.title.as_str(), doc.body.as_str()),
                 "document {at}"
             );
+        }
+    }
+
+    #[test]
+    fn a_value_separated_merge_keeps_its_documents_after_the_sources_go() {
+        let schema = IndexSchema::default();
+        let dir = new_dir("valuesep");
+        let docs = |from: u64, count: u64| -> Vec<DocInput> {
+            (from..from + count)
+                .map(|id| DocInput {
+                    id,
+                    title: format!("title number {id}"),
+                    body: format!("the body of document {id} has some words to retain in blocks"),
+                    status: "active".into(),
+                    category: "guide".into(),
+                    year: 2024,
+                    ..DocInput::default()
+                })
+                .collect()
+        };
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        let merge_into = |segments: &[Arc<MmapSegment>],
+                          dead: &[SegmentTombstones],
+                          older: &Path,
+                          out: &Path| {
+            let texts = super::texts_of(segments);
+            let mut keys = Vec::new();
+            for (at, segment) in segments.iter().enumerate() {
+                keys.extend(
+                    read_merge_keys(
+                        &pool,
+                        &schema,
+                        &texts,
+                        at,
+                        Some(&dead[at]),
+                        0..segment.docstore_block_count(),
+                        None,
+                    )
+                    .unwrap(),
+                );
+            }
+            keys.sort_unstable_by_key(|k| k.order);
+            std::fs::create_dir_all(out).unwrap();
+            merge_lists::build(
+                segments,
+                dead,
+                &keys,
+                None,
+                (0, 0)..(segments.len(), 0),
+                out,
+                &schema,
+                &pool,
+                2,
+                Some(OlderDict { path: older, is_enough: false }),
+            )
+            .unwrap()
+            .unwrap()
+        };
+        let check_all = |seg: &MmapSegment, want: &[DocInput]| {
+            assert_eq!(seg.meta.doc_count as usize, want.len());
+            for (at, doc) in want.iter().enumerate() {
+                let got = seg.get_doc_by_internal_id(at as u32).unwrap();
+                assert_eq!(
+                    (got.id, got.title.as_ref(), got.body.as_ref(), got.status.as_ref(), got.year),
+                    (doc.id, doc.title.as_str(), doc.body.as_str(), doc.status.as_str(), doc.year),
+                    "document {at}"
+                );
+            }
+        };
+        let (a_docs, b_docs, c_docs) = (docs(1, 200), docs(201, 200), docs(401, 200));
+        let path_a = dir.join("seg_1");
+        build_segment_from_docs(&a_docs, &path_a, &schema, 1).unwrap();
+        let path_b = dir.join("seg_2");
+        build_segment_from_docs_with_older_dict(
+            &b_docs,
+            None,
+            &path_b,
+            &schema,
+            1,
+            Some(OlderDict { path: &path_a.join("docstore.dict"), is_enough: true }),
+        )
+        .unwrap();
+        let path_c = dir.join("seg_3");
+        build_segment_from_docs_with_older_dict(
+            &c_docs,
+            None,
+            &path_c,
+            &schema,
+            1,
+            Some(OlderDict { path: &path_a.join("docstore.dict"), is_enough: true }),
+        )
+        .unwrap();
+        let open = |p: &Path| Arc::new(MmapSegment::open(p).unwrap());
+        let dead2: Vec<_> =
+            (0..2).map(|_| SegmentTombstones::from_bitmap(RoaringBitmap::new())).collect();
+        let merged_dir = dir.join("merged");
+        let first = vec![open(&path_a), open(&path_b)];
+        merge_into(&first, &dead2, &path_a.join("docstore.dict"), &merged_dir);
+        let mut want: Vec<_> = a_docs.iter().chain(&b_docs).cloned().collect();
+        let merged = open(&merged_dir);
+        assert!(merged.has_handles());
+        check_all(&merged, &want);
+        drop(first);
+        drop(merged);
+        // The retained blocks are hardlinks in the merged segment: deleting the sources'
+        // directories, as publishing a manifest does, leaves every document readable. A stop
+        // before publishing instead leaves the sources untouched (the links are only added).
+        std::fs::remove_dir_all(&path_a).unwrap();
+        std::fs::remove_dir_all(&path_b).unwrap();
+        let merged = open(&merged_dir);
+        check_all(&merged, &want);
+        // A second merge resolves handles through the first segment's, transitively.
+        let dead2: Vec<_> =
+            (0..2).map(|_| SegmentTombstones::from_bitmap(RoaringBitmap::new())).collect();
+        let second = vec![merged, open(&path_c)];
+        let merged2_dir = dir.join("merged2");
+        merge_into(&second, &dead2, &merged_dir.join("docstore.dict"), &merged2_dir);
+        want.extend(c_docs.iter().cloned());
+        let merged2 = open(&merged2_dir);
+        assert!(merged2.has_handles());
+        check_all(&merged2, &want);
+        drop(second);
+        std::fs::remove_dir_all(&merged_dir).unwrap();
+        std::fs::remove_dir_all(&path_c).unwrap();
+        check_all(&open(&merged2_dir), &want);
+        // A merge abandoned before any manifest names it (a stop halfway) leaves only
+        // unreferenced links: deleting its directory leaves the sources readable.
+        let abandoned_dir = dir.join("abandoned");
+        let ab_docs = docs(601, 40);
+        let path_d = dir.join("seg_4");
+        build_segment_from_docs(&ab_docs, &path_d, &schema, 1).unwrap();
+        let pair = vec![open(&merged2_dir), open(&path_d)];
+        let dead2: Vec<_> =
+            (0..2).map(|_| SegmentTombstones::from_bitmap(RoaringBitmap::new())).collect();
+        merge_into(&pair, &dead2, &merged2_dir.join("docstore.dict"), &abandoned_dir);
+        drop(pair);
+        super::remove_segment_dir(&abandoned_dir);
+        check_all(&open(&merged2_dir), &want);
+        check_all(&open(&path_d), &ab_docs);
+    }
+
+    #[test]
+    fn a_merge_with_a_fifth_gone_rewrites_the_values_again() {
+        // The garbage collection of retained blocks: past the live-ratio line a merge packs
+        // the live documents again and the retained files go with the old segments.
+        let schema = IndexSchema::default();
+        let dir = new_dir("valuesgc");
+        let docs = |from: u64, count: u64| -> Vec<DocInput> {
+            (from..from + count)
+                .map(|id| DocInput {
+                    id,
+                    title: format!("title number {id}"),
+                    body: format!("the body of document {id} has some words to retain in blocks"),
+                    status: "active".into(),
+                    category: "guide".into(),
+                    year: 2024,
+                    ..DocInput::default()
+                })
+                .collect()
+        };
+        let (a_docs, b_docs) = (docs(1, 200), docs(201, 200));
+        let path_a = dir.join("seg_1");
+        build_segment_from_docs(&a_docs, &path_a, &schema, 1).unwrap();
+        let path_b = dir.join("seg_2");
+        build_segment_from_docs_with_older_dict(
+            &b_docs,
+            None,
+            &path_b,
+            &schema,
+            1,
+            Some(OlderDict { path: &path_a.join("docstore.dict"), is_enough: true }),
+        )
+        .unwrap();
+        let segments: Vec<_> = [&path_a, &path_b]
+            .into_iter()
+            .map(|p| Arc::new(MmapSegment::open(p).unwrap()))
+            .collect();
+        let gone: RoaringBitmap = (100..200).collect();
+        let dead = vec![
+            SegmentTombstones::from_bitmap(RoaringBitmap::new()),
+            SegmentTombstones::from_bitmap(gone),
+        ];
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build().unwrap();
+        let texts = super::texts_of(&segments);
+        let mut keys = Vec::new();
+        for (at, segment) in segments.iter().enumerate() {
+            keys.extend(
+                read_merge_keys(
+                    &pool,
+                    &schema,
+                    &texts,
+                    at,
+                    Some(&dead[at]),
+                    0..segment.docstore_block_count(),
+                    None,
+                )
+                .unwrap(),
+            );
+        }
+        keys.sort_unstable_by_key(|k| k.order);
+        let merged_dir = dir.join("merged");
+        std::fs::create_dir_all(&merged_dir).unwrap();
+        let meta = merge_lists::build(
+            &segments,
+            &dead,
+            &keys,
+            None,
+            (0, 0)..(2, 0),
+            &merged_dir,
+            &schema,
+            &pool,
+            2,
+            Some(OlderDict { path: &path_a.join("docstore.dict"), is_enough: false }),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(meta.doc_count, 300);
+        let merged = MmapSegment::open(&merged_dir).unwrap();
+        assert!(!merged.has_handles(), "a fifth gone must materialize the values");
+        assert!(!merged_dir.join("handles.bin").exists());
+        let want: Vec<_> = a_docs.iter().chain(&b_docs[..100]).collect();
+        for (at, doc) in want.iter().enumerate() {
+            let got = merged.get_doc_by_internal_id(at as u32).unwrap();
+            assert_eq!((got.id, got.title.as_ref()), (doc.id, doc.title.as_str()), "document {at}");
         }
     }
 

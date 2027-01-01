@@ -619,6 +619,7 @@ impl EngineCore {
                 && snap.tombstones[0].is_empty()
                 && snap.segments[0].meta.word_rules == WORD_RULES
                 && snap.segments[0].has_sums()
+                && !snap.segments[0].has_handles()
                 && !snap.segments[0].has_docstore_dict()
             {
                 let sources = snap.segments[0].verified_bundle_sources()?;

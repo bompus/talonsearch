@@ -116,6 +116,15 @@ fn try_freeze(root: &Path, to: &Path) -> io::Result<Option<Frozen>> {
                 parts.push(file);
             }
         }
+        // A value-separated segment's documents also need its retained files and handles.
+        if let Ok(entries) = fs::read_dir(root.join(&segment.name)) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if crate::segment::is_retained_file(&name.to_string_lossy()) {
+                    parts.push(Path::new(&segment.name).join(name));
+                }
+            }
+        }
         for file in parts {
             let (from, to) = (root.join(&file), to.join(&file));
             crate::own_file::check_regular_if_present(&from)?;
