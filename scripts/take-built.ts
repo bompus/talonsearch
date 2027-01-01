@@ -187,8 +187,9 @@ if (what === "npm") {
   const notice = "LICENSE-third-party.txt";
   fs.copyFileSync(path.join(root, "packages", notice), path.join(dir, notice));
   const dist = folder(path.join(pkg.name, "dist"));
-  take("npm-wasm", "talonsearch.wasm", dist);
-  take("npm-wasm", "talonsearch-en.wasm", dist);
+  for (const engine of ["", "-en", "-bundle", "-bundle-en"]) {
+    take("npm-wasm", `talonsearch${engine}.wasm`, dist);
+  }
   for (const subdir of ["", "browser"]) {
     const src = path.join(source, "src", subdir);
     folder(path.join(pkg.name, "dist", subdir));

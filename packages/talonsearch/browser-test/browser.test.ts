@@ -1010,7 +1010,7 @@ describe.each(wanted)("%s", (name) => {
       const viewStillIntact = view.byteLength === buf.byteLength && buf.byteLength > 0;
       textIdx.close();
 
-      // Non-English bundle automatically loads talonsearch.wasm.
+      // Another language than English loads talonsearch-bundle.wasm.
       const de = await window.T.openBundle("/german.tsb");
       const deHits = (await de.search("haus")).hits.map((h) => h.id);
       de.close();

@@ -49,17 +49,29 @@ export async function compileWasm(url: URL | string): Promise<WebAssembly.Module
   }
 }
 
-export async function loadEngine(allStemmers: boolean): Promise<WebAssembly.Module> {
-  // Keep both `new URL(..., import.meta.url)` literals so bundlers emit both `.wasm` assets.
-  const fullUrl = new URL("../talonsearch.wasm", import.meta.url);
+/** Loads the smallest engine for the work: one for documents that the page adds, or one for a `.tsb` bundle. */
+export async function loadEngine(
+  reads: "documents" | "bundle",
+  allStemmers: boolean,
+): Promise<WebAssembly.Module> {
+  // Keep each `new URL(..., import.meta.url)` literal, so that bundlers emit all four `.wasm` files.
+  const [fullUrl, enUrl] =
+    reads === "bundle"
+      ? [
+          new URL("../talonsearch-bundle.wasm", import.meta.url),
+          new URL("../talonsearch-bundle-en.wasm", import.meta.url),
+        ]
+      : [
+          new URL("../talonsearch.wasm", import.meta.url),
+          new URL("../talonsearch-en.wasm", import.meta.url),
+        ];
   if (allStemmers) {
     return compileWasm(fullUrl);
   }
-  const enUrl = new URL("../talonsearch-en.wasm", import.meta.url);
   try {
     return await compileWasm(enUrl);
   } catch {
-    // Fall back to the full bundle if the host only serves `talonsearch.wasm`.
+    // Fall back to the one with all languages if the host serves only that.
     return compileWasm(fullUrl);
   }
 }
@@ -75,7 +87,7 @@ export async function resolveWasmModule(opts: {
   if (opts.wasmUrl !== undefined) {
     return compileWasm(opts.wasmUrl);
   }
-  return loadEngine(opts.allStemmers);
+  return loadEngine("documents", opts.allStemmers);
 }
 
 /** Instantiates a `WasmEngine`, wrapping non-engine startup failures with `code: "engine_stopped"`. */

@@ -48,6 +48,8 @@ function setup() {
   }
   add("npm-wasm/talonsearch.wasm");
   add("npm-wasm/talonsearch-en.wasm");
+  add("npm-wasm/talonsearch-bundle.wasm");
+  add("npm-wasm/talonsearch-bundle-en.wasm");
   add(`release-android/talonsearch-android-v${pkg.version}.aar`);
   for (const [platform, library] of Object.entries(PLATFORMS)) {
     add(`npm-${platform}/${library}`);
@@ -127,6 +129,8 @@ test("makes the npm packages from the checkout and the named files only", () => 
     "package.json",
     "dist/talonsearch.wasm",
     "dist/talonsearch-en.wasm",
+    "dist/talonsearch-bundle.wasm",
+    "dist/talonsearch-bundle-en.wasm",
     ...js,
   ].map((f) => `talonsearch/${f}`);
   const notices = [

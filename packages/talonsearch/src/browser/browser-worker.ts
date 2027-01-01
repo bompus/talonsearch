@@ -157,7 +157,7 @@ class Index {
   static async openBundle(buffer: ArrayBuffer): Promise<Index> {
     const bytes = new Uint8Array(buffer);
     const allStemmers = bundleNeedsAllStemmers(bytes);
-    const module = await loadEngine(allStemmers).catch((e: unknown) => {
+    const module = await loadEngine("bundle", allStemmers).catch((e: unknown) => {
       throw failure("engine_stopped", `the search engine did not start: ${String(e)}`, e);
     });
     const index = new Index(module, allStemmers, false, undefined, "", true);
@@ -167,7 +167,7 @@ class Index {
 
   async #ensureModuleForSchema(schema: string): Promise<void> {
     if (!this.#customModule && !this.#allStemmers && needsAllStemmers(schema)) {
-      this.#module = await loadEngine(true).catch((e: unknown) => {
+      this.#module = await loadEngine("documents", true).catch((e: unknown) => {
         throw failure("engine_stopped", `the search engine did not start: ${String(e)}`, e);
       });
       this.#allStemmers = true;

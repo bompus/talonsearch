@@ -1,0 +1,8 @@
+{
+  "name": "talonsearch-wasm-opt",
+  "private": true,
+  "description": "The optimizer of scripts/build-wasm.sh, apart from the other packages as it has 110 MB",
+  "dependencies": {
+    "binaryen": "134.0.0"
+  }
+}

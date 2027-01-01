@@ -48,3 +48,16 @@ test("WasmEngine rejects malformed/truncated JSON and invalid UTF-8 cleanly", ()
   expect(ids.total_hits).toBe(1);
   expect(Array.from(ids.ids)).toEqual([1]);
 });
+
+test("an engine that lacks what a page asks of it names those that have it", () => {
+  const load = (name: string) =>
+    new WebAssembly.Module(fs.readFileSync(path.resolve(import.meta.dir, `../dist/${name}.wasm`)));
+  for (const end of ["", "-en"]) {
+    expect(() => WasmEngine.fromBundle(load(`talonsearch${end}`), new Uint8Array(64))).toThrow(
+      "talonsearch-bundle.wasm and talonsearch-bundle-en.wasm can",
+    );
+    expect(() => new WasmEngine(load(`talonsearch-bundle${end}`), "")).toThrow(
+      "talonsearch.wasm and talonsearch-en.wasm take documents",
+    );
+  }
+});

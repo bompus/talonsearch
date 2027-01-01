@@ -70,7 +70,7 @@ jobs:
             case "$file" in
               packages/*/README.md)
                 ;;
-              crates/*|packages/talonsearch/*|Cargo.toml|Cargo.lock|package.json|bun.lock|scripts/build-wasm.sh|scripts/ensure-native.mjs|.github/workflows/ci.yml)
+              crates/*|packages/talonsearch/*|Cargo.toml|Cargo.lock|package.json|bun.lock|scripts/build-wasm.sh|scripts/wasm-opt/*|scripts/ensure-native.mjs|.github/workflows/ci.yml)
                 browsers=true
                 ;;
             esac
@@ -287,7 +287,7 @@ jobs:
           shared-key: linux-browsers-2404
           cache-on-failure: true
       - run: bun install --frozen-lockfile
-      - name: Build browser package, WASM bundle, native FFI oracle, and pull Playwright image
+      - name: Build browser package, WASM engines, native FFI oracle, and pull Playwright image
         env:
           # Browser tests only use libtalonsearch_ffi as a small in-process reference oracle; C zstd avoids
           # building Bun's zstd archive in this job while keeping the glibc 2.39 ABI matching -noble.

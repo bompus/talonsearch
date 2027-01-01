@@ -1,7 +1,8 @@
 name: Publish
 
 # Runs on version tags `v*`. `verify`, `build-native`, `build-wasm`, `build-android`, and `build-wheels`
-# can only read. `build-wasm` installs nothing, `build-wheels` nothing but a setuptools with a recorded hash.
+# can only read. `build-wasm` installs nothing but a binaryen with a recorded hash, and `build-wheels`
+# nothing but a setuptools with one.
 # `publish-npm` and `publish-pypi` can publish there (OIDC trusted publishing), `publish-image` can
 # push the server's image to ghcr.io, and `github-release` can write to the repository. Those four
 # install no packages: scripts/take-built.ts of the tagged commit makes what they publish, the
@@ -230,12 +231,15 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup target add wasm32-unknown-unknown
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.5.0
       - run: bash scripts/build-wasm.sh
       - name: Say what is uploaded
         id: sha256s
         run: |
           set -euo pipefail
-          list=$(bash scripts/sha256s.sh npm-wasm packages/talonsearch/dist/talonsearch.wasm packages/talonsearch/dist/talonsearch-en.wasm)
+          list=$(bash scripts/sha256s.sh npm-wasm packages/talonsearch/dist/talonsearch{,-en,-bundle,-bundle-en}.wasm)
           echo "sha256s=${list//$'\n'/ }" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -243,6 +247,8 @@ jobs:
           path: |
             packages/talonsearch/dist/talonsearch.wasm
             packages/talonsearch/dist/talonsearch-en.wasm
+            packages/talonsearch/dist/talonsearch-bundle.wasm
+            packages/talonsearch/dist/talonsearch-bundle-en.wasm
           if-no-files-found: error
 
   build-android:

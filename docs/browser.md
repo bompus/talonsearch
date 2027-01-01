@@ -163,7 +163,25 @@ const { hits } = await docs.search("getting started", { highlight: true });
 - **Verified on load:** every entry carries a CRC-32 checksum; truncated or corrupted downloads fail cleanly with `code: "invalid_bundle"`.
 - **Read-only:** write methods (`upsert`, `update`, `delete`, `sync`, `persist`) reject with `code: "read_only"`, and `index.isReadOnly` is `true`.
 - **Create-only export:** `talonsearch bundle` and `writeBundle` write only to a new path outside the source index directory (refusing existing files, symlinks, and private indexes/companions).
-- **Automatic WASM selection:** English and `"none"` bundles load `talonsearch-en.wasm`; other languages load `talonsearch.wasm`.
+- **An engine of its own:** `openBundle` loads one that only reads bundles; see [Which engine a page downloads](#which-engine-a-page-downloads).
+
+## Which engine a page downloads
+
+The package has four engines and loads the smallest one that can do the work. You choose nothing: the call and the language decide.
+
+| You call                       | Language                  | File                         | Download (KiB, Brotli) |
+| ------------------------------ | ------------------------- | ---------------------------- | ---------------------: |
+| `openOrCreate` / `createEmpty` | English, `"none"` or none | `talonsearch-en.wasm`        |                    533 |
+| `openOrCreate` / `createEmpty` | Any other                 | `talonsearch.wasm`           |                    622 |
+| `openBundle`                   | English or `"none"`       | `talonsearch-bundle-en.wasm` |                    585 |
+| `openBundle`                   | Any other                 | `talonsearch-bundle.wasm`    |                    673 |
+
+So the question is only where the index is made:
+
+- **`openOrCreate` or `createEmpty`** when the page or the user adds, changes or deletes documents. This engine cannot open a `.tsb` file.
+- **`openBundle`** when a build makes the index and the page only searches it. This engine cannot write.
+
+Every engine has all search features. Bundlers copy all four files, and a page downloads only the one it uses. If you serve the files yourself, serve all four. When an `-en` file is missing, the page takes the one for all languages. If you pass `wasmUrl` or `wasmModule`, take `talonsearch-en.wasm` or `talonsearch.wasm`.
 
 ## When something goes wrong
 
@@ -191,7 +209,7 @@ How long a page needs at the next visit until all kept documents can be found, a
 |    50,000 |         0.46 |        0.58 |       0.47 |            198 |           230 |          230 |
 |   100,000 |         0.86 |        1.07 |       0.94 |            331 |           361 |          382 |
 
-- **Download:** English and `none` indexes automatically load `talonsearch-en.wasm` (`758 KiB` Brotli-11 / `1043 KiB` gzip / `2.75 MiB` raw); other stemming languages load `talonsearch.wasm` (`839 KiB` Brotli-11 / `1159 KiB` gzip / `3.23 MiB` raw), which also serves as an automatic fallback if only `talonsearch.wasm` is hosted. Compiles in under 10 ms (measured 3.2 ms cold in Chromium on 2026-12-31).
+- **Download:** 533 to 673 KiB with Brotli, and 686 to 879 KiB with gzip, for [the engine that the page needs](#which-engine-a-page-downloads). It compiles in under 10 ms (3.2 ms in Chromium on a fast desktop computer).
 - **Searches** take under 1 ms each at all these sizes, with the way to the worker and back.
 - **The first visit** takes about as long as the next ones, and the download of your documents on top.
 - **More documents:** 500,000 worked in one run, but the next visit took about 5 s and 1 GB of memory. So we suggest 100,000 at most.
