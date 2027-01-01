@@ -277,6 +277,24 @@ const fn is_zero64(n: &u64) -> bool {
     *n == 0
 }
 
+#[cfg(test)]
+thread_local! {
+    static SEALED_HASH_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn sealed_hash_calls() -> u64 {
+    SEALED_HASH_CALLS.with(std::cell::Cell::get)
+}
+
+/// The raw bytes of the last manifest that passed its hash check, process-wide: identical
+/// bytes skip the recompute (verification still ran on them once, and any changed bytes —
+/// including a same-generation amendment — miss and are verified before use).
+fn verified_manifest_bytes() -> &'static Mutex<Option<Vec<u8>>> {
+    static CACHE: OnceLock<Mutex<Option<Vec<u8>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
 /// Domain separator for the manifest chain hash, keeping its preimage distinct from the plain
 /// XXH64 of a manifest JSON elsewhere (segment sums, bundle entries). That is all it does: a
 /// collision between the two hashes would be an XXH64 collision between two different byte
@@ -291,6 +309,8 @@ impl EngineManifest {
     /// check, not a signature: anyone can recompute it, so it evidences accidental damage and
     /// edits that do not reseal, and no more. Never 0, so 0 always means "no hash was written".
     fn sealed_hash(&self) -> std::io::Result<u64> {
+        #[cfg(test)]
+        SEALED_HASH_CALLS.with(|calls| calls.set(calls.get() + 1));
         let mut unsealed = self.clone();
         unsealed.hash = 0;
         let bytes = serde_json::to_vec_pretty(&unsealed).map_err(std::io::Error::other)?;
@@ -305,7 +325,8 @@ impl EngineManifest {
     fn read(root_dir: &Path, raw: &[u8]) -> std::io::Result<Self> {
         let wrong = |e: String| std::io::Error::new(ErrorKind::InvalidData, e);
         let manifest: Self = serde_json::from_slice(raw).map_err(|e| wrong(e.to_string()))?;
-        if manifest.hash != 0 {
+        let already_verified = verified_manifest_bytes().lock().as_deref() == Some(raw);
+        if manifest.hash != 0 && !already_verified {
             let computed = manifest.sealed_hash()?;
             if computed != manifest.hash {
                 // No `upgrade` advice here: rebuilding and exporting both read this manifest
@@ -322,6 +343,7 @@ impl EngineManifest {
                 ))
                 .into());
             }
+            *verified_manifest_bytes().lock() = Some(raw.to_vec());
         }
         for ManifestSegment { name, tombstone_file } in &manifest.segments {
             let deletions = tombstone_file.as_deref().filter(|name| !is_tombstone_name(name));
@@ -2803,6 +2825,7 @@ impl EngineCore {
                 slot.store(Arc::clone(&fresh));
                 Ok(Some(fresh))
             }
+            Err(e) if is_damaged(&e) => Err(e),
             Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::InvalidData) => {
                 Ok(Some(cur))
             }
@@ -2979,16 +3002,21 @@ impl EngineCore {
     /// also match the versions its own `state.shm` currently publishes: a snapshot retained
     /// after a failed refresh lags them even when a stale stamp still equals it. A damaged
     /// WAL prefix never proves coverage.
-    fn primary_provenance_ok(&self, primary: &EngineSnapshot) -> bool {
+    fn primary_provenance_ok(&self, primary: &EngineSnapshot) -> std::io::Result<bool> {
         if primary.wal_damaged || primary.wal_unpublished {
-            return false;
+            return Ok(false);
         }
         if let Some(shm) = &self.shm_reader {
-            (primary.generation, primary.wal_offset) == shm.snapshot_versions()
-                && Self::read_manifest(&self.root_dir)
-                    .is_ok_and(|m| m.generation == primary.generation)
+            // A damaged manifest propagates as the damage itself, not as a retryable
+            // "changed" verdict that would hide the generation-specific diagnostic.
+            match Self::read_manifest(&self.root_dir) {
+                Ok(m) => Ok((primary.generation, primary.wal_offset) == shm.snapshot_versions()
+                    && m.generation == primary.generation),
+                Err(e) if is_damaged(&e) => Err(e),
+                Err(_) => Ok(false),
+            }
         } else {
-            true
+            Ok(true)
         }
     }
 
@@ -3104,7 +3132,7 @@ impl EngineCore {
                 && covered == self.private_covered_version()
                 && stamp_ok
                 && Self::private_snap_covers(priv_eng, &priv_snap, covered_stamp)
-                && self.primary_provenance_ok(&primary)
+                && self.primary_provenance_ok(&primary)?
             {
                 let pair = (priv_snap, primary);
                 if self.shm_reader.is_some() {
@@ -7268,9 +7296,73 @@ mod tests {
     }
 
     #[cfg(unix)]
+    /// Repeated hydrated private searches against an unchanged manifest head must not
+    /// recompute its sealed hash per request (verification runs at reload, reusing the
+    /// bytes already verified); changed bytes are verified before use.
+    #[test]
+    fn include_private_repeated_search_does_not_rehash_unchanged_manifest() {
+        let dir = std::env::temp_dir().join(format!("talon_priv_rehash_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let schema: IndexSchema = serde_json::from_value(serde_json::json!({
+            "fields": { "title": "title", "notes": "private" }
+        }))
+        .unwrap();
+        let eng = TalonEngine::create_empty(&dir, schema).unwrap();
+        let docs =
+            eng.mapper().parse_docs(br#"[{"id":1,"title":"Item","notes":"secretterm"}]"#).unwrap();
+        eng.upsert_batch_live(docs).unwrap();
+        eng.flush_l0(1).unwrap();
+        let reader = TalonEngine::open_read_only_live(&dir).unwrap();
+        let req = SearchRequest {
+            query: QueryKind::Terms {
+                terms: vec!["secretterm".into()],
+                require_all: true,
+                field_mask: FieldMask::All,
+                highlight: false,
+            },
+            include_docs: true,
+            include_private: true,
+            ..Default::default()
+        };
+        assert_eq!(reader.search(&req).unwrap().hits.len(), 1, "prime the reader");
+        let before = sealed_hash_calls();
+        assert_eq!(reader.search(&req).unwrap().hits.len(), 1);
+        assert_eq!(reader.search_unclamped(&req).unwrap().hits.len(), 1);
+        assert_eq!(
+            sealed_hash_calls(),
+            before,
+            "unchanged manifest head must not be rehashed per search"
+        );
+        // Changed bytes are verified before use (and the mismatch surfaces as damage).
+        let mut edited: serde_json::Value =
+            serde_json::from_slice(&fs::read(dir.join("manifest.json")).unwrap()).unwrap();
+        edited["next_seg_id"] =
+            serde_json::Value::from(edited["next_seg_id"].as_u64().unwrap() + 1);
+        fs::write(dir.join("manifest.json"), serde_json::to_vec_pretty(&edited).unwrap()).unwrap();
+        let error = reader.search(&req).unwrap_err();
+        assert!(is_damaged(&error), "changed damaged head must surface: {error}");
+        assert!(sealed_hash_calls() > before, "changed bytes must be verified before use");
+        drop((reader, eng));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn live_reader_reopens_private_companion_after_writer_rebuild() {
-        let dir = std::env::temp_dir().join(format!("talon_priv_live_{}", std::process::id()));
+        // (damaged-head variant below)
+        live_reader_reopens_private_companion_after_writer_rebuild_inner(false);
+    }
+
+    #[test]
+    fn live_reader_reports_damaged_rebuilt_companion_instead_of_stale_hits() {
+        live_reader_reopens_private_companion_after_writer_rebuild_inner(true);
+    }
+
+    fn live_reader_reopens_private_companion_after_writer_rebuild_inner(damaged_head: bool) {
+        let dir = std::env::temp_dir().join(format!(
+            "talon_priv_live_{}{}",
+            if damaged_head { "damaged_" } else { "" },
+            std::process::id()
+        ));
         let _ = fs::remove_dir_all(&dir);
         let schema: IndexSchema = serde_json::from_value(serde_json::json!({
             "fields": { "title": "title", "notes": "private" }
@@ -7309,6 +7401,32 @@ mod tests {
             writer.mapper().parse_docs(br#"[{"id":2,"title":"Two","notes":"v2secret"}]"#).unwrap();
         writer.upsert_batch_live(d2).unwrap();
         writer.delete_live(1).unwrap();
+
+        if damaged_head {
+            // The rebuilt companion's manifest fails its hash check: reopening it must
+            // surface the damage, not fall back to the reader's old companion.
+            let priv_manifest = dir.join("private").join("manifest.json");
+            let mut edited: serde_json::Value =
+                serde_json::from_slice(&fs::read(&priv_manifest).unwrap()).unwrap();
+            edited["next_seg_id"] =
+                serde_json::Value::from(edited["next_seg_id"].as_u64().unwrap() + 1);
+            fs::write(&priv_manifest, serde_json::to_vec_pretty(&edited).unwrap()).unwrap();
+            let req = SearchRequest {
+                query: QueryKind::Terms {
+                    terms: vec!["v2secret".into()],
+                    require_all: true,
+                    field_mask: FieldMask::All,
+                    highlight: false,
+                },
+                include_private: true,
+                ..Default::default()
+            };
+            let error = reader.search(&req).unwrap_err();
+            assert!(is_damaged(&error), "damaged rebuilt companion must propagate: {error}");
+            drop((reader, writer));
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
 
         // Already-open live reader must detect replaced `private/state.shm` and see both mutations.
         assert_eq!(search_priv("v2secret"), 1, "live reader must follow rebuilt private/");
