@@ -61,7 +61,8 @@ mod wasm {
 
     impl UnpackDict {
         pub(crate) fn new(bytes: &[u8]) -> Self {
-            let decoder = Dictionary::decode_dict(bytes).ok().and_then(|dict| {
+            let bytes = Some(bytes).filter(|_| crate::HAS_SEGMENTS);
+            let decoder = bytes.and_then(|b| Dictionary::decode_dict(b).ok()).and_then(|dict| {
                 let mut dec = FrameDecoder::new();
                 dec.set_max_window_size(MAX_WASM_WINDOW);
                 dec.add_dict(dict).ok()?;
@@ -111,6 +112,9 @@ mod wasm {
         limit: usize,
     ) -> io::Result<()> {
         out.clear();
+        if !crate::HAS_SEGMENTS {
+            return Err(ErrorKind::Unsupported.into());
+        }
         dec.reset(&mut src).map_err(|e| io::Error::new(ErrorKind::InvalidData, e.to_string()))?;
         if dec.content_size() > limit as u64 {
             return Err(io::Error::new(
@@ -151,6 +155,9 @@ mod wasm {
     }
 
     pub(crate) fn frame_content_size(mut packed: &[u8]) -> Option<u64> {
+        if !crate::HAS_SEGMENTS {
+            return None;
+        }
         let desc = *packed.get(4)?;
         let has_size = (desc >> 6) != 0 || (desc & 0x20) != 0;
         if !has_size {
@@ -164,6 +171,9 @@ mod wasm {
     }
 
     pub(crate) fn read_part_prefix(mut packed: &[u8], max_bytes: usize) -> io::Result<Vec<u8>> {
+        if !crate::HAS_SEGMENTS {
+            return Err(ErrorKind::Unsupported.into());
+        }
         DECODER.with(|cell| {
             let mut dec = cell.borrow_mut();
             dec.reset(&mut packed)

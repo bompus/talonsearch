@@ -12,9 +12,13 @@ authors.workspace = true
 workspace = true
 
 [features]
-default = ["all-stemmers"]
+default = ["all-stemmers", "web-memory", "web-bundles"]
 # Includes all 28 Snowball stemmers; disabling keeps only English and `none` for smaller WASM builds.
 all-stemmers = []
+# What an index in a web page is made of: documents added there, a bundle made before, or one of the
+# two. Without one of them, a page downloads less. Other targets always have both.
+web-memory = []
+web-bundles = []
 
 [dependencies]
 arc-swap.workspace = true

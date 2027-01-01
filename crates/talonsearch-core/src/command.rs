@@ -9,7 +9,7 @@ use crate::{
     changed_number, default_threads, is_damaged, is_search_timeout, is_search_too_large, pack_json,
     read_asked, read_json, spelling_hint, write_answer, AskedFilter, CompleteBody, DocMapper,
     DocPatch, DocRef, IdsRequest, IndexSizes, Mapped, MatchingIds, PlainDoc, SearchBody,
-    SeveralIndexes, SyncReport, TalonEngine, WriterHealth,
+    SeveralIndexes, SyncReport, TalonEngine, WriterHealth, HAS_MEMORY,
 };
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{IgnoredAny, MapAccess, Visitor};
@@ -335,6 +335,14 @@ fn read_mapped_command(mapper: &DocMapper, mut v: Value) -> Result<Command, Stri
     let Value::String(op) = fields.remove("op").ok_or("missing field `op`")? else {
         return Err("`op` must be a text".to_owned());
     };
+    // Says so before it looks at the documents, and a page that only reads does not download how.
+    let is_write = matches!(
+        &*op,
+        "upsert" | "update" | "delete" | "sync_begin" | "sync_put" | "sync_commit" | "sync_abort"
+    );
+    if !HAS_MEMORY && is_write {
+        return Ok(Command::Delete { ids: Vec::new() });
+    }
     check_fields(&op, &v)?;
     let mut take = |k: &str| {
         v.as_object_mut()
@@ -342,11 +350,11 @@ fn read_mapped_command(mapper: &DocMapper, mut v: Value) -> Result<Command, Stri
             .ok_or_else(|| format!("command `{op}` is missing `{k}`"))
     };
     match op.as_str() {
-        "upsert" => {
+        "upsert" if HAS_MEMORY => {
             let docs = take("docs").or_else(|_| take("doc"))?;
             Ok(Command::Upsert { docs: mapper.docs_from_value(docs)? })
         }
-        "update" => {
+        "update" if HAS_MEMORY => {
             let docs = if let Ok(id) = take("id") {
                 let mut changes = take("changes")?;
                 let o = changes
@@ -360,14 +368,14 @@ fn read_mapped_command(mapper: &DocMapper, mut v: Value) -> Result<Command, Stri
             let raw = serde_json::to_vec(&docs).map_err(|e| e.to_string())?;
             Ok(Command::Update { patches: mapper.parse_patches(&raw)? })
         }
-        "sync_begin" => Ok(Command::SyncBegin {
+        "sync_begin" if HAS_MEMORY => Ok(Command::SyncBegin {
             scope: mapper.read_filter(take("filter").unwrap_or_else(|_| serde_json::json!({})))?,
         }),
-        "sync_put" => {
+        "sync_put" if HAS_MEMORY => {
             let docs = mapper.docs_from_value(take("docs")?)?;
             Ok(Command::SyncPut { sync_id: typed(&take("sync_id")?)?, docs })
         }
-        "delete" => {
+        "delete" if HAS_MEMORY => {
             let ids = match take("ids") {
                 Ok(ids) => mapper.parse_ids(&ids)?,
                 Err(_) => vec![mapper.parse_ref(&take("id")?)?],
@@ -378,8 +386,8 @@ fn read_mapped_command(mapper: &DocMapper, mut v: Value) -> Result<Command, Stri
         "get_docs" => Ok(Command::GetDocs { ids: mapper.parse_ids(&take("ids")?)? }),
         "search" => typed(&v).map(Command::Search),
         "complete" => typed(&v).map(Command::Complete),
-        "sync_commit" => typed(&v).map(Command::SyncCommit),
-        "sync_abort" => typed(&v).map(|SyncAbort { sync_id }| Command::SyncAbort { sync_id }),
+        "sync_commit" if HAS_MEMORY => typed(&v).map(Command::SyncCommit),
+        "sync_abort" if HAS_MEMORY => typed(&v).map(|SyncAbort { sync_id }| Command::SyncAbort { sync_id }),
         "persist" => typed(&v).map(|NoFields {}| Command::Persist),
         "flush_l0" => typed(&v).map(Command::FlushL0),
         "compact" => typed(&v).map(Command::Compact),
@@ -394,6 +402,17 @@ fn read_mapped_command(mapper: &DocMapper, mut v: Value) -> Result<Command, Stri
 /// Runs a command, whose values `mapper` reads as its caller sends them.
 fn execute(engine: &TalonEngine, mapper: &DocMapper, cmd: Command) -> Answer {
     match cmd {
+        Command::Upsert { .. }
+        | Command::Update { .. }
+        | Command::SyncBegin { .. }
+        | Command::SyncPut { .. }
+        | Command::SyncCommit(_)
+        | Command::SyncAbort { .. }
+        | Command::Delete { .. }
+            if !HAS_MEMORY =>
+        {
+            Answer::err_code("read_only", "bundle index is read-only")
+        }
         Command::Search(body) => {
             let request = body.into_search_request(mapper);
             answer_search(engine.mapper(), request, |r| engine.search(r))
@@ -505,6 +524,9 @@ fn execute(engine: &TalonEngine, mapper: &DocMapper, cmd: Command) -> Answer {
 
 /// A large command as the clients write it, whose documents are read on several threads.
 fn read_large_upsert(mapper: &DocMapper, raw: &str) -> Option<Command> {
+    if !HAS_MEMORY {
+        return None;
+    }
     let docs = raw.strip_prefix(r#"{"op":"upsert","docs":"#)?.strip_suffix('}')?;
     let docs = mapper.parse_large_array(docs)?;
     Some(Command::Upsert { docs })
@@ -513,6 +535,9 @@ fn read_large_upsert(mapper: &DocMapper, raw: &str) -> Option<Command> {
 /// Reads a command for an index without settings, whose documents and IDs need no translation. The other way
 /// reads all other commands, and explains what is wrong with those that this does not take.
 fn read_plain(mapper: &DocMapper, raw: &str) -> Option<Command> {
+    if !HAS_MEMORY {
+        return None;
+    }
     // Serde would also take a list with the values of a command.
     let command: PlainCommand =
         raw.trim_start().starts_with('{').then(|| from_text(raw).ok())??;

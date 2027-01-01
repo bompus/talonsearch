@@ -1,6 +1,8 @@
 use crate::analyzer::{has_accents, Analyzer, WORD_RULES};
 use crate::block_zstd::{Buffer, PackDict, Packer, UnpackDict, KEPT_ROOM};
-use crate::checked::{is_damaged, whole, write_sums, Checked, Damaged, SegmentSums, PIECE};
+use crate::checked::{
+    is_damaged, prove, whole, write_sums, Checked, Damaged, SegmentSums, There, PIECE,
+};
 use crate::clock::Ticks;
 use crate::codec::{
     pack_bm25f_tf, pack_bm25f_tf_3_norms, unpack_part, zstd_decompress_into, ListEncoder, B_BODY,
@@ -3889,6 +3891,7 @@ pub struct MmapSegment {
     filter_cache: RwLock<FilterMapCache>,
     /// The own fields, if the index has some, or why they cannot be read.
     own: Option<Box<Result<OwnFile, Damaged>>>,
+    there: There,
 }
 
 /// The documents of a segment and their IDs, without the words that a search needs. `export` reads
@@ -3926,6 +3929,7 @@ impl Deref for MmapSegment {
 
     #[inline]
     fn deref(&self) -> &StoredSegment {
+        prove(self.there);
         &self.stored
     }
 }
@@ -3944,6 +3948,7 @@ impl fmt::Debug for MmapSegment {
 
 impl MmapSegment {
     pub fn open(index_dir: &Path) -> io::Result<Self> {
+        let there = There::here()?;
         let sums = StoredSegment::open_sums(index_dir)?;
         let stored = StoredSegment::open_with(index_dir, &sums)?;
         let format = stored.meta.word_rules;
@@ -3999,6 +4004,7 @@ impl MmapSegment {
                 total_bytes: 0,
             }),
             own,
+            there,
         })
     }
 
@@ -4009,6 +4015,7 @@ impl MmapSegment {
         data: Arc<Vec<u8>>,
         entries: &FxHashMap<String, Range<usize>>,
     ) -> io::Result<Self> {
+        let there = There::here()?;
         let damaged: Arc<OnceLock<Damaged>> = Arc::default();
         let open_opt = |file_name: &'static str| -> io::Result<Checked> {
             let Some(range) = entries.get(file_name).cloned() else {
@@ -4091,6 +4098,7 @@ impl MmapSegment {
                 total_bytes: 0,
             }),
             own,
+            there,
         })
     }
 

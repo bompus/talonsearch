@@ -20,7 +20,14 @@
 // so disk/segment helpers and parallel branches are intentionally gated out for LTO stripping.
 #![cfg_attr(
     target_family = "wasm",
-    allow(dead_code, unused_imports, unused_variables, unused_assignments, unused_mut)
+    allow(
+        dead_code,
+        unreachable_code,
+        unused_imports,
+        unused_variables,
+        unused_assignments,
+        unused_mut
+    )
 )]
 
 /// Writes a line to stderr, like `eprintln!`, but goes on when that fails. `eprintln!` ends the thread
@@ -1166,6 +1173,12 @@ impl TalonEngine {
         id_key: Option<IdKey>,
         private_companion: bool,
     ) -> std::io::Result<Self> {
+        if !HAS_MEMORY {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "this engine only opens bundles; talonsearch.wasm and talonsearch-en.wasm take documents",
+            ));
+        }
         schema.validate().map_err(invalid_input)?;
         let meta = aggregate_meta(&[], &[]);
         let (l0, _, wal_offset) = L0Memtable::open_with_mode(None, true, 0, &schema, meta.avgdl())?;
@@ -1607,15 +1620,28 @@ impl TalonEngine {
     }
 }
 
+/// Whether an index can have segments. Where it cannot, the compiler leaves out what reads them.
+const HAS_SEGMENTS: bool = cfg!(any(not(target_family = "wasm"), feature = "web-bundles"));
+/// The same for documents in memory.
+const HAS_MEMORY: bool = cfg!(any(not(target_family = "wasm"), feature = "web-memory"));
+
 impl EngineSnapshot {
     #[inline]
     pub(crate) fn segments(&self) -> &[Arc<MmapSegment>] {
-        &self.segments
+        if HAS_SEGMENTS {
+            &self.segments
+        } else {
+            &[]
+        }
     }
 
     #[inline]
     pub(crate) fn tombstones(&self) -> &[SegmentTombstones] {
-        &self.tombstones
+        if HAS_SEGMENTS {
+            &self.tombstones
+        } else {
+            &[]
+        }
     }
 
     /// Checks the IDs of all documents on disk. Comes before every write, which must not stop halfway.
@@ -2478,7 +2504,7 @@ impl EngineCore {
     }
 
     fn ensure_writable(&self) -> std::io::Result<()> {
-        if self.read_only_bundle {
+        if self.read_only_bundle || !HAS_MEMORY {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
                 "bundle index is read-only",
@@ -2553,6 +2579,9 @@ impl EngineCore {
     }
 
     fn write_batch_locked(&self, docs: Vec<DocInput>, gone: &[u64]) -> std::io::Result<usize> {
+        if !HAS_MEMORY {
+            return self.ensure_writable().map(|()| 0);
+        }
         let cur = self.snap.load();
         let mut ids: Vec<u64> = docs.iter().map(|d| d.id).collect();
         let count = docs.len();

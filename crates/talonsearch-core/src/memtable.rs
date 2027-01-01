@@ -795,7 +795,8 @@ pub(crate) struct L0Parts<'a>([Option<L0Part<'a>>; 2]);
 
 impl<'a> L0Parts<'a> {
     pub(crate) fn iter(&self) -> impl Iterator<Item = &L0Part<'a>> {
-        self.0.iter().flatten()
+        let parts: &[_] = if crate::HAS_MEMORY { &self.0 } else { &[] };
+        parts.iter().flatten()
     }
 
     /// The table that has a slot, and the place there.
@@ -1712,7 +1713,8 @@ impl L0Memtable {
     }
 
     fn tables(&self) -> impl Iterator<Item = &L0Table> {
-        self.older.iter().map(|o| &*o.table).chain([&*self.fresh])
+        let fresh = crate::HAS_MEMORY.then_some(&*self.fresh);
+        self.older.iter().filter(|_| crate::HAS_MEMORY).map(|o| &*o.table).chain(fresh)
     }
 
     /// Everything in memory at one moment, for as long as no write needs it.
@@ -1748,6 +1750,9 @@ impl L0Memtable {
 
     #[inline]
     pub fn len(&self) -> usize {
+        if !crate::HAS_MEMORY {
+            return 0;
+        }
         self.seen.live + self.older.as_ref().map_or(0, |o| o.live - self.seen.left)
     }
 

@@ -13,8 +13,12 @@ authors.workspace = true
 workspace = true
 
 [features]
-default = ["all-stemmers"]
+default = ["all-stemmers", "memory", "bundles"]
 all-stemmers = ["talonsearch-core/all-stemmers"]
+# Indexes of documents that the page adds.
+memory = ["talonsearch-core/web-memory"]
+# Indexes from a `.tsb` file.
+bundles = ["talonsearch-core/web-bundles"]
 
 [lib]
 crate-type = ["cdylib"]

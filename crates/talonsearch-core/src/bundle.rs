@@ -652,6 +652,12 @@ impl TalonEngine {
     /// Opens a read-only in-memory engine backed directly by a single-file `.tsb` bundle.
     /// Works identically on native targets and `wasm32` with zero disk I/O and zero re-indexing.
     pub fn from_bundle(bytes: Vec<u8>) -> io::Result<Self> {
+        if !crate::HAS_SEGMENTS {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "this engine cannot open bundles; talonsearch-bundle.wasm and talonsearch-bundle-en.wasm can",
+            ));
+        }
         if bytes.len() < HEADER_BYTES {
             return Err(invalid_data("bundle is truncated (shorter than 24-byte header)"));
         }

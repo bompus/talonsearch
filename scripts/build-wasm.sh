@@ -13,5 +13,5 @@ mkdir -p packages/talonsearch/dist
 TALONSEARCH_BUN_ZSTD="" "${CARGO:-cargo}" build --locked --package talonsearch-wasm --target "$target" --profile wasm
 cp "$out" packages/talonsearch/dist/talonsearch.wasm
 
-TALONSEARCH_BUN_ZSTD="" "${CARGO:-cargo}" build --locked --package talonsearch-wasm --no-default-features --target "$target" --profile wasm
+TALONSEARCH_BUN_ZSTD="" "${CARGO:-cargo}" build --locked --package talonsearch-wasm --no-default-features --features memory,bundles --target "$target" --profile wasm
 cp "$out" packages/talonsearch/dist/talonsearch-en.wasm

@@ -421,6 +421,7 @@ impl SegmentSums {
             name,
             damaged: Arc::clone(&self.damaged),
             broken: missing,
+            there: There::here()?,
         };
         if file.broken.is_none() && known.is_some_and(|known| known.len != file.len() as u64) {
             let why = file.why("it has another length than was written");
@@ -586,6 +587,35 @@ pub(crate) fn write_sums(_dir: &Path, _blocks: &[u32]) -> io::Result<()> {
     Err(io::Error::new(io::ErrorKind::Unsupported, "disk segments are unavailable in wasm"))
 }
 
+/// Proof that an index can have segments. Where it cannot, no program can have one, so the compiler leaves out
+/// all that needs it.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct There {
+    #[cfg(all(target_family = "wasm", not(feature = "web-bundles")))]
+    never: std::convert::Infallible,
+}
+
+impl There {
+    #[cfg_attr(
+        not(target_family = "wasm"),
+        expect(clippy::unnecessary_wraps, reason = "it fails in a browser engine without bundles")
+    )]
+    pub(crate) fn here() -> io::Result<Self> {
+        #[cfg(all(target_family = "wasm", not(feature = "web-bundles")))]
+        return Err(io::ErrorKind::Unsupported.into());
+        #[cfg(not(all(target_family = "wasm", not(feature = "web-bundles"))))]
+        Ok(Self {})
+    }
+}
+
+/// Tells the compiler that only a program with the proof gets here.
+#[inline]
+pub(crate) const fn prove(there: There) {
+    #[cfg(all(target_family = "wasm", not(feature = "web-bundles")))]
+    match there.never {}
+    let There { .. } = there;
+}
+
 /// A file of a segment in memory. Every read checks the pieces that no read before it has checked.
 pub(crate) struct Checked {
     mmap: Backing,
@@ -595,6 +625,7 @@ pub(crate) struct Checked {
     damaged: Arc<OnceLock<Damaged>>,
     /// Why nothing of it can be read.
     broken: Option<Damaged>,
+    there: There,
 }
 
 impl fmt::Debug for Checked {
@@ -612,7 +643,15 @@ impl Checked {
         name: &'static str,
         damaged: Arc<OnceLock<Damaged>>,
     ) -> Self {
-        Self { mmap: Backing::bytes(data, range), sums: None, segment, name, damaged, broken: None }
+        Self {
+            mmap: Backing::bytes(data, range),
+            sums: None,
+            segment,
+            name,
+            damaged,
+            broken: None,
+            there: There::here().unwrap_or_else(|_| unreachable!()),
+        }
     }
 
     #[cfg(test)]
@@ -625,11 +664,20 @@ impl Checked {
     pub(crate) fn unchecked(path: &Path) -> io::Result<Self> {
         let mmap = Backing::map(&File::open(path)?)?;
         let (segment, damaged) = ("a test".to_owned(), Arc::default());
-        Ok(Self { mmap, sums: None, segment, name: "its file", damaged, broken: None })
+        Ok(Self {
+            mmap,
+            sums: None,
+            segment,
+            name: "its file",
+            damaged,
+            broken: None,
+            there: There::here()?,
+        })
     }
 
     #[inline]
     fn bytes(&self) -> &[u8] {
+        prove(self.there);
         self.mmap.as_slice()
     }
 
