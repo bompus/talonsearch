@@ -900,6 +900,39 @@ fn explicit_private_capture_on_public_indexes_takes_one_pass() {
     }
 }
 
+/// Delete the only match immediately after its snapshot is pinned. A request naming one
+/// index keeps that snapshot on the ordinary path too: one pin already is the whole
+/// collection, so no validation retry spends the search budget. (The two-index ordinary
+/// case above still retries to zero hits.)
+#[test]
+fn ordinary_capture_on_one_index_takes_one_pass() {
+    let dir = TempDir::of("several", "one_index_one_pass", false);
+    let schema = IndexSchema::default();
+    let a = dir.create("a", &schema);
+    let several = SeveralIndexes::new(vec![("a", &a)]).unwrap();
+    let prepare = || {
+        a.upsert_batch_live(vec![DocInput {
+            id: 7,
+            title: "quixotic".to_owned(),
+            ..DocInput::default()
+        }])
+        .unwrap();
+        *a.crash_test.lock() = Some(std::sync::Arc::new(|core, at, _| {
+            if at == "after pinning an index" {
+                *core.crash_test.lock() = None;
+                core.delete_live(7).unwrap();
+            }
+        }));
+    };
+    prepare();
+    let hits = several.search(&parse_query("quixotic", 10)).unwrap().total_hits;
+    assert!(a.crash_test.lock().is_none());
+    prepare();
+    let words = several.complete(&CompleteRequest::new("quix")).unwrap().completions;
+    assert!(a.crash_test.lock().is_none());
+    assert_eq!((hits, words), (1, vec!["quixotic".to_owned()]));
+}
+
 /// Capture never waits for a writer: beside a writer paused mid-ingest under its write lock,
 /// search and complete answer from the pre-write snapshots promptly, even with a 20 ms limit.
 #[test]

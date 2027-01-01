@@ -110,6 +110,12 @@ impl<'a> SeveralIndexes<'a> {
         if include_private {
             return self.plain(self.schema().fields.has_private());
         }
+        // One named index is already a whole collection at one moment: keep the
+        // pre-capture behavior (refresh, pin once, no validation or clock) instead of
+        // spending the request's search budget on capture retries.
+        if self.engines.len() == 1 {
+            return self.plain(false);
+        }
         crate::clock::Ticks::new(clock).look();
         for &engine in &self.engines {
             engine.maybe_refresh_reader()?;
