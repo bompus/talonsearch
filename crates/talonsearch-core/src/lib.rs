@@ -2181,6 +2181,7 @@ impl EngineCore {
             self.record_private_sync(cur.generation, new_off);
         }
         self.flush_soon_if_full();
+        self.merge_soon_if_dirty_large();
         self.sync_note_written(&ids[..count]);
         Ok(count)
     }
@@ -2222,6 +2223,7 @@ impl EngineCore {
         self.publish_wal_mutation(&cur, new_off, doc_ids);
         self.record_private_sync(cur.generation, new_off);
         self.flush_soon_if_full();
+        self.merge_soon_if_dirty_large();
         Ok(doc_ids.len())
     }
 
@@ -2453,6 +2455,7 @@ impl EngineCore {
             let after = self.snap.load();
             self.record_private_sync(after.generation, after.wal_offset);
         }
+        self.merge_soon_if_dirty_large();
         self.sync_note_written(docs.iter().map(|d| &d.id));
         Ok(meta)
     }

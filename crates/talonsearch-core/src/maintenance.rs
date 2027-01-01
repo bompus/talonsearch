@@ -834,6 +834,15 @@ impl EngineCore {
         }
     }
 
+    /// Starts a rewrite in the background when a large segment now has at least a fifth of its
+    /// documents deleted. Call after publishing new tombstones: the batch that crosses that
+    /// line is not in the snapshot `make_room` checked before the batch landed.
+    pub(crate) fn merge_soon_if_dirty_large(&self) {
+        if has_dirty_large(&self.snap.load()) {
+            self.merge_soon();
+        }
+    }
+
     /// Whether a flush or a merge runs in the background. One that failed and waits to try again does not.
     pub fn is_working(&self) -> bool {
         [Job::Flush, Job::Merge].into_iter().any(|job| {
@@ -867,8 +876,9 @@ impl EngineCore {
         let many = s.segments.len() >= MAX_DUE_SEGMENTS
             && merge_candidates(&s, 1).len() >= MAX_DUE_SEGMENTS;
         // A large segment past the live-ratio line is rewritten in the background, so deletes
-        // (which reach this through `make_room` before their batch lands, and through writes
-        // after it) reclaim their space without waiting for a flush or an explicit compact.
+        // reclaim their space without waiting for a flush or an explicit compact. Landing a
+        // batch re-checks through `merge_soon_if_dirty_large` after its tombstones publish;
+        // this pre-batch check stays as the fallback.
         let reclaim = has_dirty_large(&s);
         drop(s);
         if reclaim && !many {
@@ -1370,7 +1380,6 @@ pub(crate) mod tests {
         let dead: Vec<u64> = (1..=210_000u64).filter(|id| id % 4 == 0).collect();
         eng.delete_batch_live(&dead).unwrap();
         let generation = eng.snap.load().generation;
-        eng.make_room().unwrap();
         eng.wait_for_maintenance();
         assert!(eng.snap.load().generation > generation, "the segment was rewritten");
         assert_eq!(eng.segment_count(), 1);
