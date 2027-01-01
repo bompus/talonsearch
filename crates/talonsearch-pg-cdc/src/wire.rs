@@ -323,7 +323,8 @@ fn parse_data_row(payload: &[u8]) -> Option<Vec<Option<String>>> {
         return None;
     }
     let ncols = u16::from_be_bytes([payload[0], payload[1]]) as usize;
-    let mut cols = Vec::with_capacity(ncols);
+    // Each column takes 4 bytes or more.
+    let mut cols = Vec::with_capacity(ncols.min((payload.len() - 2) / 4));
     let mut c = 2usize;
     for _ in 0..ncols {
         if c + 4 > payload.len() {

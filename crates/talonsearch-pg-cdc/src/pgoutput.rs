@@ -78,6 +78,12 @@ impl<'a> Cursor<'a> {
         Self { buf, pos: 0 }
     }
 
+    /// How many of `count` items the rest of the message can have when each takes `bytes` or more. Room is
+    /// made for no more, whatever the message says.
+    fn at_most(&self, count: usize, bytes: usize) -> usize {
+        count.min((self.buf.len() - self.pos) / bytes)
+    }
+
     fn read_u8(&mut self) -> Result<u8, DecodeError> {
         if self.pos >= self.buf.len() {
             return Err(DecodeError("unexpected EOF reading u8".into()));
@@ -137,7 +143,7 @@ impl<'a> Cursor<'a> {
 
     fn read_tuple(&mut self) -> Result<Vec<TupleValue>, DecodeError> {
         let ncols = usize::from(self.read_u16()?);
-        let mut vals = Vec::with_capacity(ncols);
+        let mut vals = Vec::with_capacity(self.at_most(ncols, 1));
         for _ in 0..ncols {
             let kind = self.read_u8()?;
             match kind {
@@ -184,7 +190,7 @@ pub fn decode_pgoutput(payload: &[u8]) -> Result<PgOutputMsg, DecodeError> {
             let name = c.read_cstr()?;
             let replica_identity = c.read_u8()?;
             let ncols = usize::from(c.read_u16()?);
-            let mut columns = Vec::with_capacity(ncols);
+            let mut columns = Vec::with_capacity(c.at_most(ncols, 10));
             for _ in 0..ncols {
                 columns.push(ColumnDef {
                     flags: c.read_u8()?,
@@ -235,8 +241,7 @@ pub fn decode_pgoutput(payload: &[u8]) -> Result<PgOutputMsg, DecodeError> {
         b'T' => {
             let nrels = c.read_u32()? as usize;
             let _opts = c.read_u8()?;
-            // As many as the message has bytes for, whatever it says.
-            let mut rel_ids = Vec::with_capacity(nrels.min((c.buf.len() - c.pos) / 4));
+            let mut rel_ids = Vec::with_capacity(c.at_most(nrels, 4));
             for _ in 0..nrels {
                 rel_ids.push(c.read_u32()?);
             }
@@ -258,4 +263,18 @@ pub fn parse_lsn(s: &str) -> Result<u64, DecodeError> {
     let hi = u64::from_str_radix(hi_s, 16).map_err(|e| DecodeError(e.to_string()))?;
     let lo = u64::from_str_radix(lo_s, 16).map_err(|e| DecodeError(e.to_string()))?;
     Ok((hi << 32) | (lo & 0xffff_ffff))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn room_is_made_for_no_more_than_the_message_can_have() {
+        let mut c = Cursor::new(&[0xff; 42]);
+        assert_eq!(usize::from(c.read_u16().unwrap()), 65_535);
+        assert_eq!((c.at_most(65_535, 1), c.at_most(65_535, 10), c.at_most(3, 10)), (40, 4, 3));
+        c.pos = 42;
+        assert_eq!(c.at_most(65_535, 1), 0);
+    }
 }
