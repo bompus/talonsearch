@@ -362,13 +362,29 @@ fn l0_over(s: &EngineSnapshot, factor: usize) -> bool {
     over(s.l0.len(), s.l0.total_slots(), s.wal_offset, factor)
 }
 
+/// Whether a segment is worth rewriting for the space its deleted documents still take: large,
+/// and at least a fifth of its documents deleted. This is the same line that keeps a segment
+/// out of a merge at all (see `clean` in `merge_candidates`), applied on its own.
+fn dirty_large(cur: &EngineSnapshot, i: usize) -> bool {
+    let docs = u64::from(cur.segments[i].meta.doc_count);
+    docs > 0 && cur.tombstones[i].len().saturating_mul(5) >= docs && cur.segments[i].meta.is_large()
+}
+
+/// Whether any segment of the snapshot is worth such a rewrite.
+fn has_dirty_large(cur: &EngineSnapshot) -> bool {
+    (0..cur.segments.len()).any(|i| dirty_large(cur, i))
+}
+
 /// Picks the segments worth merging, or none. Large segments with few deleted documents stay as
 /// they are, wherever they are in the list, so one old segment never causes a full rewrite.
 /// `flushed` is how many of the newest segments the caller has just added.
 fn merge_candidates(cur: &EngineSnapshot, flushed: usize) -> Vec<usize> {
     let n = cur.segments.len();
     if n < 4 + flushed {
-        return Vec::new();
+        // Live-ratio triggers do not wait for a fourth segment: a large segment with at least
+        // a fifth of its documents deleted is rewritten on its own, so a delete-heavy index
+        // with few segments still reclaims its dead space.
+        return (0..n).filter(|&i| dirty_large(cur, i)).collect();
     }
     let mut rest: u64 = cur.segments.iter().map(|s| u64::from(s.meta.doc_count)).sum();
     let mut picked = Vec::new();
@@ -850,7 +866,14 @@ impl EngineCore {
         let full = l0_over(&s, FULL_FACTOR);
         let many = s.segments.len() >= MAX_DUE_SEGMENTS
             && merge_candidates(&s, 1).len() >= MAX_DUE_SEGMENTS;
+        // A large segment past the live-ratio line is rewritten in the background, so deletes
+        // (which reach this through `make_room` before their batch lands, and through writes
+        // after it) reclaim their space without waiting for a flush or an explicit compact.
+        let reclaim = has_dirty_large(&s);
         drop(s);
+        if reclaim && !many {
+            self.merge_soon();
+        }
         if full {
             self.flush_l0(default_threads())?;
         }
@@ -1331,6 +1354,58 @@ pub(crate) mod tests {
 
     fn year(eng: &TalonEngine, id: u64) -> Option<u32> {
         eng.get_doc(id).unwrap().map(|d| d.year)
+    }
+
+    /// A large segment with a fifth of its documents deleted is rewritten on its own, without
+    /// waiting for other segments to merge with; below that line it is left as it is.
+    #[test]
+    fn a_delete_heavy_large_segment_is_rewritten_on_its_own() {
+        let dir = Dir::of("unit", "live_ratio", false);
+        let eng = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
+        let docs: Vec<DocInput> = (1..=210_000).map(|id| doc(id, 2024)).collect();
+        eng.ingest_segment_from_docs(&docs, 2).unwrap();
+        assert_eq!(eng.segment_count(), 1);
+
+        // A quarter deleted: past the live-ratio line.
+        let dead: Vec<u64> = (1..=210_000u64).filter(|id| id % 4 == 0).collect();
+        eng.delete_batch_live(&dead).unwrap();
+        let generation = eng.snap.load().generation;
+        eng.make_room().unwrap();
+        eng.wait_for_maintenance();
+        assert!(eng.snap.load().generation > generation, "the segment was rewritten");
+        assert_eq!(eng.segment_count(), 1);
+        assert_eq!(eng.meta().doc_count, 157_500);
+        // The segment on disk itself holds only the live documents now: the deleted quarter
+        // is physically gone, not just hidden behind tombstones.
+        let seg_meta = fs::read_dir(&dir.0)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| {
+                p.is_dir() && p.file_name().is_some_and(|n| n.to_string_lossy().starts_with("seg_"))
+            })
+            .unwrap()
+            .join("meta.json");
+        let meta: SegmentMeta = serde_json::from_slice(&fs::read(seg_meta).unwrap()).unwrap();
+        assert_eq!(meta.doc_count, 157_500);
+        eng.close();
+    }
+
+    #[test]
+    fn a_large_segment_below_the_live_ratio_line_is_left_alone() {
+        let dir = Dir::of("unit", "live_ratio_below", false);
+        let eng = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
+        let docs: Vec<DocInput> = (1..=210_000).map(|id| doc(id, 2024)).collect();
+        eng.ingest_segment_from_docs(&docs, 2).unwrap();
+        // A tenth deleted: below the line, so no rewrite on its own.
+        let dead: Vec<u64> = (1..=210_000u64).filter(|id| id % 10 == 0).collect();
+        eng.delete_batch_live(&dead).unwrap();
+        let generation = eng.snap.load().generation;
+        eng.make_room().unwrap();
+        eng.wait_for_maintenance();
+        assert_eq!(eng.snap.load().generation, generation, "nothing was rewritten");
+        assert_eq!(eng.meta().doc_count, 189_000);
+        eng.close();
     }
 
     /// Its files hold texts of the old documents, and a reader would take the new index for its own.
