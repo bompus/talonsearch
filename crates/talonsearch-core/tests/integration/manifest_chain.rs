@@ -78,7 +78,54 @@ fn a_manifest_whose_fields_were_edited_is_refused_naming_its_generation() {
         let error = error.to_string();
         assert!(error.contains(&format!("generation {generation}")), "{error}");
         assert!(error.contains("hash"), "{error}");
+        // The way out it names must be one that exists: `upgrade` and export read this same
+        // manifest first, so neither can rebuild a hash-damaged index. A verified backup, or
+        // the original source documents, are the repairs that remain.
+        assert!(error.contains("verified backup"), "{error}");
+        assert!(error.contains("original source"), "{error}");
+        assert!(!error.contains("upgrade"), "{error}");
     }
+}
+
+/// A head manifest damaged while the engine is open must stop the next publication before
+/// anything is renamed over it: the failed flush leaves the damaged bytes exactly as they are,
+/// and once a valid head is restored the retry chains onto it.
+#[test]
+fn a_damaged_head_blocks_publication_until_a_valid_head_is_restored() {
+    let dir = TempDir::of("chain", "damaged_head", false);
+    let eng = TalonEngine::create_empty(&dir.0, IndexSchema::default()).unwrap();
+    eng.upsert(docs(1..=3)).unwrap();
+    eng.flush_l0(1).unwrap();
+    let valid_bytes = std::fs::read(dir.0.join("manifest.json")).unwrap();
+    let valid = manifest(&dir.0);
+    let generation = valid["generation"].as_u64().unwrap();
+    let head_hash = valid["hash"].as_u64().unwrap();
+
+    eng.upsert(docs(4..=6)).unwrap();
+    let mut damaged: Value = serde_json::from_slice(&valid_bytes).unwrap();
+    damaged["next_seg_id"] = Value::from(damaged["next_seg_id"].as_u64().unwrap() + 1);
+    let damaged_bytes = serde_json::to_vec_pretty(&damaged).unwrap();
+    std::fs::write(dir.0.join("manifest.json"), &damaged_bytes).unwrap();
+
+    let error = eng.flush_l0(1).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::InvalidData, "{error}");
+    let error = error.to_string();
+    assert!(error.contains(&format!("generation {generation}")), "{error}");
+    assert!(error.contains("hash"), "{error}");
+    assert_eq!(
+        std::fs::read(dir.0.join("manifest.json")).unwrap(),
+        damaged_bytes,
+        "a refused publication must not overwrite the damaged head or chain from 0 over it",
+    );
+
+    std::fs::write(dir.0.join("manifest.json"), &valid_bytes).unwrap();
+    eng.flush_l0(1).unwrap();
+    let retried = manifest(&dir.0);
+    assert_eq!(retried["generation"].as_u64().unwrap(), generation + 1);
+    assert_eq!(retried["prev_hash"], head_hash, "the retry chains onto the restored head");
+    drop(eng);
+    let eng = TalonEngine::open(&dir.0).unwrap();
+    assert_eq!(eng.search_parsed("chain", 10).unwrap().total_hits, 6);
 }
 
 #[test]

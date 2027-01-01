@@ -277,8 +277,10 @@ const fn is_zero64(n: &u64) -> bool {
     *n == 0
 }
 
-/// Domain separator for the manifest chain hash, so a manifest hash can never coincide with a
-/// plain XXH64 of the same JSON elsewhere (segment sums, bundle entries).
+/// Domain separator for the manifest chain hash, keeping its preimage distinct from the plain
+/// XXH64 of a manifest JSON elsewhere (segment sums, bundle entries). That is all it does: a
+/// collision between the two hashes would be an XXH64 collision between two different byte
+/// strings, which separation does not rule out.
 const MANIFEST_HASH_DOMAIN: &[u8] = b"talonsearch manifest generation, format 13\n";
 
 impl EngineManifest {
@@ -303,15 +305,20 @@ impl EngineManifest {
     fn read(root_dir: &Path, raw: &[u8]) -> std::io::Result<Self> {
         let wrong = |e: String| std::io::Error::new(ErrorKind::InvalidData, e);
         let manifest: Self = serde_json::from_slice(raw).map_err(|e| wrong(e.to_string()))?;
-        if manifest.hash != 0 && manifest.sealed_hash()? != manifest.hash {
-            return Err(wrong(format!(
-                "generation {} of '{}' failed its manifest hash check (it says {}, the manifest as written hashes to {}), so the index is damaged; restore it from a backup, or rebuild it with `talonsearch upgrade {}` if its documents can still be exported, and never search it as it is",
-                manifest.generation,
-                root_dir.join("manifest.json").display(),
-                manifest.hash,
-                manifest.sealed_hash()?,
-                quoted(root_dir),
-            )));
+        if manifest.hash != 0 {
+            let computed = manifest.sealed_hash()?;
+            if computed != manifest.hash {
+                // No `upgrade` advice here: rebuilding and exporting both read this manifest
+                // first, so neither can get past a failed hash check. What remains is a
+                // verified backup, or the documents as they were originally sent.
+                return Err(wrong(format!(
+                    "generation {} of '{}' failed its manifest hash check (it says {}, the manifest as written hashes to {}), so the index is damaged and was not opened; restore the index from a verified backup, or rebuild it from the original source documents, and search it only once a manifest that passes its hash check is in place",
+                    manifest.generation,
+                    root_dir.join("manifest.json").display(),
+                    manifest.hash,
+                    computed,
+                )));
+            }
         }
         for ManifestSegment { name, tombstone_file } in &manifest.segments {
             let deletions = tombstone_file.as_deref().filter(|name| !is_tombstone_name(name));
@@ -2529,8 +2536,9 @@ impl EngineCore {
             tail.as_ref().map_or((&*cur.l0, cur.wal_offset), |t| (&t.l0, t.len));
         let wal_avgdl = if next_len == 0 { meta.avgdl() } else { next_l0.wal_avgdl() };
         // The chain head before this publish is the manifest on disk (generation `cur`'s, held
-        // by the writer lock); a manifest that cannot be read chains from 0, as before format 13.
-        let prev_hash = Self::read_manifest(&self.root_dir).map_or(0, |m| m.hash);
+        // by the writer lock). Its read must succeed and verify first: publishing over a head
+        // that cannot be read would silently chain from 0 and rename over the evidence.
+        let prev_hash = Self::read_manifest(&self.root_dir)?.hash;
         let written = Self::write_manifest_atomic(
             &self.root_dir,
             &EngineManifest {
@@ -3463,6 +3471,34 @@ mod tests {
             }
             self.0 .1.notify_all();
         }
+    }
+
+    /// The sealed hash is recomputed from the parsed fields, so a manifest only verifies if
+    /// every persisted numeric field round-trips through JSON bit-exactly: the `u64`s above
+    /// 2^53 (where a float64 detour would lose the low bit) and the `f32` WAL averages.
+    #[test]
+    fn a_sealed_manifest_round_trips_through_json_bit_exactly() {
+        let avgdl = [0.1f32, 1.0 / 3.0, 123_456.79, 5.0];
+        let mut manifest = EngineManifest {
+            generation: 9_007_199_254_740_993,
+            segments: Vec::new(),
+            next_seg_id: 18_446_744_073_709_551_615,
+            wal_avgdl: Some(avgdl),
+            complete: Some("rows of a table".into()),
+            id_key: None,
+            private_companion: Some(false),
+            prev_hash: 12_345_678_901_234_567_890,
+            hash: 0,
+        };
+        manifest.hash = manifest.sealed_hash().unwrap();
+        let bytes = serde_json::to_vec_pretty(&manifest).unwrap();
+        let read_back = EngineManifest::read(Path::new("roundtrip"), &bytes).unwrap();
+        assert_eq!(read_back.generation, manifest.generation);
+        assert_eq!(read_back.next_seg_id, manifest.next_seg_id);
+        assert_eq!(read_back.prev_hash, manifest.prev_hash);
+        assert_eq!(read_back.hash, manifest.hash);
+        assert_eq!(read_back.wal_avgdl.map(|v| v.map(f32::to_bits)), Some(avgdl.map(f32::to_bits)),);
+        assert_eq!(read_back.sealed_hash().unwrap(), manifest.hash);
     }
 
     #[test]
