@@ -27,10 +27,11 @@ describe.skipIf(!PG_BIN)("PostgreSQL, rare cases", () => {
   afterAll(() => started.forEach((dir) => pgCtl(dir, "-m", "immediate", "stop")));
 
   /** For others, as the server has room for ten. A program that has just ended may still hold it. */
-  const dropSlot = (name: string): Promise<boolean> =>
-    until(`the slot ${name} to be free`, async () => {
+  const dropSlot = (name: string): Promise<boolean> => dropSlots(`slot_name = '${name}'`);
+  const dropSlots = (which: string): Promise<boolean> =>
+    until(`no program to use a slot with ${which}`, async () => {
       db.exec(
-        `SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name = '${name}'`,
+        `SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE ${which}`,
       );
       return true;
     });
@@ -562,10 +563,7 @@ describe.skipIf(!PG_BIN)("PostgreSQL, rare cases", () => {
       }
     } finally {
       await Promise.all(running.map((p) => p.stop()));
-      // A server has room for ten.
-      db.exec(
-        "SELECT pg_drop_replication_slot(slot_name) FROM pg_replication_slots WHERE slot_name IN ('standby', 'theirs') OR slot_name LIKE 'talonsearch_%shop%'",
-      );
+      await dropSlots("slot_name IN ('standby', 'theirs') OR slot_name LIKE 'talonsearch_%shop%'");
     }
   }, 60_000);
 
