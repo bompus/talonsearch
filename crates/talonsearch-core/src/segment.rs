@@ -1,6 +1,6 @@
 use crate::analyzer::{has_accents, Analyzer, WORD_RULES};
 use crate::block_zstd::{Buffer, PackDict, Packer, UnpackDict, KEPT_ROOM};
-use crate::checked::{is_damaged, whole, write_sums, Checked, Damaged, SegmentSums};
+use crate::checked::{is_damaged, whole, write_sums, Checked, Damaged, SegmentSums, PIECE};
 use crate::clock::Ticks;
 use crate::codec::{
     pack_bm25f_tf, pack_bm25f_tf_3_norms, unpack_part, zstd_decompress_into, ListEncoder, B_BODY,
@@ -362,44 +362,83 @@ fn read_packed_bits(raw: &[u8], bit: usize, width: u32) -> u64 {
 }
 
 /// External IDs of one segment, for reading many of them. A packed segment (`DOCID_MODE_PACKED`)
-/// is decoded from a single verified slice of its offset stream, so each ID costs one unaligned
-/// load, a shift and a mask instead of a checked 8-byte read per ID. Other modes fall back to
-/// [`MmapSegment::external_id`]. The slice is verified as one range (like `validate_docids_perm`
-/// reads its permutation), so a damaged byte in the stream ends the request at construction.
+/// decodes from the checked pieces of its offset stream: each piece is verified only when an ID
+/// in it is first read, the verified piece is reused while reads stay in it, and a damaged piece
+/// rejects only the IDs in it. Construction verifies nothing. Other modes fall back to
+/// [`StoredSegment::external_id`].
 pub(crate) struct ExtIdDecoder<'a> {
     seg: &'a StoredSegment,
-    /// The packed offset stream, its width and its mask; `None` outside packed mode.
-    packed: Option<(&'a [u8], u32, u64)>,
+    /// Packed offset width and its mask; `None` outside packed mode.
+    packed: Option<(u32, u64)>,
+    /// Bytes in the packed offset stream.
+    stream_len: usize,
+    /// The piece the last read verified: its first file byte and its bytes.
+    piece: Option<(usize, &'a [u8])>,
 }
 
 impl<'a> ExtIdDecoder<'a> {
     pub(crate) fn new(seg: &'a StoredSegment) -> Self {
+        let width = seg.docids_bits;
         let packed = (seg.docids_mode == DOCID_MODE_PACKED).then(|| {
-            let width = seg.docids_bits;
-            let stream = seg
-                .docids
-                .slice(DOCID_FILE_HDR, packed_ids_len(seg.meta.doc_count as usize, width));
             let mask = if width == 0 { 0 } else { (1u64 << width) - 1 };
-            (stream, width, mask)
+            (width, mask)
         });
-        Self { seg, packed }
+        Self {
+            seg,
+            packed,
+            stream_len: packed_ids_len(seg.meta.doc_count as usize, width),
+            piece: None,
+        }
     }
 
     #[inline]
-    pub(crate) fn external_id(&self, internal_doc: u32) -> u64 {
+    pub(crate) fn external_id(&mut self, internal_doc: u32) -> u64 {
         match self.packed {
             None => self.seg.external_id(internal_doc),
-            Some((_, 0, _)) => self.seg.min_ext_id,
-            Some((stream, width, mask)) => {
+            Some((0, _)) => self.seg.min_ext_id,
+            Some((width, mask)) => {
                 let bit = internal_doc as usize * width as usize;
-                let window = stream
-                    .get(bit >> 3..)
-                    .and_then(|s| s.first_chunk::<8>())
-                    .copied()
-                    .unwrap_or([0; 8]);
+                let window = self.window(bit >> 3);
                 self.seg.min_ext_id + ((u64::from_le_bytes(window) >> (bit & 7)) & mask)
             }
         }
+    }
+
+    /// The 8 bytes at stream byte `byte`, from the cached piece when it covers them, else from
+    /// the piece's verified slice; a window straddling a piece boundary takes the checked read,
+    /// which verifies exactly the pieces it spans. Past the stream is the zero padding.
+    fn window(&mut self, byte: usize) -> [u8; 8] {
+        if byte >= self.stream_len {
+            return [0; 8];
+        }
+        let from = DOCID_FILE_HDR + byte;
+        let piece_start = from / PIECE * PIECE;
+        if let Some((start, bytes)) = self.piece {
+            if start == piece_start {
+                return match bytes
+                    .get(from - start..from - start + 8)
+                    .and_then(|w| w.first_chunk::<8>())
+                {
+                    Some(w) => *w,
+                    None => self.checked_window(from),
+                };
+            }
+        }
+        let end =
+            (piece_start + PIECE).min(DOCID_FILE_HDR + self.stream_len).min(self.seg.docids.len());
+        let bytes = self.seg.docids.slice(piece_start, end - piece_start);
+        self.piece = Some((piece_start, bytes));
+        match bytes
+            .get(from - piece_start..from - piece_start + 8)
+            .and_then(|w| w.first_chunk::<8>())
+        {
+            Some(w) => *w,
+            None => self.checked_window(from),
+        }
+    }
+
+    fn checked_window(&self, from: usize) -> [u8; 8] {
+        *self.seg.docids.slice(from, 8).first_chunk().unwrap()
     }
 }
 
@@ -4852,7 +4891,7 @@ impl StoredSegment {
         }
     }
 
-    /// External IDs decoded from one verified slice of the packed stream.
+    /// External IDs decoded piece by piece from the packed stream, verifying on demand.
     #[inline]
     pub(crate) fn ext_id_decoder(&self) -> ExtIdDecoder<'_> {
         ExtIdDecoder::new(self)
@@ -5348,12 +5387,65 @@ mod tests {
             build_segment_from_docs(&docs, &seg_dir, &IndexSchema::default(), 1).unwrap();
             let segment = MmapSegment::open(&seg_dir).unwrap();
             assert_eq!(segment.docids_mode, super::DOCID_MODE_PACKED);
-            let decoded = segment.ext_id_decoder();
+            let mut decoded = segment.ext_id_decoder();
             for internal in 0..segment.meta.doc_count {
                 assert_eq!(decoded.external_id(internal), segment.external_id(internal));
             }
             // A doc past the end reads the zero padding instead of panicking.
             let _ = decoded.external_id(segment.meta.doc_count);
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        result.unwrap();
+    }
+
+    #[test]
+    fn ext_id_decoder_verifies_only_the_piece_an_id_lives_in() {
+        use super::{MmapSegment, DOCID_FILE_HDR, DOCID_MODE_PACKED};
+        use crate::checked::PIECE;
+        use std::panic::AssertUnwindSafe;
+        // 16,000 sparse ids at 17 bits: the offset stream spans checksum pieces 0..=2.
+        let ids: Vec<u64> = (0..16_000u64).map(|i| 5000 + (i * 7919) % 100_003).collect();
+        let docs: Vec<DocInput> = ids
+            .iter()
+            .map(|&id| DocInput { id, title: "mug".into(), ..DocInput::default() })
+            .collect();
+        let dir = std::env::temp_dir()
+            .join(format!("talon-ext-decoder-lazy-test-{}", std::process::id()));
+        let clean_dir = dir.join("seg_1");
+        let damaged_dir = dir.join("seg_2");
+        std::fs::create_dir_all(&dir).unwrap();
+        let result = std::panic::catch_unwind(|| {
+            build_segment_from_docs(&docs, &clean_dir, &IndexSchema::default(), 1).unwrap();
+            build_segment_from_docs(&docs, &damaged_dir, &IndexSchema::default(), 1).unwrap();
+            // Clean segment: the decoder matches `external_id` for every doc, including the
+            // ones whose 8-byte window straddles a piece boundary.
+            {
+                let segment = MmapSegment::open(&clean_dir).unwrap();
+                assert_eq!(segment.docids_mode, DOCID_MODE_PACKED);
+                let width = segment.docids_bits as usize;
+                let straddles = (0..segment.meta.doc_count as usize)
+                    .filter(|&i| (DOCID_FILE_HDR + i * width / 8) % PIECE > PIECE - 8)
+                    .count();
+                assert!(straddles > 0, "the corpus must straddle a piece boundary");
+                let mut decoded = segment.ext_id_decoder();
+                for internal in 0..segment.meta.doc_count {
+                    assert_eq!(decoded.external_id(internal), segment.external_id(internal));
+                }
+            }
+            // Damaged segment: one flipped byte in piece 1 of the offset stream (file byte
+            // 20,000), flipped before opening. The permutation pieces checked at open do not
+            // include piece 1, so the segment still opens.
+            let docids = damaged_dir.join("docids.bin");
+            let mut bytes = std::fs::read(&docids).unwrap();
+            bytes[20_000] ^= 1;
+            std::fs::write(&docids, &bytes).unwrap();
+            let segment = MmapSegment::open(&damaged_dir).unwrap();
+            // Constructing a decoder verifies nothing, and an ID in piece 0 still reads.
+            let mut decoded = segment.ext_id_decoder();
+            assert_eq!(decoded.external_id(0), segment.external_id(0));
+            // Doc 9396's window covers file byte 20,000, so reading it is rejected.
+            let hit = std::panic::catch_unwind(AssertUnwindSafe(|| decoded.external_id(9396)));
+            assert!(hit.is_err(), "an ID in the damaged piece must be refused");
         });
         let _ = std::fs::remove_dir_all(&dir);
         result.unwrap();

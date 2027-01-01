@@ -1221,7 +1221,7 @@ pub(super) fn top_k_by_ext_id<I: Iterator<Item = u32>>(
     if limit == 0 {
         return Vec::new();
     }
-    let ids = seg.ext_id_decoder();
+    let mut ids = seg.ext_id_decoder();
     if ascending {
         // Max-heap holding the `limit` smallest `(ext_id, internal_doc)` pairs.
         let mut heap: BinaryHeap<(u64, u32)> =

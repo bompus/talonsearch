@@ -32,7 +32,7 @@ use std::sync::{Arc, OnceLock};
 
 /// Bytes that one checksum is for: four pages of memory. `docstore.bin` has one for each block, so that a
 /// wrong one does not take the documents beside it along.
-const PIECE: usize = 16 * 1024;
+pub(crate) const PIECE: usize = 16 * 1024;
 const SUMS: &str = "sums.bin";
 const MAGIC: [u8; 4] = *b"TSM1";
 const DOCUMENTS: &str = "docstore.bin";

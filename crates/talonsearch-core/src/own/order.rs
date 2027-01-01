@@ -476,12 +476,14 @@ impl<'a> SegmentOrder<'a> {
         }
     }
 
-    /// `tie` with the ID read through a bulk decoder, for loops over many documents.
+    /// `tie` with the ID read through a bulk decoder, for loops over many documents. Callers
+    /// pass `None` (and build no decoder) when the ID does not decide, so nothing is read.
     #[inline]
-    fn tie_decoded(&self, ids: &ExtIdDecoder<'_>, doc: u32) -> u64 {
-        match self.order.by_id() {
-            None => u64::from(doc),
-            Some(_) => self.order.tie(ids.external_id(doc), 0),
+    fn tie_decoded(&self, ids: Option<&mut ExtIdDecoder<'_>>, doc: u32) -> u64 {
+        match (self.order.by_id(), ids) {
+            (Some(_), Some(ids)) => self.order.tie(ids.external_id(doc), 0),
+            (Some(_), None) => self.order.tie(self.seg.external_id(doc), 0),
+            (None, _) => u64::from(doc),
         }
     }
 
@@ -566,9 +568,10 @@ impl<'a> SegmentOrder<'a> {
             }
         }
         let mut first = FirstTies::new(count);
-        let ids = self.seg.ext_id_decoder();
+        let mut ids = self.order.by_id().map(|_| self.seg.ext_id_decoder());
         for docs in self.ticks.pieces(docs) {
-            docs.filter(is_after).for_each(|doc| first.offer(self.tie_decoded(&ids, doc), doc));
+            docs.filter(is_after)
+                .for_each(|doc| first.offer(self.tie_decoded(ids.as_mut(), doc), doc));
         }
         first.docs()
     }
@@ -653,9 +656,9 @@ impl<'a> SegmentOrder<'a> {
         // Few enough for one look before them.
         self.ticks.tick_list(len as u32);
         let mut first = FirstTies::new(count);
-        let ids = self.seg.ext_id_decoder();
+        let mut ids = self.order.by_id().map(|_| self.seg.ext_id_decoder());
         found.each_in(set, |doc| {
-            let tie = self.tie_decoded(&ids, doc);
+            let tie = self.tie_decoded(ids.as_mut(), doc);
             if after.is_none_or(|after| after.is_before_tie(tie)) {
                 first.offer(tie, doc);
             }
