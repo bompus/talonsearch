@@ -954,7 +954,7 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
     }
   });
 
-  test("omits highlight_escape_html when off and forwards true over GET and POST", async () => {
+  test("sends highlight_escape_html only when it is given over GET and POST", async () => {
     const seen: Record<string, unknown>[] = [];
     const seenStructured: Record<string, unknown>[] = [];
     const handler = createTalonHandler({
@@ -993,12 +993,12 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
           new Request("http://localhost/search", {
             method: "POST",
             headers: { "content-type": "application/json" },
-            body: JSON.stringify({ q: "mug", highlight: true, highlight_escape_html: true }),
+            body: JSON.stringify({ q: "mug", highlight: true, highlight_escape_html: false }),
           }),
         )
       ).status,
     ).toBe(200);
-    // Structured POST: omitted and explicit false send no field; true forwards to searchStructured.
+    // An older server does not escape unless it is asked to, so `true` goes on too.
     for (const payload of [
       { query: { kind: "terms", terms: ["mug"] } },
       { query: { kind: "terms", terms: ["mug"] }, highlight_escape_html: false },
@@ -1016,15 +1016,10 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
         ).status,
       ).toBe(200);
     }
-    expect("highlight_escape_html" in seenStructured[0]!).toBe(false);
-    expect("highlight_escape_html" in seenStructured[1]!).toBe(false);
-    expect(seenStructured[2]?.["highlight_escape_html"]).toBe(true);
-
+    const sent = (all: Record<string, unknown>[]) => all.map((o) => o["highlight_escape_html"]);
+    expect(sent(seenStructured)).toEqual([undefined, false, true]);
+    expect(sent(seen)).toEqual([undefined, false, undefined, true, false]);
     expect("highlight_escape_html" in seen[0]!).toBe(false);
-    expect("highlight_escape_html" in seen[1]!).toBe(false);
-    expect("highlight_escape_html" in seen[2]!).toBe(false);
-    expect(seen[3]!["highlight_escape_html"]).toBe(true);
-    expect(seen[4]!["highlight_escape_html"]).toBe(true);
   });
 
   test("POST handler validates nested any/all filters and merges authorize any clauses safely", async () => {

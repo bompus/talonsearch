@@ -985,7 +985,7 @@ pub struct SearchRequest {
     pub highlight_pre: Option<String>,
     pub highlight_post: Option<String>,
     /// Escapes `&`, `<`, `>`, `"`, and `'` in document text inside `snippet` and `highlighted_title`
-    /// while leaving `highlight_pre`, `highlight_post`, and `"..."` untouched.
+    /// while leaving `highlight_pre`, `highlight_post`, and `"..."` untouched. On unless it is `false`.
     pub highlight_escape_html: bool,
     /// The most characters of text in a snippet, from 24 to 4,096: 180 when left out.
     pub snippet_chars: Option<usize>,
@@ -1083,7 +1083,7 @@ impl Default for SearchRequest {
             include_docs: false,
             highlight_pre: None,
             highlight_post: None,
-            highlight_escape_html: false,
+            highlight_escape_html: default_escape_html(),
             snippet_chars: None,
             explain: false,
             profile: false,
@@ -1300,7 +1300,7 @@ pub struct ParsedSearchRequest {
     pub highlight_pre: Option<String>,
     pub highlight_post: Option<String>,
     /// Escapes `&`, `<`, `>`, `"`, and `'` in document text inside `snippet` and `highlighted_title`
-    /// while leaving `highlight_pre`, `highlight_post`, and `"..."` untouched.
+    /// while leaving `highlight_pre`, `highlight_post`, and `"..."` untouched. On unless it is `false`.
     pub highlight_escape_html: bool,
     /// The most characters of text in a snippet, from 24 to 4,096: 180 when left out.
     pub snippet_chars: Option<usize>,
@@ -1349,7 +1349,7 @@ impl Default for ParsedSearchRequest {
             include_docs: false,
             highlight_pre: None,
             highlight_post: None,
-            highlight_escape_html: false,
+            highlight_escape_html: default_escape_html(),
             snippet_chars: None,
             explain: false,
             profile: false,
@@ -1424,6 +1424,11 @@ pub(crate) const fn default_limit() -> usize {
     20
 }
 pub(crate) const fn default_proximity_boost() -> bool {
+    true
+}
+
+/// A page puts the marks into its HTML, and the text of a document comes along.
+pub(crate) const fn default_escape_html() -> bool {
     true
 }
 

@@ -71,7 +71,7 @@ Texts from an editor, such as a blog post, hold tags and signs written as names:
 - **Signs** written as a name or number, such as `&period;`, `&euro;` or `&#8217;`, become the sign.
 - **Broken HTML** is no error. What cannot be a tag stays as text: `5 < 6`.
 - **What you get back:** the document has your own HTML. Titles with marks and snippets have the text without tags.
-- **Escape titles and snippets before you put them in a page.** `&lt;script&gt;` in a field is `<script>` in a snippet.
+- **A tag that was written as text stays text.** `&lt;script&gt;` in a field is `&lt;script&gt;` in a snippet too, and `<script>` with `highlight_escape_html: false`.
 
 ## Filtering
 

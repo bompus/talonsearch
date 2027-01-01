@@ -266,6 +266,7 @@ fn random_searches_mark_pieces_of_the_texts_they_find() {
                 snippet_chars: Some(max),
                 limit: 400,
                 include_docs: at % 2 == 0,
+                highlight_escape_html: false,
                 ..ParsedSearchRequest::default()
             };
             let mut shown = Vec::new();
@@ -366,7 +367,11 @@ fn every_word_that_matches_is_marked_whole_however_its_accents_are_written() {
                 (format!("*{part}*"), Box::new(|w| of_part.contains(&analyzer.stem_owned(w)))),
             ];
             for (query, fits) in searches {
-                let all = ParsedSearchRequest { limit: 200, ..ParsedSearchRequest::default() };
+                let all = ParsedSearchRequest {
+                    limit: 200,
+                    highlight_escape_html: false,
+                    ..ParsedSearchRequest::default()
+                };
                 for hit in search_with(&engine, &query, all) {
                     let title = hit.highlighted_title.unwrap_or_default();
                     let whole = &docs[hit.id as usize - 1].title;
@@ -1095,7 +1100,7 @@ fn possessive_s_and_default_operator_and_work_across_l0_and_segments() {
         let doc1 = single.iter().find(|h| h.id == 1).expect("doc 1 matches children's");
         assert_eq!(
             doc1.highlighted_title.as_deref(),
-            Some("<mark>Children</mark>'s Running Shoes")
+            Some("<mark>Children</mark>&#39;s Running Shoes")
         );
 
         // `default_operator: And` requires every whitespace- and punctuation-split token.
@@ -2215,8 +2220,12 @@ fn highlight_escape_html_escapes_document_text_and_preserves_tags() {
         ),
     ];
     in_memory_and_saved("escape_html", &docs, |engine| {
-        // Default (`highlight_escape_html: false`) stays raw.
-        let raw_hits = search(engine, "alert");
+        // `highlight_escape_html: false` stays raw.
+        let raw_hits = search_with(
+            engine,
+            "alert",
+            ParsedSearchRequest { highlight_escape_html: false, ..ParsedSearchRequest::default() },
+        );
         assert_eq!(raw_hits.len(), 1);
         assert_eq!(
             raw_hits[0].highlighted_title.as_deref(),
@@ -2227,10 +2236,8 @@ fn highlight_escape_html_escapes_document_text_and_preserves_tags() {
             Some(r#"<script><mark>alert</mark>("x")</script> & 'quoted'"#)
         );
 
-        // `highlight_escape_html: true` escapes `<`, `>`, `&`, `"`, `'` while leaving `<mark>`/`</mark>` raw.
-        let esc_req =
-            ParsedSearchRequest { highlight_escape_html: true, ..ParsedSearchRequest::default() };
-        let esc_hits = search_with(engine, "alert", esc_req);
+        // The default escapes `<`, `>`, `&`, `"`, `'` while leaving `<mark>`/`</mark>` raw.
+        let esc_hits = search(engine, "alert");
         assert_eq!(esc_hits.len(), 1);
         let expected_default =
             "&lt;script&gt;<mark>alert</mark>(&quot;x&quot;)&lt;/script&gt; &amp; &#39;quoted&#39;";
@@ -2280,16 +2287,11 @@ fn highlight_escape_html_escapes_document_text_and_preserves_tags() {
             )
         );
 
-        // `SearchBody` JSON deserialization forwards `highlight_escape_html` for both text and structured queries.
+        // `SearchBody` from JSON escapes when nothing is said, for both text and structured queries.
         for body in [
+            serde_json::json!({ "q": "alert", "highlight": true }),
             serde_json::json!({
-                "q": "alert",
-                "highlight": true,
-                "highlight_escape_html": true
-            }),
-            serde_json::json!({
-                "query": { "kind": "terms", "terms": ["alert"], "highlight": true },
-                "highlight_escape_html": true
+                "query": { "kind": "terms", "terms": ["alert"], "highlight": true }
             }),
         ] {
             let parsed: SearchBody = serde_json::from_value(body).unwrap();

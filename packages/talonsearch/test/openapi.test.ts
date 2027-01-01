@@ -199,7 +199,7 @@ describe("docs/openapi.yaml", () => {
     expect(searchBase.properties).toHaveProperty("prefix_last_term");
     expect(searchBase.properties).toHaveProperty("include_private");
     expect(searchBase.properties).toHaveProperty("group_by");
-    expect(searchBase.properties["highlight_escape_html"]?.default).toBe(false);
+    expect(searchBase.properties["highlight_escape_html"]?.default).toBe(true);
 
     const searchHit = resolvePointer(spec, "#/components/schemas/SearchHit") as {
       properties: Record<string, unknown>;

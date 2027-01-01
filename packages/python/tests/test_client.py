@@ -468,6 +468,17 @@ class TalonPythonClientTest(unittest.TestCase):
                         with self.subTest(limit=limit, name=name, value=value), self.assertRaises(RuntimeError):
                             idx.search("alpha", limit=limit, **{name: value})
 
+    def test_text_is_escaped_unless_told_not_to(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, TalonNativeIndex.open_or_create(tmp) as idx:
+            idx.upsert({"id": 1, "title": "salt & <b>"})
+            for value, text in ((None, "&amp; &lt;b&gt;"), (True, "&amp; &lt;b&gt;"), (False, "& <b>")):
+                with self.subTest(value=value):
+                    found = idx.search("salt", highlight=True, highlight_escape_html=value)
+                    self.assertEqual(found["hits"][0]["highlighted_title"], f"<mark>salt</mark> {text}")
+            for value in ("false", "", 0, 1, []):
+                with self.subTest(value=value), self.assertRaises(RuntimeError):
+                    idx.search("salt", highlight=True, highlight_escape_html=value)
+
     def test_a_search_that_failed_is_not_run_again(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, TalonNativeIndex.open_or_create(tmp) as idx:
             body = "tea " + "mug " * 500

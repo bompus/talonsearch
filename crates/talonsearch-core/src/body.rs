@@ -1,8 +1,8 @@
 //! What a program sends to search or to complete a word, for the server and for the library.
 
 use crate::doc::{
-    default_limit, default_proximity_boost, CompleteRequest, DefaultOperator, ParsedSearchRequest,
-    QueryKind, SearchRequest, MAX_SEARCH_LIMIT, MAX_SEARCH_OFFSET,
+    default_escape_html, default_limit, default_proximity_boost, CompleteRequest, DefaultOperator,
+    ParsedSearchRequest, QueryKind, SearchRequest, MAX_SEARCH_LIMIT, MAX_SEARCH_OFFSET,
 };
 use crate::json::{Asked, AskedFilter};
 use crate::mapping::DocMapper;
@@ -83,7 +83,7 @@ pub struct SearchBody {
     highlight_pre: Option<String>,
     #[serde(default)]
     highlight_post: Option<String>,
-    #[serde(default)]
+    #[serde(default = "default_escape_html")]
     pub highlight_escape_html: bool,
     #[serde(default)]
     snippet_chars: Option<usize>,

@@ -16,7 +16,7 @@ SELECT rowid, name, score, highlighted_title, snippet FROM products
 
 - **Settings:** `path`, [`fields`](fields.md) and `language`, for a new index. One that exists has its own. `mode='ro_live'` reads beside a program that writes.
 - **Columns:** your fields, and the ID as `rowid`. An index with text IDs cannot be opened here.
-- **What a search has beside them:** `score`, `highlighted_title` and `snippet`, which are only made when you select them.
+- **What a search has beside them:** `score`, `highlighted_title` and `snippet`, which are only made when you select them. The last two are [HTML](searching.md#snippets-and-highlighted-titles): `&` is `&amp;` in them.
 - **Filters:** `=`, `IN`, `<`, `>` and `BETWEEN` on a `filter`, `number`, `date` or the `customer` are looked up in the index. For what only the engine can do, write the [filter](fields.md#filtering) as JSON, and the [order](searching.md#sorting-and-pages) as `sort_by`: `WHERE products MATCH 'mugs' AND filter = '{"brand": {"not": "Acme"}}' AND sort_by = '-price'`.
 - **Typing mistakes:** `WHERE products MATCH 'enamle mug' AND allow_typos = 1` also finds [similar words](searching.md#allowing-typing-mistakes).
 - **The form as typed:** `AND typed_words_first = 0` turns off [that setting](searching.md#the-form-that-was-typed-first) of the index for one search.

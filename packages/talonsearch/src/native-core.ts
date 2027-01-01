@@ -88,7 +88,7 @@ const MAX_U32 = 0xffff_ffff;
 const UNSAFE_HIGH = 0x20_0000;
 /** What a search without JSON can say. */
 const FAST_OPTIONS = new Set(["limit", "filter", "need_exact_total", "enable_proximity_boost"]);
-/** Options that change nothing when they are false. */
+/** Options that change nothing when they are false, `highlight_escape_html` as long as nothing is marked. */
 const OFF_WHEN_FALSE = new Set([
   "highlight",
   "highlight_escape_html",

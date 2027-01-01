@@ -602,7 +602,7 @@ export function createTalonHandler(
         for (const [name, off] of SWITCH_LIST) {
           shared[name] = parseBoolParam(name, params.get(name), off);
         }
-        if (!shared.highlight_escape_html) {
+        if (shared.highlight_escape_html === undefined) {
           delete shared.highlight_escape_html;
         }
         // After a space there is nothing to complete, and a trailing space ends a prefix_last_term word.
@@ -663,7 +663,7 @@ export function createTalonHandler(
         for (const [name, off] of SWITCH_LIST) {
           shared[name] = parseStrictBoolField(name, body[name], off);
         }
-        if (!shared.highlight_escape_html) {
+        if (shared.highlight_escape_html === undefined) {
           delete shared.highlight_escape_html;
         }
         includeDocs = parseStrictBoolField("include_docs", body["include_docs"], false);

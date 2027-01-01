@@ -1360,7 +1360,7 @@ components:
     HighlightEscapeHtml:
       name: highlight_escape_html
       in: query
-      description: HTML-escape `&`, `<`, `>`, `"`, and `'` in document text inside `snippet` and `highlighted_title` while leaving `highlight_pre`, `highlight_post`, and `...` untouched (default `false`).
+      description: HTML-escape `&`, `<`, `>`, `"`, and `'` in document text inside `snippet` and `highlighted_title` while leaving `highlight_pre`, `highlight_post`, and `...` untouched (default `true`).
       schema:
         type: boolean
     SnippetChars:
@@ -2550,7 +2550,7 @@ components:
           maxLength: 1024
         highlight_escape_html:
           type: boolean
-          default: false
+          default: true
           description: HTML-escape `&`, `<`, `>`, `"`, and `'` in document text inside `snippet` and `highlighted_title`, leaving `highlight_pre`, `highlight_post`, and `...` untouched.
         snippet_chars:
           type: [integer, "null"]

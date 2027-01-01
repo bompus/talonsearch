@@ -44,7 +44,13 @@ const MARK_END = "\uE001";
 
 /** Asks for what the page shows in code, with marks that are safe to find again. */
 export function ask(engine: Engine, search: Search, schema: Schema, documents: number): Answer {
-  const found = engine.search({ ...body(search), highlight_pre: MARK, highlight_post: MARK_END });
+  const found = engine.search({
+    ...body(search),
+    highlight_pre: MARK,
+    highlight_post: MARK_END,
+    // The page shows it as text.
+    highlight_escape_html: false,
+  });
   const finds = (q: string) =>
     engine.search({ q, limit: 1, allow_typos: search.allow_typos }).total_hits > 0;
   const nothing = found.total_hits === 0;

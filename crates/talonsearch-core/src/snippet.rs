@@ -201,6 +201,21 @@ pub(crate) fn opening(text: &str, opts: SnippetOpts<'_>) -> Option<String> {
     Some(render(text, from, to, &Marked::new(opts), opts))
 }
 
+/// Whether the text may have a sign that HTML gives a meaning. Most have none.
+/// `#` counts too: with it, `"`, `&` and `'` are one test.
+#[inline]
+fn may_have_html(text: &[u8]) -> bool {
+    // Not 0 for a sign. `<` and `>` differ in one bit, and `"#&'` in two.
+    let sign = |b: u8| u8::from(b & !5 == b'"') | u8::from(b & !2 == b'<');
+    // All bytes of a piece are looked at together.
+    let in_piece = |piece: &[u8; 32]| piece.iter().fold(0, |any, &b| any | sign(b)) != 0;
+    text.as_chunks().0.iter().any(in_piece)
+        || match text.last_chunk() {
+            Some(last) => in_piece(last),
+            None => text.iter().any(|&b| sign(b) != 0),
+        }
+}
+
 fn push_escaped(out: &mut String, s: &str) {
     let mut from = 0;
     for (i, &b) in s.as_bytes().iter().enumerate() {
@@ -249,7 +264,7 @@ fn render_escaped(
 }
 
 fn render(text: &str, from: usize, to: usize, marked: &Marked, opts: SnippetOpts<'_>) -> String {
-    if opts.escape_html {
+    if opts.escape_html && may_have_html(&text.as_bytes()[from..to]) {
         return render_escaped(text, from, to, marked, opts);
     }
     let marks = marked.places.len() * (opts.pre.len() + opts.post.len());
@@ -956,6 +971,25 @@ mod tests {
             let mut found = Vec::new();
             parts.find_in(&word, false, ticks, |f| found.push((f.0, f.1)));
             assert_eq!(found.len(), 1, "pad={pad}");
+        }
+    }
+
+    #[test]
+    fn a_sign_of_html_is_found_at_every_place() {
+        for len in 0..70 {
+            let plain = vec![b'x'; len];
+            assert!(!may_have_html(&plain));
+            for at in 0..len {
+                for byte in 0..=255 {
+                    let mut text = plain.clone();
+                    text[at] = byte;
+                    assert_eq!(
+                        may_have_html(&text),
+                        b"&<>\"'#".contains(&byte),
+                        "{byte} at {at} of {len}"
+                    );
+                }
+            }
         }
     }
 

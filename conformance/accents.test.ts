@@ -35,6 +35,8 @@ const DOCS = [
   // Pieces of the words above, which are other words.
   { id: 5, title: "हिन दी", body: "கல லூரி co operate" },
   { id: 6, title: "co\u00ADoperate", body: "" },
+  // Signs that mean something in HTML.
+  { id: 7, title: "Tea & milk", body: `salt & <b>"pepper"</b>, Ann's` },
 ];
 const SCHEMA: IndexSchema = {
   fields: { title: "title", code: "code", body: "text", status: "filter" },
@@ -108,6 +110,8 @@ const ONE_SPELLING: Search[] = [
   ['"கல்லூரி மாணவர்"', {}, [4]],
   ["லூரி", {}, [5]],
   ["cooperate", {}, [6]],
+  ["salt", { highlight: true }, [7]],
+  ["salt", { highlight: true, highlight_escape_html: false }, [7]],
   ["résumme crème", { allow_typos: true }, ACCENTED],
   ["résumme crème", { suggest_spelling: true }, ACCENTED],
   ['"crème brûlée" résumme', { allow_typos: true }, ACCENTED],
@@ -174,7 +178,11 @@ function check(who: string, answers: Partial<Answers>): void {
         const { title = "", body = "" } = DOCS[Number(hit.id) - 1] ?? {};
         const marked = (text: string, isIn: boolean) => {
           const first = text.split(" ").slice(0, words).join(" ");
-          return isIn ? text.replace(first, `<mark>${first}</mark>`) : text;
+          const shown =
+            options.highlight_escape_html === false
+              ? text
+              : Bun.escapeHTML(text).replaceAll("&#x27;", "&#39;");
+          return isIn ? shown.replace(first, `<mark>${first}</mark>`) : shown;
         };
         const words = q.startsWith('"') ? 2 : 1;
         const inTitle = plain(q).toLowerCase().includes("o");

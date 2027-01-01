@@ -352,7 +352,7 @@ interface SearchSettings {
   highlight_pre?: string;
   highlight_post?: string;
   /** HTML-escapes `&`, `<`, `>`, `"`, and `'` in document text inside `snippet` and `highlighted_title`,
-   * leaving `highlight_pre`, `highlight_post`, and `...` untouched. */
+   * leaving `highlight_pre`, `highlight_post`, and `...` untouched. On unless it is `false`. */
   highlight_escape_html?: boolean;
   /** The most characters of text in a snippet, from 24 to 4,096: 180 when left out. */
   snippet_chars?: number;

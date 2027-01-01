@@ -83,7 +83,7 @@ public class SearchOptions internal constructor() : MatchOptions() {
     public var highlight: Boolean = false
 
     /** HTML-escapes document text in [SearchHit.snippet] and [SearchHit.highlightedTitle]. */
-    public var highlightEscapeHtml: Boolean = false
+    public var highlightEscapeHtml: Boolean = true
 
     /** Adds [SearchHit.doc]. */
     public var includeDocs: Boolean = false
@@ -126,6 +126,6 @@ public class SearchOptions internal constructor() : MatchOptions() {
             listOfNotNull(
                 after?.let { "after" to it },
                 typedWordsFirst?.let { "typed_words_first" to it },
-                if (highlightEscapeHtml) "highlight_escape_html" to true else null,
+                if (highlightEscapeHtml) null else "highlight_escape_html" to false,
             )
 }

@@ -216,6 +216,10 @@ class TalonNativeIndexTest {
             assertEquals("<mark>Größe</mark> 😀", index.search("größe 😀") { highlight = true }.hits.single().highlightedTitle)
             index.upsert(mapOf("id" to 2, "name" to longArrayOf(4, 5), "more" to arrayOf<Any>("a", 'b')))
             assertEquals(listOf("a", "b"), index.getDoc(2)!!["more"])
+            index.upsert(mapOf("id" to 5, "name" to "salt & <b>"))
+            assertEquals("<mark>salt</mark> &amp; &lt;b&gt;", index.search("salt") { highlight = true }.hits.single().highlightedTitle)
+            val asText = index.search("salt") { highlight = true; highlightEscapeHtml = false }
+            assertEquals("<mark>salt</mark> & <b>", asText.hits.single().highlightedTitle)
             // Half of a sign, as when a text is cut in the wrong place.
             index.upsert(mapOf("id" to 3, "name" to "cut \ud83d"))
             assertEquals("cut ?", index.getDoc(3)!!["name"])

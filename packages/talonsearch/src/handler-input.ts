@@ -102,7 +102,7 @@ export const SWITCHES = {
   need_exact_total: false,
   enable_proximity_boost: true,
   highlight: false,
-  // Omit when off so ordinary searches keep the native binary fast path and stay compatible with older servers.
+  // As the engine has it: on. Left out, ordinary searches keep the native binary fast path.
   highlight_escape_html: undefined,
   explain: false,
   allow_typos: false,

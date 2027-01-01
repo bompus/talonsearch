@@ -6194,8 +6194,25 @@ mod tests {
         let expected_esc =
             "&lt;script&gt;<mark>alert</mark>(&quot;x&quot;)&lt;/script&gt; &amp; &#39;quoted&#39;";
 
-        // GET without highlight_escape_html keeps raw behavior.
+        // GET with highlight_escape_html=false gives the text as it is.
         let mut out = Vec::new();
+        let (status, _) = dispatch_http(
+            "GET",
+            "/indexes/docs/search",
+            "q=alert&highlight=true&highlight_escape_html=false",
+            &[],
+            plain,
+            &reg,
+            &mut out,
+            &mut None,
+        );
+        assert_eq!(status, "200 OK");
+        let parsed: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(parsed["hits"][0]["highlighted_title"], expected_raw);
+        assert_eq!(parsed["hits"][0]["snippet"], expected_raw);
+
+        // GET escapes document text and leaves <mark> untouched when nothing is said.
+        out.clear();
         let (status, _) = dispatch_http(
             "GET",
             "/indexes/docs/search",
@@ -6208,27 +6225,10 @@ mod tests {
         );
         assert_eq!(status, "200 OK");
         let parsed: Value = serde_json::from_slice(&out).unwrap();
-        assert_eq!(parsed["hits"][0]["highlighted_title"], expected_raw);
-        assert_eq!(parsed["hits"][0]["snippet"], expected_raw);
-
-        // GET with highlight_escape_html=true escapes document text and leaves <mark> untouched.
-        out.clear();
-        let (status, _) = dispatch_http(
-            "GET",
-            "/indexes/docs/search",
-            "q=alert&highlight=true&highlight_escape_html=true",
-            &[],
-            plain,
-            &reg,
-            &mut out,
-            &mut None,
-        );
-        assert_eq!(status, "200 OK");
-        let parsed: Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(parsed["hits"][0]["highlighted_title"], expected_esc);
         assert_eq!(parsed["hits"][0]["snippet"], expected_esc);
 
-        // POST with custom tags and highlight_escape_html=true leaves custom tags unescaped.
+        // POST with custom tags leaves custom tags unescaped.
         let expected_custom = r#"&lt;script&gt;<b class="m">alert</b>(&quot;x&quot;)&lt;/script&gt; &amp; &#39;quoted&#39;"#;
         for body in [
             serde_json::json!({
@@ -6236,13 +6236,11 @@ mod tests {
                 "highlight": true,
                 "highlight_pre": r#"<b class="m">"#,
                 "highlight_post": "</b>",
-                "highlight_escape_html": true,
             }),
             serde_json::json!({
                 "query": { "kind": "terms", "terms": ["alert"], "highlight": true },
                 "highlight_pre": r#"<b class="m">"#,
                 "highlight_post": "</b>",
-                "highlight_escape_html": true,
             }),
         ] {
             out.clear();
