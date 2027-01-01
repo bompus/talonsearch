@@ -66,7 +66,11 @@ struct Refusals {
 }
 
 impl Refusals {
+    /// Waits for a refusal once in all, as the directory around one that stays refused is refused too.
     fn step<T>(&mut self, step: impl Fn() -> io::Result<T>) -> io::Result<T> {
+        if self.spent {
+            return step();
+        }
         again_while_refused(step).inspect_err(|e| self.spent |= is_refused_for_now(e))
     }
 
@@ -529,6 +533,18 @@ mod tests {
         held.join().unwrap();
         assert!(!to.exists());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_refusal_that_lasts_is_waited_for_once() {
+        let mut refusals = Refusals::default();
+        let refused = || io::Result::<()>::Err(io::Error::from_raw_os_error(32));
+        let start = Instant::now();
+        for _ in 0..3 {
+            refusals.step(refused).unwrap_err();
+        }
+        assert!((REFUSED..REFUSED * 2).contains(&start.elapsed()), "{:?}", start.elapsed());
     }
 
     #[cfg(windows)]
