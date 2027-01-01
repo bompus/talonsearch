@@ -2903,9 +2903,10 @@ impl EngineCore {
         snap: &EngineSnapshot,
         hits: &mut [SearchHit],
         req: &SearchRequest,
+        clock: &crate::clock::Clock,
         allow_first: bool,
     ) -> std::io::Result<()> {
-        Self::hydrate_private_with_groups_in(snap, hits, None, req, allow_first)
+        Self::hydrate_private_with_groups_in(snap, hits, None, req, clock, allow_first)
     }
 
     fn hydrate_private_with_groups_in(
@@ -2913,6 +2914,7 @@ impl EngineCore {
         hits: &mut [SearchHit],
         mut groups: Option<&mut [HitGroup]>,
         req: &SearchRequest,
+        clock: &crate::clock::Clock,
         allow_first: bool,
     ) -> std::io::Result<()> {
         struct HydrateSlot {
@@ -2923,8 +2925,7 @@ impl EngineCore {
         if hits.is_empty() || !req.include_docs {
             return Ok(());
         }
-        let clock = req.clock();
-        let ticks = crate::clock::Ticks::new(&clock);
+        let ticks = crate::clock::Ticks::new(clock);
         let mut order: Vec<HydrateSlot> = Vec::with_capacity(hits.len());
         let find_place = |id: u64| {
             if snap.l0.get_doc(id).is_some() {
@@ -3293,7 +3294,7 @@ impl EngineCore {
     pub fn search(&self, req: &SearchRequest) -> std::io::Result<SearchResponse> {
         self.schema.check_customer_filter(&req.filter)?;
         whole(|| {
-            if let Some(found) = self.search_private(req, execute_search_multi)? {
+            if let Some(found) = self.search_private(req, false)? {
                 return Ok(found);
             }
             self.maybe_refresh_reader()?;
@@ -3306,27 +3307,22 @@ impl EngineCore {
         })
     }
 
-    /// The answer of the private index, when `req` asks for that and there is one.
-    #[expect(clippy::type_complexity, reason = "the two searches that it takes have this type")]
+    /// The answer of the private index, when `req` asks for that and there is one. The time of the search
+    /// starts before that is looked up, as it can be opened again.
     fn search_private(
         &self,
         req: &SearchRequest,
-        execute: fn(
-            &[Arc<MmapSegment>],
-            &[SegmentTombstones],
-            &L0Memtable,
-            &IndexSchema,
-            &SearchRequest,
-            bool,
-        ) -> std::io::Result<SearchResponse>,
+        unclamped: bool,
     ) -> std::io::Result<Option<SearchResponse>> {
         if !req.include_private {
             return Ok(None);
         }
+        let clock = req.clock();
+        crate::clock::Ticks::new(&clock).look();
         let Some(engine) = self.private_engine()? else { return Ok(None) };
         let (private, primary) = if req.include_docs {
             // Of one finished write, so that hits, scores and documents agree.
-            self.pin_private_pair(&engine, &req.clock())?
+            self.pin_private_pair(&engine, &clock)?
         } else {
             engine.maybe_refresh_reader()?;
             let private = engine.snap.load_full();
@@ -3335,32 +3331,41 @@ impl EngineCore {
         let keys = self.mapper.has_string_ids();
         let run = |req: &SearchRequest| {
             let EngineSnapshot { segments, tombstones, l0, .. } = &*private;
-            let found = execute(segments, tombstones, l0, &engine.schema, req, keys);
+            let schema = &engine.schema;
+            let found = query::execute_in_time(
+                segments, tombstones, l0, schema, req, keys, unclamped, &clock,
+            );
             self.crash_point("before private hydration", None);
             found
         };
-        Self::run_private(&primary, req, run).map(Some)
+        Self::run_private(&primary, req, &clock, run).map(Some)
     }
 
-    /// Runs `req` on a private view, and takes the documents of its hits from `primary`.
+    /// Runs `req` on a private view with `run`, and takes the documents of its hits from `primary`, all in the
+    /// time of `clock`, which `run` uses too.
     fn run_private(
         primary: &EngineSnapshot,
         req: &SearchRequest,
+        clock: &crate::clock::Clock,
         run: impl FnOnce(&SearchRequest) -> std::io::Result<SearchResponse>,
     ) -> std::io::Result<SearchResponse> {
-        if !req.include_docs {
+        let allow_first = clock.used_bytes() == 0;
+        let mut found = if req.include_docs {
+            run(&SearchRequest { include_docs: false, ..req.clone() })?
+        } else {
             // As it is: a filter can hold many thousand customers, which would be copied for each search.
-            return run(req).map(|found| SearchResponse { include_private: true, ..found });
-        }
-        let allow_first = req.clock().used_bytes() == 0;
-        let mut found = run(&SearchRequest { include_docs: false, ..req.clone() })?;
+            run(req)?
+        };
         Self::hydrate_private_with_groups_in(
             primary,
             &mut found.hits,
             found.groups.as_deref_mut().map(Vec::as_mut_slice),
             req,
+            clock,
             allow_first,
         )?;
+        // A search that finds nothing can come here without a look.
+        crate::clock::Ticks::new(clock).look();
         found.include_private = true;
         Ok(found)
     }
@@ -3382,11 +3387,14 @@ impl EngineCore {
                     None
                 };
                 if let Some((private, schema)) = private {
+                    let clock = req.clock();
                     let run = |req: &SearchRequest| {
                         let EngineSnapshot { segments, tombstones, l0, .. } = &**private;
-                        execute_search_multi(segments, tombstones, l0, schema, req, keys)
+                        query::execute_in_time(
+                            segments, tombstones, l0, schema, req, keys, false, &clock,
+                        )
                     };
-                    return Self::run_private(&s, req, run);
+                    return Self::run_private(&s, req, &clock, run);
                 }
                 let mut resp = execute_search_multi(
                     &s.segments,
@@ -3406,9 +3414,7 @@ impl EngineCore {
     pub fn search_unclamped(&self, req: &SearchRequest) -> std::io::Result<SearchResponse> {
         self.schema.check_customer_filter(&req.filter)?;
         whole(|| {
-            if let Some(found) =
-                self.search_private(req, crate::query::execute_search_multi_unclamped)?
-            {
+            if let Some(found) = self.search_private(req, true)? {
                 return Ok(found);
             }
             self.maybe_refresh_reader()?;
@@ -7857,7 +7863,14 @@ mod tests {
             doc: None,
             explanation: None,
         }];
-        EngineCore::hydrate_private_hits_in(&snap, &mut stale_hits, &req_shop1, true).unwrap();
+        EngineCore::hydrate_private_hits_in(
+            &snap,
+            &mut stale_hits,
+            &req_shop1,
+            &req_shop1.clock(),
+            true,
+        )
+        .unwrap();
         assert!(
             stale_hits[0].doc.is_none(),
             "primary doc belonging to shop 2 must never be hydrated into shop 1's hit"
@@ -7865,7 +7878,7 @@ mod tests {
 
         // A search without documents gets the request as it is, and not a copy of its long lists.
         let hits_only = SearchRequest { include_docs: false, ..req_shop1.clone() };
-        let found = EngineCore::run_private(&snap, &hits_only, |req| {
+        let found = EngineCore::run_private(&snap, &hits_only, &hits_only.clock(), |req| {
             assert!(std::ptr::eq(req, &raw const hits_only));
             Ok(SearchResponse::default())
         });

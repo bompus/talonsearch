@@ -820,9 +820,24 @@ pub fn execute_search_multi(
     req: &SearchRequest,
     keys: bool,
 ) -> io::Result<SearchResponse> {
-    let clock = req.clock();
-    let part = [Part::new(None, segments, tombstones, l0, &clock)];
-    whole(|| execute_spelled(&part, schema, req, keys, false))
+    execute_in_time(segments, tombstones, l0, schema, req, keys, false, &req.clock())
+}
+
+/// As [`execute_search_multi`] or [`execute_search_multi_unclamped`], in the time of `clock` and not in one of
+/// its own.
+#[expect(clippy::too_many_arguments, reason = "those of the two searches, and two more")]
+pub(crate) fn execute_in_time(
+    segments: &[Arc<MmapSegment>],
+    tombstones: &[SegmentTombstones],
+    l0: &L0Memtable,
+    schema: &IndexSchema,
+    req: &SearchRequest,
+    keys: bool,
+    unclamped: bool,
+    clock: &Clock,
+) -> io::Result<SearchResponse> {
+    let part = [Part::new(None, segments, tombstones, l0, clock)];
+    whole(|| execute_spelled(&part, schema, req, keys, unclamped))
 }
 
 /// Rewrites any positive `QueryKind::Prefix { prefer_exact: true }` whose prefix matches zero
@@ -995,9 +1010,7 @@ pub fn execute_search_multi_unclamped(
     req: &SearchRequest,
     keys: bool,
 ) -> io::Result<SearchResponse> {
-    let clock = req.clock();
-    let part = [Part::new(None, segments, tombstones, l0, &clock)];
-    whole(|| execute_spelled(&part, schema, req, keys, true))
+    execute_in_time(segments, tombstones, l0, schema, req, keys, true, &req.clock())
 }
 
 /// Ranks matching documents for scored `search_ids` without allocating `SearchHit`s or running

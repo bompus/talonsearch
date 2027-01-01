@@ -216,7 +216,13 @@ impl HitPages {
             )?
             .hits;
             if req.include_docs {
-                EngineCore::hydrate_private_hits_in(primary, &mut found, &req, allow_first)?;
+                EngineCore::hydrate_private_hits_in(
+                    primary,
+                    &mut found,
+                    &req,
+                    &clock,
+                    allow_first,
+                )?;
             }
             found
         } else {
@@ -320,6 +326,7 @@ impl HitPages {
                             primary,
                             &mut h,
                             &pages.req,
+                            &clock,
                             allow_first,
                         )?;
                     }
@@ -391,7 +398,13 @@ impl HitPages {
                 };
                 let mut h = read_hits(part, &eff_schema, &inner, false, &page, words)?;
                 if self.req.include_docs {
-                    EngineCore::hydrate_private_hits_in(primary, &mut h, &self.req, allow_first)?;
+                    EngineCore::hydrate_private_hits_in(
+                        primary,
+                        &mut h,
+                        &self.req,
+                        &clock,
+                        allow_first,
+                    )?;
                 }
                 h
             } else {

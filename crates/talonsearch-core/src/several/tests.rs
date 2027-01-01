@@ -1275,7 +1275,8 @@ fn private_hits_and_their_documents_come_from_one_write() {
     assert_eq!(titles(&newer).unwrap(), ["After"]);
 }
 
-/// A reader that has to open the companion of its first index again spends the time of the search on it.
+/// A reader that has to open the companion of its first index again spends the time of the search on it, also
+/// when it finds nothing there.
 #[cfg(unix)]
 #[test]
 fn the_time_of_a_private_search_includes_opening_a_companion_again() {
@@ -1284,23 +1285,42 @@ fn the_time_of_a_private_search_includes_opening_a_companion_again() {
     let schema: IndexSchema =
         serde_json::from_value(json!({ "fields": { "title": "title", "notes": "private" } }))
             .unwrap();
-    let writer = dir.create("a", &schema);
-    let docs =
-        writer.mapper().docs_from_value(json!([{ "id": 1, "title": "Mug", "notes": "old" }]));
-    writer.upsert_batch_live(docs.unwrap()).unwrap();
-    let reader = TalonEngine::open_read_only_live(&writer.root_dir).unwrap();
-    let several = SeveralIndexes::new(vec![("a", &reader)]).unwrap();
-    let mut req = parse_query("old", 10);
-    req.include_private = true;
-    req.include_docs = true;
-    req.search_timeout_ms = Some(20);
-    std::fs::remove_file(writer.root_dir.join("private").join("state.shm")).unwrap();
-    let opening = reader.write_lock.lock();
-    let error = std::thread::scope(|threads| {
-        let search = threads.spawn(|| several.search(&req));
-        std::thread::sleep(Duration::from_millis(200));
-        drop(opening);
-        search.join().unwrap().unwrap_err()
-    });
-    assert!(crate::is_search_timeout(&error), "{error}");
+    let all = json!([{ "id": 1, "title": "Mug", "notes": "old" }]);
+    for (name, docs, include_docs) in [
+        ("a", all.clone(), true),
+        ("b", all, false),
+        ("c", json!([]), true),
+        ("d", json!([]), false),
+    ] {
+        let writer = dir.create(name, &schema);
+        let docs = writer.mapper().docs_from_value(docs).unwrap();
+        writer.upsert_batch_live(docs).unwrap();
+        let reader = TalonEngine::open_read_only_live(&writer.root_dir).unwrap();
+        let several = SeveralIndexes::new(vec![("a", &reader)]).unwrap();
+        let mut req = parse_query("old", 10);
+        req.include_private = true;
+        req.include_docs = include_docs;
+        req.search_timeout_ms = Some(20);
+        let alone: [&(dyn Fn() -> std::io::Result<crate::SearchResponse> + Sync); 2] =
+            [&|| reader.search(&req), &|| reader.search_unclamped(&req)];
+        let together: &(dyn Fn() -> std::io::Result<crate::SearchResponse> + Sync) =
+            &|| several.search(&req);
+        let companion = writer.root_dir.join("private");
+        // Several indexes count that time only when they read documents.
+        for search in alone.into_iter().chain(include_docs.then_some(together)) {
+            // Another file in its place makes the reader open the companion again.
+            let (shm, copy) = (companion.join("state.shm"), companion.join("copy"));
+            std::fs::copy(&shm, &copy).unwrap();
+            std::fs::rename(&copy, &shm).unwrap();
+            let opening = reader.write_lock.lock();
+            let answer = std::thread::scope(|threads| {
+                let search = threads.spawn(search);
+                std::thread::sleep(Duration::from_millis(200));
+                drop(opening);
+                search.join().unwrap()
+            });
+            let error = answer.map(|found| found.hits.len()).expect_err(name);
+            assert!(crate::is_search_timeout(&error), "{name}: {error}");
+        }
+    }
 }
