@@ -190,12 +190,15 @@ use std::fs::{self, File};
 use std::io::{Cursor, ErrorKind, Write};
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, Weak};
 
 /// So many documents never go into memory at once, not even from several writers together: a table there
 /// has room for 2^24.
 pub const HUGE_BATCH_DOCS: usize = 1 << 18;
+
+/// Creation order of every engine, for locking several engines' `write_lock`s in one fixed order.
+static NEXT_ENGINE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Default worker thread count derived from host parallelism (never hardcoded to 4).
 pub fn default_threads() -> usize {
@@ -692,6 +695,8 @@ pub struct EngineCore {
     sync: Mutex<Option<ingest::SyncState>>,
     snap: ArcSwap<EngineSnapshot>,
     write_lock: Mutex<()>,
+    /// This engine's creation sequence, unique in the process (see `NEXT_ENGINE_SEQ`).
+    seq: u64,
     _writer_flock: Option<File>,
     shm_writer: Option<ShmWriter>,
     shm_reader: Option<ShmReader>,
@@ -1019,6 +1024,7 @@ impl TalonEngine {
             schema,
             snap: ArcSwap::from_pointee(snapshot),
             write_lock: Mutex::new(()),
+            seq: NEXT_ENGINE_SEQ.fetch_add(1, Ordering::Relaxed),
             _writer_flock: None,
             shm_writer: None,
             shm_reader: None,
@@ -1318,6 +1324,7 @@ impl TalonEngine {
             schema,
             snap: ArcSwap::from_pointee(snapshot),
             write_lock: Mutex::new(()),
+            seq: NEXT_ENGINE_SEQ.fetch_add(1, Ordering::Relaxed),
             _writer_flock: writer_flock,
             shm_writer,
             shm_reader,

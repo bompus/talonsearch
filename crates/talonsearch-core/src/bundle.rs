@@ -774,6 +774,7 @@ impl TalonEngine {
             schema: toc.schema,
             snap: ArcSwap::from_pointee(snapshot),
             write_lock: Mutex::new(()),
+            seq: crate::NEXT_ENGINE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             _writer_flock: None,
             shm_writer: None,
             shm_reader: None,

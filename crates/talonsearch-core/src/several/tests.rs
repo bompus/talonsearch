@@ -510,7 +510,7 @@ fn several_indexes_answer_as_one_with_their_segments() {
         several[3].upsert_batch_live(live).unwrap();
 
         let all = SeveralIndexes::new(NAMES.into_iter().zip(&several).collect()).unwrap();
-        let (now, _) = all.now(false).unwrap();
+        let (now, _, _) = all.now(false).unwrap();
         let segments: Vec<_> = now.iter().flat_map(|s| &s.segments).cloned().collect();
         let tombstones: Vec<_> = now.iter().flat_map(|s| &s.tombstones).cloned().collect();
         let l0: &L0Memtable = &now[3].l0;
@@ -776,6 +776,72 @@ fn pages_over_several_indexes_have_each_text_id_once() {
         seen.sort_unstable();
         seen.dedup();
         assert_eq!(seen.len(), 60, "{sort}");
+    }
+}
+
+/// A document moved from one index to another while a multi-index search captures its snapshots
+/// is found exactly once: capture holds every index's write lock, so the move's delete from the
+/// first index cannot land between the snapshots. Holding the second index's write lock pauses
+/// capture after the first index is locked (engines lock in creation order, not list order).
+#[test]
+fn a_move_during_capture_is_found_once_in_either_list_order() {
+    for reversed in [false, true] {
+        let dir = TempDir::of("several", "move_during_capture", false);
+        let schema = IndexSchema::default();
+        let (a, b) = (dir.create("a", &schema), dir.create("b", &schema));
+        let doc = |id: u64, title: &str| DocInput {
+            id,
+            title: title.to_owned(),
+            body: "common filler words here".to_owned(),
+            ..DocInput::default()
+        };
+        let moving = doc(7, "quixotic lantern");
+        a.upsert_batch_live(vec![moving.clone(), doc(1, "common one"), doc(2, "common two")])
+            .unwrap();
+        b.upsert_batch_live(vec![doc(10, "common ten"), doc(11, "common eleven")]).unwrap();
+        let several = if reversed {
+            SeveralIndexes::new(vec![("b", &b), ("a", &a)]).unwrap()
+        } else {
+            SeveralIndexes::new(vec![("a", &a), ("b", &b)]).unwrap()
+        };
+        let req = parse_query("quixotic", 10);
+        let baseline = several.search(&req).unwrap();
+        assert_eq!(baseline.total_hits, 1);
+        assert_eq!(baseline.hits[0].index.as_deref(), Some("a"));
+
+        let mut captured = false;
+        let found = std::thread::scope(|threads| {
+            // Pause capture mid-way: it holds `a`'s write lock and waits for `b`'s.
+            let held_b = b.write_lock.lock();
+            let searching = threads.spawn(|| several.search(&req));
+            for _ in 0..5000 {
+                if a.write_lock.try_lock().is_none() {
+                    captured = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let (about_to_move, ready) = std::sync::mpsc::channel();
+            let (a, b, moving) = (&a, &b, &moving);
+            threads.spawn(move || {
+                about_to_move.send(()).unwrap();
+                a.delete_live(7).unwrap();
+                b.upsert_batch_live(vec![moving.clone()]).unwrap();
+            });
+            ready.recv().unwrap();
+            drop(held_b);
+            searching.join().unwrap()
+        });
+        assert!(captured, "capture never held a's write lock; snapshots are not taken atomically");
+        let found = found.unwrap();
+        assert_eq!(found.total_hits, 1, "{found:?}");
+        assert_eq!(found.hits.len(), 1, "{found:?}");
+        assert_eq!(found.hits[0].id, 7);
+        assert_eq!(found.hits[0].index.as_deref(), Some("a"), "{found:?}");
+        assert_eq!(found.hits[0].score.to_bits(), baseline.hits[0].score.to_bits());
+        let settled = several.search(&req).unwrap();
+        assert_eq!(settled.total_hits, 1);
+        assert_eq!(settled.hits[0].index.as_deref(), Some("b"));
     }
 }
 
