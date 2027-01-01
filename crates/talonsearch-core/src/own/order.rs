@@ -17,7 +17,7 @@ use super::FieldKind;
 use crate::analyzer::lowercase;
 use crate::clock::{Clock, Ticks};
 use crate::column::BLOCK;
-use crate::segment::MmapSegment;
+use crate::segment::{ExtIdDecoder, MmapSegment};
 use roaring::RoaringBitmap;
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -476,6 +476,15 @@ impl<'a> SegmentOrder<'a> {
         }
     }
 
+    /// `tie` with the ID read through a bulk decoder, for loops over many documents.
+    #[inline]
+    fn tie_decoded(&self, ids: &ExtIdDecoder<'_>, doc: u32) -> u64 {
+        match self.order.by_id() {
+            None => u64::from(doc),
+            Some(_) => self.order.tie(ids.external_id(doc), 0),
+        }
+    }
+
     /// The entry of a document whose keys up to `known` are given.
     fn entry(&self, doc: u32, known: &[f64]) -> Entry {
         let mut keys = [0.0; super::MAX_SORTS];
@@ -557,8 +566,9 @@ impl<'a> SegmentOrder<'a> {
             }
         }
         let mut first = FirstTies::new(count);
+        let ids = self.seg.ext_id_decoder();
         for docs in self.ticks.pieces(docs) {
-            docs.filter(is_after).for_each(|doc| first.offer(self.tie(doc), doc));
+            docs.filter(is_after).for_each(|doc| first.offer(self.tie_decoded(&ids, doc), doc));
         }
         first.docs()
     }
@@ -643,8 +653,9 @@ impl<'a> SegmentOrder<'a> {
         // Few enough for one look before them.
         self.ticks.tick_list(len as u32);
         let mut first = FirstTies::new(count);
+        let ids = self.seg.ext_id_decoder();
         found.each_in(set, |doc| {
-            let tie = self.tie(doc);
+            let tie = self.tie_decoded(&ids, doc);
             if after.is_none_or(|after| after.is_before_tie(tie)) {
                 first.offer(tie, doc);
             }

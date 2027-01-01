@@ -360,6 +360,49 @@ fn read_packed_bits(raw: &[u8], bit: usize, width: u32) -> u64 {
     }
     (u64::from_le_bytes(buf) >> (bit & 7)) & ((1u64 << width) - 1)
 }
+
+/// External IDs of one segment, for reading many of them. A packed segment (`DOCID_MODE_PACKED`)
+/// is decoded from a single verified slice of its offset stream, so each ID costs one unaligned
+/// load, a shift and a mask instead of a checked 8-byte read per ID. Other modes fall back to
+/// [`MmapSegment::external_id`]. The slice is verified as one range (like `validate_docids_perm`
+/// reads its permutation), so a damaged byte in the stream ends the request at construction.
+pub(crate) struct ExtIdDecoder<'a> {
+    seg: &'a StoredSegment,
+    /// The packed offset stream, its width and its mask; `None` outside packed mode.
+    packed: Option<(&'a [u8], u32, u64)>,
+}
+
+impl<'a> ExtIdDecoder<'a> {
+    pub(crate) fn new(seg: &'a StoredSegment) -> Self {
+        let packed = (seg.docids_mode == DOCID_MODE_PACKED).then(|| {
+            let width = seg.docids_bits;
+            let stream = seg
+                .docids
+                .slice(DOCID_FILE_HDR, packed_ids_len(seg.meta.doc_count as usize, width));
+            let mask = if width == 0 { 0 } else { (1u64 << width) - 1 };
+            (stream, width, mask)
+        });
+        Self { seg, packed }
+    }
+
+    #[inline]
+    pub(crate) fn external_id(&self, internal_doc: u32) -> u64 {
+        match self.packed {
+            None => self.seg.external_id(internal_doc),
+            Some((_, 0, _)) => self.seg.min_ext_id,
+            Some((stream, width, mask)) => {
+                let bit = internal_doc as usize * width as usize;
+                let window = stream
+                    .get(bit >> 3..)
+                    .and_then(|s| s.first_chunk::<8>())
+                    .copied()
+                    .unwrap_or([0; 8]);
+                self.seg.min_ext_id + ((u64::from_le_bytes(window) >> (bit & 7)) & mask)
+            }
+        }
+    }
+}
+
 const DOCSTORE_IDX_V2_MAGIC: u32 = 0x5444_5832; // "TDX2"
 const DOCSTORE_IDX_V2_U64_MAGIC: u32 = 0x5444_5833; // "TDX3"
 const FILTER_CACHE_CAP: usize = 256;
@@ -4809,6 +4852,12 @@ impl StoredSegment {
         }
     }
 
+    /// External IDs decoded from one verified slice of the packed stream.
+    #[inline]
+    pub(crate) fn ext_id_decoder(&self) -> ExtIdDecoder<'_> {
+        ExtIdDecoder::new(self)
+    }
+
     /// Finds many IDs at once. `ids` ascend, each with a number of the caller's; `found` gets that
     /// number and the document. Reads this segment's IDs in order when that takes fewer steps than
     /// a search for each.
@@ -5280,6 +5329,34 @@ mod tests {
         assert_eq!(ranked, sorted);
         ranked.dedup();
         assert_eq!(ranked.len(), sorted.len());
+    }
+
+    #[test]
+    fn ext_id_decoder_matches_external_id_in_packed_mode() {
+        use super::MmapSegment;
+        // Sparse, shuffled ids: neither consecutive nor monotonic, so the segment packs its IDs.
+        let ids: Vec<u64> = (0..300u64).map(|i| 5000 + (i * 7919) % 100_003).collect();
+        let docs: Vec<DocInput> = ids
+            .iter()
+            .map(|&id| DocInput { id, title: "mug".into(), ..DocInput::default() })
+            .collect();
+        let dir =
+            std::env::temp_dir().join(format!("talon-ext-decoder-test-{}", std::process::id()));
+        let seg_dir = dir.join("seg_1");
+        std::fs::create_dir_all(&dir).unwrap();
+        let result = std::panic::catch_unwind(|| {
+            build_segment_from_docs(&docs, &seg_dir, &IndexSchema::default(), 1).unwrap();
+            let segment = MmapSegment::open(&seg_dir).unwrap();
+            assert_eq!(segment.docids_mode, super::DOCID_MODE_PACKED);
+            let decoded = segment.ext_id_decoder();
+            for internal in 0..segment.meta.doc_count {
+                assert_eq!(decoded.external_id(internal), segment.external_id(internal));
+            }
+            // A doc past the end reads the zero padding instead of panicking.
+            let _ = decoded.external_id(segment.meta.doc_count);
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        result.unwrap();
     }
 
     #[test]

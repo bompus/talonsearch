@@ -1221,6 +1221,7 @@ pub(super) fn top_k_by_ext_id<I: Iterator<Item = u32>>(
     if limit == 0 {
         return Vec::new();
     }
+    let ids = seg.ext_id_decoder();
     if ascending {
         // Max-heap holding the `limit` smallest `(ext_id, internal_doc)` pairs.
         let mut heap: BinaryHeap<(u64, u32)> =
@@ -1228,7 +1229,7 @@ pub(super) fn top_k_by_ext_id<I: Iterator<Item = u32>>(
         for docs in pieces {
             ticks.tick(PIECE_STEPS);
             for d in docs {
-                let ext = seg.external_id(d);
+                let ext = ids.external_id(d);
                 if heap.len() < limit {
                     heap.push((ext, d));
                 } else if let Some(&(worst_ext, _)) = heap.peek() {
@@ -1249,7 +1250,7 @@ pub(super) fn top_k_by_ext_id<I: Iterator<Item = u32>>(
         for docs in pieces {
             ticks.tick(PIECE_STEPS);
             for d in docs {
-                let ext = seg.external_id(d);
+                let ext = ids.external_id(d);
                 if heap.len() < limit {
                     heap.push(std::cmp::Reverse((ext, d)));
                 } else if let Some(&std::cmp::Reverse((worst_ext, _))) = heap.peek() {
