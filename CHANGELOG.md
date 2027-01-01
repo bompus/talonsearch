@@ -36,6 +36,7 @@ What changed for users between releases of TalonSearch.
 
 ### Fixed
 
+- A backup that starts while a program opens the index again after a power loss now waits for the saved writes which that program finds. It could leave them out before.
 - A program that has an index open only to read it now gives an error when it cannot understand a newer `manifest.json`. It went on with the documents of before, and said nothing.
 - When a failed disk sync left the record that an index holds everything its source has, a later write from elsewhere now erases that record.
 - A backup, an export, or a program that opens an index only to read it now fails and says so when it cannot read the lock of the index, and that decides whether the newest documents are saved. It could leave them out before.

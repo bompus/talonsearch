@@ -116,10 +116,11 @@ fn freeze_with(root: &Path, to: &Path, refusals: &mut Refusals) -> io::Result<Fr
         // The error names the command that builds it again.
         TalonEngine::open_read_only_live(root)?;
     }
+    let mut ahead = None;
     until_it_holds_still(refusals, |refusals| {
         // Windows can still be deleting the last try.
         refusals.step(|| create_private_dir(to))?;
-        let frozen = try_freeze(root, to, refusals);
+        let frozen = try_freeze(root, to, refusals, &mut ahead);
         if let Ok(Some(_)) = frozen {
             return frozen;
         }
@@ -157,8 +158,14 @@ fn read_manifest(root: &Path) -> io::Result<(SystemTime, u64, Vec<u8>)> {
     Ok((m.modified()?, inode, bytes))
 }
 
-/// `None` when the writer replaced the segments or the log meanwhile.
-fn try_freeze(root: &Path, to: &Path, refusals: &mut Refusals) -> io::Result<Option<Frozen>> {
+/// `None` when the writer replaced the segments or the log meanwhile. `ahead` is what was published when the
+/// log was first seen to go on after that.
+fn try_freeze(
+    root: &Path,
+    to: &Path,
+    refusals: &mut Refusals,
+    ahead: &mut Option<(u64, u64)>,
+) -> io::Result<Option<Frozen>> {
     // Kept open, so that no other file can get its number.
     let _manifest = crate::own_file::open_read_regular(&root.join("manifest.json"))?;
     crate::own_file::check_regular_if_present(&root.join("state.shm"))?;
@@ -167,6 +174,27 @@ fn try_freeze(root: &Path, to: &Path, refusals: &mut Refusals) -> io::Result<Opt
     let raw_manifest = &read.2;
     let manifest = EngineManifest::read(root, raw_manifest)?;
     let before = published(root)?;
+    // The rules of a live reader (`load_reader_snapshot`). Bytes past the published length can belong
+    // to a write that is about to fail. The whole log is right when no writer is left, or when the
+    // writer stands between a new manifest and publishing it, as long as neither changes meanwhile.
+    // This comes before the copies, which can be large, and which each further try makes again.
+    let length = match before {
+        Some((generation, length)) if generation == manifest.generation => {
+            let goes_on = EngineCore::log_goes_on(root, length)?;
+            if goes_on && !EngineCore::has_writer(root)? {
+                None
+            } else {
+                // A writer that has just opened the index after a power loss publishes the saved writes that
+                // it finds. So what follows is left out only once this writer has published something.
+                if goes_on && *ahead.get_or_insert((generation, length)) == (generation, length) {
+                    return Ok(None);
+                }
+                Some(length)
+            }
+        }
+        None if EngineCore::has_writer(root)? => return Ok(None),
+        _ => None,
+    };
     fs::write(to.join("manifest.json"), raw_manifest)?;
     let mut files = vec![PathBuf::from("manifest.json"), PathBuf::from("l0.wal")];
     let schema_path = root.join("schema.json");
@@ -207,16 +235,6 @@ fn try_freeze(root: &Path, to: &Path, refusals: &mut Refusals) -> io::Result<Opt
     }
     files.sort_unstable();
 
-    // The rules of a live reader (`load_reader_snapshot`). Bytes past the published length can belong
-    // to a write that is about to fail. The whole log is right when no writer is left, or when the
-    // writer stands between a new manifest and publishing it, as long as neither changes meanwhile.
-    let length = match before {
-        Some((generation, length)) if generation == manifest.generation => {
-            (!EngineCore::has_more_than(root, length)?).then_some(length)
-        }
-        None if EngineCore::has_writer(root)? => return Ok(None),
-        _ => None,
-    };
     let mut log = Vec::new();
     match crate::own_file::open_read_regular(&root.join("l0.wal")) {
         Ok(f) => f.take(length.unwrap_or(u64::MAX)).read_to_end(&mut log).map(|_| ())?,
@@ -225,6 +243,11 @@ fn try_freeze(root: &Path, to: &Path, refusals: &mut Refusals) -> io::Result<Opt
     }
     // The file too: an index that was put in place of this one can have the same generation.
     if read_manifest(root)? != read || length.is_none() && published(root)? != before {
+        return Ok(None);
+    }
+    // A writer that came meanwhile can have begun a write, and not have published anything new.
+    let left = length.is_none() && before.is_none_or(|b| b.0 == manifest.generation);
+    if left && EngineCore::has_writer(root)? {
         return Ok(None);
     }
     let whole = whole_writes(&log);
@@ -459,6 +482,40 @@ mod tests {
         io::Write::write_all(&mut log, b"not yet published").unwrap();
         assert!(reader.get_doc(3).unwrap().is_some());
         drop((reader, eng, log));
+        fs::remove_dir(&lock).unwrap();
+        fs::rename(&aside, &lock).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A writer opens an index after a power loss, and publishes the writes that it finds a little later.
+    #[test]
+    fn a_copy_waits_for_the_writes_that_a_new_writer_finds() {
+        let dir = std::env::temp_dir().join(format!("talon_freeze_found_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let (root, to) = (dir.join("index"), dir.join("copy"));
+        let eng = TalonEngine::create_empty(&root, IndexSchema::default()).unwrap();
+        eng.upsert_batch_live(vec![doc(1, 1)]).unwrap();
+        let (generation, length) = eng.version();
+        eng.upsert_batch_live(vec![doc(2, 1)]).unwrap();
+        let whole = eng.version().1;
+        drop(eng);
+        let publish = |length| {
+            drop(ShmWriter::open_or_create(&root.join("state.shm"), generation, length).unwrap());
+        };
+        publish(length);
+        let writing = lock_out_writers(&root).unwrap();
+        // It never publishes them, and the copy says that it is not whole.
+        assert!(freeze(&root, &to).is_err());
+        assert!(!to.exists());
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                std::thread::sleep(Duration::from_millis(200));
+                publish(whole);
+            });
+            assert_eq!(freeze(&root, &to).unwrap().documents, 2);
+        });
+        drop(writing);
         fs::remove_dir_all(&dir).unwrap();
     }
 

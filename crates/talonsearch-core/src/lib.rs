@@ -1800,12 +1800,16 @@ impl EngineCore {
     /// Whether the WAL goes on past the published `offset` with no writer that could still take
     /// those bytes back. A power loss can undo the last published offsets, but not synced writes.
     fn has_more_than(root_dir: &Path, offset: u64) -> std::io::Result<bool> {
-        let longer = match fs::metadata(root_dir.join("l0.wal")) {
-            Ok(m) => m.len() > offset,
-            Err(e) if e.kind() == ErrorKind::NotFound => false,
-            Err(e) => return Err(e),
-        };
-        Ok(longer && !Self::has_writer(root_dir)?)
+        Ok(Self::log_goes_on(root_dir, offset)? && !Self::has_writer(root_dir)?)
+    }
+
+    /// Whether the log is longer than `offset`.
+    fn log_goes_on(root_dir: &Path, offset: u64) -> std::io::Result<bool> {
+        match fs::metadata(root_dir.join("l0.wal")) {
+            Ok(m) => Ok(m.len() > offset),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
     }
 
     /// Fails when that cannot be told.
