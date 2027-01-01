@@ -3069,15 +3069,12 @@ impl EngineCore {
     /// the snapshots this handle retains no longer correspond to the paths they would
     /// validate against, exactly the freeze `is_replaced`/`is_still` checks refresh uses.
     fn pair_detached(&self, priv_eng: &Arc<TalonEngine>) -> bool {
-        let primary_detached = self
-            .shm_reader
-            .as_ref()
-            .is_some_and(|s| s.is_replaced() || !s.is_still(&self.root_dir.join("state.shm")));
-        let priv_detached = priv_eng
-            .shm_reader
-            .as_ref()
-            .is_some_and(|s| s.is_replaced() || !s.is_still(&priv_eng.root_dir.join("state.shm")));
-        primary_detached || priv_detached
+        self.is_detached() || priv_eng.is_detached()
+    }
+
+    fn is_detached(&self) -> bool {
+        (self.shm_reader.as_ref())
+            .is_some_and(|s| s.is_replaced() || !s.is_still(&self.root_dir.join("state.shm")))
     }
 
     /// A replacement directory has its own versions. Check the original mappings instead.
@@ -3087,7 +3084,7 @@ impl EngineCore {
         priv_eng: &TalonEngine,
     ) -> Option<(Arc<EngineSnapshot>, Arc<EngineSnapshot>)> {
         let shm = self.shm_reader.as_ref()?;
-        if !shm.is_replaced() && shm.is_still(&self.root_dir.join("state.shm")) {
+        if !self.is_detached() {
             return None;
         }
         let (private, primary) = self.pinned_private_pair.lock().clone()?;
@@ -3133,7 +3130,7 @@ impl EngineCore {
     /// the capture (`pair_identity`, rechecked before caching). A few immediate attempts absorb a write completing
     /// mid-capture; the request clock is checked between attempts, so an expired deadline
     /// returns the usual timeout error. If no attempt verifies, an attached index fails
-    /// closed. A previous search may predate a completed ownership change. Only a reader
+    /// closed, with `ResourceBusy` unless another try cannot help. A previous search may predate a completed ownership change. Only a reader
     /// detached from its primary directory may reuse an unchanged pair.
     /// The stamp and both `state.shm` files are on disk, so this holds for cross-process
     /// live readers, not just in-process handles. A search of several indexes pins one pair
@@ -3144,23 +3141,30 @@ impl EngineCore {
         clock: &crate::clock::Clock,
     ) -> std::io::Result<(Arc<EngineSnapshot>, Arc<EngineSnapshot>)> {
         let ticks = crate::clock::Ticks::new(clock);
-        let fail_closed = || {
-            std::io::Error::new(
-                ErrorKind::ResourceBusy,
-                "private index changed while pinning a consistent snapshot; retry the search",
-            )
+        let busy = |why: &str| std::io::Error::new(ErrorKind::ResourceBusy, why);
+        let changed =
+            || busy("private index changed while pinning a consistent snapshot; retry the search");
+        let detached = || {
+            if self.is_detached() {
+                // A server does so by itself.
+                busy("the index was replaced after it was opened; open it again and retry the search")
+            } else {
+                changed()
+            }
         };
+        // What another try does not change.
+        let mut lasting = None;
         // Detached (directory replaced): only a previously verified pair may be served,
         // and the clock is still honored first. With none retained, fail closed.
         if self.pair_detached(priv_eng) {
             ticks.look();
-            return self.detached_pair(priv_eng).ok_or_else(fail_closed);
+            return self.detached_pair(priv_eng).ok_or_else(detached);
         }
         let identity = self.pair_identity(priv_eng);
         for _ in 0..3 {
             ticks.look();
             if self.pair_detached(priv_eng) {
-                return self.detached_pair(priv_eng).ok_or_else(fail_closed);
+                return self.detached_pair(priv_eng).ok_or_else(detached);
             }
             let covered = self.private_covered_version();
             priv_eng.maybe_refresh_reader()?;
@@ -3186,10 +3190,24 @@ impl EngineCore {
                 }
                 return Ok(pair);
             }
+            let logs = [(&primary, "l0.wal"), (&priv_snap, "private/l0.wal")];
+            let short = logs.into_iter().find(|(snapshot, _)| snapshot.wal_damaged);
+            lasting = if let Some((_, log)) = short {
+                let why = format!(
+                    "{log} is damaged, so its newest documents are missing; restore a backup, or open the index for writing to go on without them"
+                );
+                Some(crate::checked::Damaged::new(why).into())
+            } else if covered_stamp.is_some_and(|stamp| stamp.companion.is_none()) {
+                Some(std::io::Error::other(
+                    "the private index was last written by an earlier version; open the index for writing once, and then retry the search",
+                ))
+            } else {
+                None
+            };
             std::thread::yield_now();
         }
         ticks.look();
-        Err(fail_closed())
+        Err(lasting.unwrap_or_else(changed))
     }
 
     /// An error when it needs a stored document that cannot be read: for a snippet, `include_docs` or a
@@ -6410,7 +6428,9 @@ mod tests {
         fs::rename(base.join("new"), base.join("index")).unwrap();
         // Both readers lost their directory. Only one verified the final write to it.
         for result in [stale.search(&req), stale.search_unclamped(&req)] {
-            assert!(result.is_err_and(|err| err.to_string().contains("retry the search")));
+            let error = result.unwrap_err();
+            assert_eq!(error.kind(), ErrorKind::ResourceBusy);
+            assert!(error.to_string().contains("open it again and retry the search"), "{error}");
         }
         drop(stale);
         for resp in [reader.search(&req), reader.search_unclamped(&req)] {
@@ -6786,8 +6806,11 @@ mod tests {
         };
         drop(eng);
         let reader = TalonEngine::open_read_only_live(&dir).unwrap();
-        assert!(reader.search(&req).is_err(), "legacy stamp must not evidence a pair");
-        assert!(reader.search_unclamped(&req).is_err(), "legacy stamp must not evidence a pair");
+        for refused in [reader.search(&req), reader.search_unclamped(&req)] {
+            let error = refused.expect_err("legacy stamp must not evidence a pair");
+            assert!(error.to_string().contains("open the index for writing once"), "{error}");
+            assert_ne!(error.kind(), ErrorKind::ResourceBusy);
+        }
         drop(reader);
         // Writer reopen rebuilds (no companion evidence to validate against) and the
         // document serves again under a current-format stamp.
@@ -6797,6 +6820,44 @@ mod tests {
         let reader = TalonEngine::open_read_only_live(&dir).unwrap();
         assert_eq!(reader.search(&req).unwrap().hits.len(), 1);
         drop(reader);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A log that is shorter than what was published is damage, and no write that will end soon.
+    #[test]
+    fn a_private_search_says_that_a_log_is_damaged() {
+        let dir = std::env::temp_dir().join(format!("talon_priv_short_{}", std::process::id()));
+        for log in ["l0.wal", "private/l0.wal"] {
+            let _ = fs::remove_dir_all(&dir);
+            let fields = serde_json::json!({ "fields": { "title": "title", "notes": "private" } });
+            let eng =
+                TalonEngine::create_empty(&dir, serde_json::from_value(fields).unwrap()).unwrap();
+            for id in [1, 2] {
+                let doc = format!(r#"[{{"id":{id},"title":"Item","notes":"secretterm"}}]"#);
+                eng.upsert_batch_live(eng.mapper().parse_docs(doc.as_bytes()).unwrap()).unwrap();
+            }
+            drop(eng);
+            let file = File::options().write(true).open(dir.join(log)).unwrap();
+            file.set_len(file.metadata().unwrap().len() - 1).unwrap();
+            drop(file);
+            let reader = TalonEngine::open_read_only_live(&dir).unwrap();
+            let several = SeveralIndexes::new(vec![("a", &reader)]).unwrap();
+            let terms = vec!["secretterm".into()];
+            let (require_all, field_mask) = (true, FieldMask::All);
+            let req = SearchRequest {
+                query: QueryKind::Terms { terms, require_all, field_mask, highlight: false },
+                include_docs: true,
+                include_private: true,
+                ..Default::default()
+            };
+            for refused in
+                [reader.search(&req), reader.search_unclamped(&req), several.search(&req)]
+            {
+                let error = refused.unwrap_err();
+                assert!(is_damaged(&error), "{error}");
+                assert!(error.to_string().starts_with(&format!("{log} is damaged")), "{error}");
+            }
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
