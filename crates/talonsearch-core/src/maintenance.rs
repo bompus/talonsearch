@@ -432,8 +432,11 @@ impl EngineCore {
     pub fn flush_l0(&self, num_threads: usize) -> io::Result<Option<SegmentMeta>> {
         let meta = self.flush(num_threads).map(|(_, meta)| meta)?;
         if let Some(priv_eng) = &self.private {
+            let companion_before = self.private_companion_version();
             let _ = priv_eng.load().flush_l0(num_threads)?;
-            self.refresh_private_companion_stamp();
+            if let Some(from) = companion_before {
+                self.refresh_private_companion_stamp(from);
+            }
         }
         Ok(meta)
     }
@@ -797,8 +800,11 @@ impl EngineCore {
             self.merge(cur, &picked, num_threads)?;
         }
         if let Some(priv_eng) = &self.private {
+            let companion_before = self.private_companion_version();
             let _ = priv_eng.load().compact_tiered(num_threads)?;
-            self.refresh_private_companion_stamp();
+            if let Some(from) = companion_before {
+                self.refresh_private_companion_stamp(from);
+            }
         }
         if picked.is_empty() {
             return Ok(flushed);
@@ -825,8 +831,11 @@ impl EngineCore {
             self.merge(cur, &all, num_threads)?;
         }
         if let Some(priv_eng) = &self.private {
+            let companion_before = self.private_companion_version();
             let _ = priv_eng.load().compact(num_threads)?;
-            self.refresh_private_companion_stamp();
+            if let Some(from) = companion_before {
+                self.refresh_private_companion_stamp(from);
+            }
         }
         Ok(self.snap.load().meta.clone())
     }

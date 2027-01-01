@@ -171,20 +171,32 @@ fn try_freeze(root: &Path, to: &Path) -> io::Result<Option<Frozen>> {
     if fs::symlink_metadata(&priv_src).is_ok_and(|m| m.is_dir())
         && priv_src.join("manifest.json").exists()
     {
-        // The stamp must cover exactly the primary version being frozen, and the frozen
-        // copy carries that same stamp (companion evidence included) verbatim.
+        // The stamp must cover exactly the primary version being frozen; the frozen
+        // copy carries that stamp, with companion evidence established from the frozen
+        // contents when the source stamp is a legacy one without any.
         let expected_sync = crate::read_private_sync(&priv_src);
         if expected_sync.map(|s| s.primary) != Some((manifest.generation, whole as u64)) {
             return Ok(None);
         }
         let expected_sync = expected_sync.unwrap();
         let priv_before = published(&priv_src);
+        // A legacy stamp carries no companion evidence; the freeze verified this exact
+        // companion snapshot (the recheck below confirms `published` did not move), so
+        // the copy gets evidence established from the frozen contents instead of the
+        // absent-evidence form, which hydrated reads must refuse.
+        let stamp_to_write = if expected_sync.companion.is_some() {
+            expected_sync
+        } else if let Some(companion) = priv_before {
+            crate::PrivateStamp { primary: expected_sync.primary, companion: Some(companion) }
+        } else {
+            return Ok(None);
+        };
         let priv_frozen = freeze(&priv_src, &to.join("private"))?;
         priv_docs = Some(priv_frozen.documents);
         for f in priv_frozen.files {
             files.push(Path::new("private").join(f));
         }
-        crate::write_private_sync(&to.join("private"), expected_sync)?;
+        crate::write_private_sync(&to.join("private"), stamp_to_write)?;
         let sync_rel = Path::new("private").join(crate::PRIVATE_SYNC_FILE);
         if !files.contains(&sync_rel) {
             files.push(sync_rel);
@@ -466,6 +478,48 @@ mod tests {
             freeze(&dir.join("none"), &dir.join("x")).unwrap_err().kind(),
             ErrorKind::NotFound
         );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Freezing a healthy legacy-format index (16-byte stamp, no companion evidence)
+    /// produces a copy whose stamp evidence is established from the frozen contents, so
+    /// hydrated searches work on the copy; a current-format stamp round-trips unchanged.
+    #[test]
+    fn freeze_of_legacy_stamp_establishes_companion_evidence() {
+        let dir = std::env::temp_dir().join(format!("talon_freeze_leg_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let root = dir.join("index");
+        let schema: IndexSchema = serde_json::from_value(serde_json::json!({
+            "fields": { "title": "title", "notes": "private" }
+        }))
+        .unwrap();
+        let eng = TalonEngine::create_empty(&root, schema).unwrap();
+        let docs =
+            eng.mapper().parse_docs(br#"[{"id":1,"title":"Item","notes":"secretterm"}]"#).unwrap();
+        eng.upsert_batch_live(docs).unwrap();
+        let (gen, off) = eng.version();
+        let mut legacy = [0u8; 16];
+        legacy[..8].copy_from_slice(&gen.to_le_bytes());
+        legacy[8..].copy_from_slice(&off.to_le_bytes());
+        fs::write(root.join("private").join(crate::PRIVATE_SYNC_FILE), legacy).unwrap();
+        drop(eng);
+        let copy = dir.join("copy");
+        freeze(&root, &copy).unwrap();
+        let stamp = crate::read_private_sync(&copy.join("private")).unwrap();
+        assert_eq!(stamp.primary, (gen, off));
+        assert!(stamp.companion.is_some(), "frozen copy must carry companion evidence: {stamp:?}");
+        let reader = TalonEngine::open_read_only_live(&copy).unwrap();
+        let mut req = parse_query("secretterm", 10);
+        req.include_private = true;
+        req.include_docs = true;
+        assert_eq!(reader.search(&req).unwrap().total_hits, 1);
+        assert_eq!(reader.search_unclamped(&req).unwrap().total_hits, 1);
+        drop(reader);
+        // A current-format stamp round-trips through a second freeze unchanged.
+        let copy2 = dir.join("copy2");
+        freeze(&copy, &copy2).unwrap();
+        assert_eq!(crate::read_private_sync(&copy2.join("private")), Some(stamp));
         fs::remove_dir_all(&dir).unwrap();
     }
 
