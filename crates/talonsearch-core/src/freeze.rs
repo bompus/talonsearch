@@ -234,7 +234,11 @@ fn try_freeze(root: &Path, to: &Path, refusals: &mut Refusals) -> io::Result<Opt
     // writer stands between a new manifest and publishing it, as long as neither changes meanwhile.
     let length = match before {
         Some((generation, length)) if generation == manifest.generation => {
-            let has_more = fs::metadata(root.join("l0.wal")).is_ok_and(|m| m.len() > length);
+            let has_more = match fs::metadata(root.join("l0.wal")) {
+                Ok(m) => m.len() > length,
+                Err(e) if e.kind() == ErrorKind::NotFound => false,
+                Err(e) => return Err(e),
+            };
             (!has_more || has_writer(root)?).then_some(length)
         }
         None if has_writer(root)? => return Ok(None),
@@ -505,9 +509,11 @@ mod tests {
             assert_eq!(freeze(&root, &to).unwrap().documents, 1, "{file}");
             held.join().unwrap();
         }
-        // A reader that opens the copy gives up on a part sooner than this.
         let eng = TalonEngine::open(&root).unwrap();
         eng.flush_l0(1).unwrap();
+        // Windows refuses this to a file that a writer has mapped.
+        drop(eng);
+        let writing = lock_out_writers(&root).unwrap();
         // What a writer published is refused for longer than an index may keep changing.
         fs::remove_dir_all(&to).unwrap();
         let held = alone(&root.join("state.shm"));
@@ -517,10 +523,11 @@ mod tests {
         });
         assert_eq!(freeze(&root, &to).unwrap().documents, 1);
         release.join().unwrap();
-        drop(eng);
+        drop(writing);
         let folders = fs::read_dir(&root).unwrap().map(|entry| entry.unwrap().path());
         let segment = folders.filter(|path| path.join("meta.json").exists()).max().unwrap();
         fs::remove_dir_all(&to).unwrap();
+        // A reader that opens the copy gives up on a part sooner than this.
         let held = alone(&segment.join("postings.bin"));
         let release = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_secs(3));
