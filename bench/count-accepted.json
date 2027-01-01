@@ -13,6 +13,7 @@
       "instructions:status, most": 2,
       "instructions:status and year": 2,
       "instructions:status and year, most": 2,
+      "instructions:customer filter, most": 1,
       "disk:corpus": 12
     }
   }

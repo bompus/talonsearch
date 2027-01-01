@@ -673,7 +673,10 @@ impl EngineCore {
         let complete = source.map(str::to_owned);
         let manifest =
             EngineManifest { complete: complete.clone(), ..Self::read_manifest(&self.root_dir)? };
-        Self::write_manifest_atomic(&self.root_dir, &manifest)?;
+        // Same generation, amended in place: it keeps its place in the chain, resealed over the
+        // same predecessor.
+        let prev_hash = manifest.prev_hash;
+        Self::write_manifest_atomic(&self.root_dir, &manifest, prev_hash)?;
         *self.complete.lock() = complete;
         Ok(())
     }

@@ -19,6 +19,7 @@ mod large;
 mod layouts;
 mod list_waves;
 mod maintenance;
+mod manifest_chain;
 mod require_customer_filter;
 mod shm_health;
 mod snippets;

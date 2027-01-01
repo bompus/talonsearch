@@ -260,14 +260,59 @@ struct EngineManifest {
     /// manifest whose provenance is unknown.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     private_companion: Option<bool>,
+    /// `hash` of the generation before this one, or 0 for generation 1 and for the first
+    /// generation this version writes over a manifest of an earlier format (which had no chain).
+    #[serde(default, skip_serializing_if = "is_zero64")]
+    prev_hash: u64,
+    /// XXH64 of this manifest with `hash` itself zeroed (see `sealed_hash`). It binds every field
+    /// above, `prev_hash` included, so an edited or half-written manifest is refused at open
+    /// instead of being read as a plausible other generation. 0 in a manifest written before
+    /// format 13, which `read` still accepts so that it can be upgraded or exported.
+    #[serde(default, skip_serializing_if = "is_zero64")]
+    hash: u64,
 }
 
+#[expect(clippy::trivially_copy_pass_by_ref, reason = "serde passes a reference")]
+const fn is_zero64(n: &u64) -> bool {
+    *n == 0
+}
+
+/// Domain separator for the manifest chain hash, so a manifest hash can never coincide with a
+/// plain XXH64 of the same JSON elsewhere (segment sums, bundle entries).
+const MANIFEST_HASH_DOMAIN: &[u8] = b"talonsearch manifest generation, format 13\n";
+
 impl EngineManifest {
+    /// The chain hash of this manifest: XXH64 (seed 0, as in `sums.bin`) of a domain
+    /// separator and the manifest as JSON with `hash` zeroed, so `prev_hash`, the generation,
+    /// the segment list and every other field are bound. Recomputed from the parsed fields, not
+    /// the raw bytes, so reformatting `manifest.json` does not break it. XXH64 is a corruption
+    /// check, not a signature: anyone can recompute it, so it evidences accidental damage and
+    /// edits that do not reseal, and no more. Never 0, so 0 always means "no hash was written".
+    fn sealed_hash(&self) -> std::io::Result<u64> {
+        let mut unsealed = self.clone();
+        unsealed.hash = 0;
+        let bytes = serde_json::to_vec_pretty(&unsealed).map_err(std::io::Error::other)?;
+        let mut preimage = Vec::with_capacity(MANIFEST_HASH_DOMAIN.len() + bytes.len());
+        preimage.extend_from_slice(MANIFEST_HASH_DOMAIN);
+        preimage.extend_from_slice(&bytes);
+        Ok(crate::mapping::xxh64(&preimage).max(1))
+    }
+
     /// Reads what `manifest.json` of the index in `root_dir` has. Every name in it is one that an index gives
     /// a file of its own, and no segment is a link, so what it names is in this folder and may be deleted.
     fn read(root_dir: &Path, raw: &[u8]) -> std::io::Result<Self> {
         let wrong = |e: String| std::io::Error::new(ErrorKind::InvalidData, e);
         let manifest: Self = serde_json::from_slice(raw).map_err(|e| wrong(e.to_string()))?;
+        if manifest.hash != 0 && manifest.sealed_hash()? != manifest.hash {
+            return Err(wrong(format!(
+                "generation {} of '{}' failed its manifest hash check (it says {}, the manifest as written hashes to {}), so the index is damaged; restore it from a backup, or rebuild it with `talonsearch upgrade {}` if its documents can still be exported, and never search it as it is",
+                manifest.generation,
+                root_dir.join("manifest.json").display(),
+                manifest.hash,
+                manifest.sealed_hash()?,
+                quoted(root_dir),
+            )));
+        }
         for ManifestSegment { name, tombstone_file } in &manifest.segments {
             let deletions = tombstone_file.as_deref().filter(|name| !is_tombstone_name(name));
             if let Some(name) = deletions.or((!is_segment_name(name)).then_some(name)) {
@@ -946,7 +991,10 @@ impl TalonEngine {
                 complete: None,
                 id_key,
                 private_companion: Some(private_companion),
+                prev_hash: 0,
+                hash: 0,
             },
+            0,
         )?;
         Self::open_with_held_lock(root_dir, Some(writer_flock))
     }
@@ -1269,7 +1317,10 @@ impl TalonEngine {
                 complete: None,
                 id_key,
                 private_companion: Some(false),
+                prev_hash: 0,
+                hash: 0,
             },
+            0,
         )?;
         let eng = Self::open_with_held_lock(root_dir, Some(writer_flock))?;
         let meta = eng.meta();
@@ -1337,8 +1388,9 @@ impl TalonEngine {
             if before.is_some_and(|(g, offset)| g == s.generation && offset > s.wal_offset) {
                 s.generation += 1;
                 let manifest = EngineCore::read_manifest(root_dir)?;
+                let prev_hash = manifest.hash;
                 let next = EngineManifest { generation: s.generation, ..manifest };
-                EngineCore::write_manifest_atomic(root_dir, &next)?;
+                EngineCore::write_manifest_atomic(root_dir, &next, prev_hash)?;
             }
             let shm = ShmWriter::open_or_create(&shm_path, s.generation, s.wal_offset)?;
             (s, Some(shm), None)
@@ -1731,8 +1783,20 @@ impl EngineCore {
         EngineManifest::read(root_dir, &own_file::read_regular(&root_dir.join("manifest.json"))?)
     }
 
-    fn write_manifest_atomic(root_dir: &Path, manifest: &EngineManifest) -> std::io::Result<()> {
-        let bytes = serde_json::to_vec_pretty(manifest).map_err(std::io::Error::other)?;
+    /// Seals `manifest` as the chain head over `prev_hash` (the `hash` of the generation on
+    /// disk before this write, or 0 for generation 1) and renames it into place in one sync.
+    /// The rename is the publish: a crash leaves the whole old manifest or the whole new one,
+    /// each self-consistent under its hash, never a mixture.
+    fn write_manifest_atomic(
+        root_dir: &Path,
+        manifest: &EngineManifest,
+        prev_hash: u64,
+    ) -> std::io::Result<()> {
+        let mut sealed = manifest.clone();
+        sealed.prev_hash = prev_hash;
+        sealed.hash = 0;
+        sealed.hash = sealed.sealed_hash()?;
+        let bytes = serde_json::to_vec_pretty(&sealed).map_err(std::io::Error::other)?;
         write_atomic_durable(root_dir, "manifest.json", &bytes)
     }
 
@@ -2464,6 +2528,9 @@ impl EngineCore {
         let (next_l0, next_len) =
             tail.as_ref().map_or((&*cur.l0, cur.wal_offset), |t| (&t.l0, t.len));
         let wal_avgdl = if next_len == 0 { meta.avgdl() } else { next_l0.wal_avgdl() };
+        // The chain head before this publish is the manifest on disk (generation `cur`'s, held
+        // by the writer lock); a manifest that cannot be read chains from 0, as before format 13.
+        let prev_hash = Self::read_manifest(&self.root_dir).map_or(0, |m| m.hash);
         let written = Self::write_manifest_atomic(
             &self.root_dir,
             &EngineManifest {
@@ -2474,7 +2541,10 @@ impl EngineCore {
                 complete: self.complete.lock().clone(),
                 id_key: self.mapper.id_key(),
                 private_companion: self.private_companion,
+                prev_hash: 0,
+                hash: 0,
             },
+            prev_hash,
         );
         if let Err(e) = written {
             // The new manifest may be in place all the same, if only the sync after it failed.

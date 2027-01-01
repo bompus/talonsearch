@@ -183,6 +183,9 @@ fn build_again(root_dir: &Path, manifest: EngineManifest, stored: &StoredDocs) -
     let segments = built.segments.iter().map(|(name, _)| name.clone());
     let segments = segments.map(|name| ManifestSegment { name, tombstone_file: None }).collect();
     let generation = manifest.generation + 1;
+    // The old manifest's hash is the chain head this generation builds on: 0 for an index of an
+    // earlier format, whose manifests had no hash, so the chain starts at the upgrade.
+    let prev_hash = manifest.hash;
     let next = EngineManifest {
         generation,
         segments,
@@ -191,7 +194,7 @@ fn build_again(root_dir: &Path, manifest: EngineManifest, stored: &StoredDocs) -
         wal_avgdl: None,
         ..manifest
     };
-    let written = EngineCore::write_manifest_atomic(root_dir, &next);
+    let written = EngineCore::write_manifest_atomic(root_dir, &next, prev_hash);
     // It may be in place all the same, if only the sync after it failed.
     if written.is_ok()
         || !EngineCore::read_manifest(root_dir).is_ok_and(|m| m.generation != generation)
@@ -509,6 +512,11 @@ mod tests {
             assert!(upgrade.was_needed() && upgrade.documents == want.len(), "{upgrade:?}");
             assert!(eng.is_complete("rows of a table"));
             assert_eq!(documents(&old), want);
+            // The rebuilt index is sealed: its manifest carries a chain hash over the
+            // (hashless) manifest it replaced, so the chain starts at the upgrade.
+            let sealed: serde_json::Value =
+                serde_json::from_slice(&fs::read(old.join("manifest.json")).unwrap()).unwrap();
+            assert_ne!(sealed["hash"].as_u64().unwrap_or(0), 0, "upgraded manifest is sealed");
             // The same as an index that gets these documents now.
             let fresh =
                 TalonEngine::create_empty(&dir.0.join("new"), eng.schema().clone()).unwrap();

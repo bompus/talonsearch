@@ -754,7 +754,12 @@ fn frozen_private_companion_cannot_be_exported_while_parent_freeze_and_restore_w
     talonsearch_core::freeze::freeze(&companion_dir, &legacy_src).unwrap();
     let mut legacy_manifest: Value =
         serde_json::from_slice(&std::fs::read(legacy_src.join("manifest.json")).unwrap()).unwrap();
-    legacy_manifest.as_object_mut().unwrap().remove("private_companion");
+    // A manifest of that age also had no chain hash, so it cannot be opened as a tampered
+    // current one; both fields go with the flag.
+    let legacy_object = legacy_manifest.as_object_mut().unwrap();
+    legacy_object.remove("private_companion");
+    legacy_object.remove("prev_hash");
+    legacy_object.remove("hash");
     std::fs::write(
         legacy_src.join("manifest.json"),
         serde_json::to_vec_pretty(&legacy_manifest).unwrap(),
@@ -1050,7 +1055,11 @@ fn pre_pr_frozen_private_companion_without_provenance_cannot_be_exported() {
     let _ = std::fs::remove_file(pre_pr.join("state.shm"));
     let mut manifest: Value =
         serde_json::from_slice(&std::fs::read(pre_pr.join("manifest.json")).unwrap()).unwrap();
-    manifest.as_object_mut().unwrap().remove("private_companion");
+    // As above, a manifest of that age had no chain hash either.
+    let manifest_object = manifest.as_object_mut().unwrap();
+    manifest_object.remove("private_companion");
+    manifest_object.remove("prev_hash");
+    manifest_object.remove("hash");
     std::fs::write(pre_pr.join("manifest.json"), serde_json::to_vec_pretty(&manifest).unwrap())
         .unwrap();
 

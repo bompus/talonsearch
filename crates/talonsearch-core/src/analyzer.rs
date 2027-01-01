@@ -19,8 +19,9 @@ thread_local! {
 /// `StoredDocs` still reads the documents of every earlier number, because an index can be the only place
 /// that has them. So a change of `docstore.*`, `docids.bin`, `tomb_*.roar` or `l0.wal` raises the number
 /// too, and the reader for the files from before it stays. `tests/formats` has an index of each number;
-/// add one of the old number with the change.
-pub(crate) const WORD_RULES: u32 = 12;
+/// add one of the old number with the change. Format 13 raised it for the hash-chained manifest
+/// generations in `manifest.json` (the segments are unchanged, and the fingerprint below is the same).
+pub(crate) const WORD_RULES: u32 = 13;
 
 /// Whether `c` is a CJK base character (Han/Kanji, Hiragana, Katakana, Halfwidth Katakana, or
 /// Hangul) tokenized into overlapping character bigrams when contiguous.
@@ -1381,7 +1382,7 @@ mod tests {
             words(text).for_each(|word| hasher.update(analyzer.stem_owned(word).as_bytes()));
         }
         // When this fails, raise `WORD_RULES` and put the new pair here.
-        assert_eq!((WORD_RULES, hasher.finalize()), (12, 270_192_304));
+        assert_eq!((WORD_RULES, hasher.finalize()), (13, 270_192_304));
     }
 
     #[test]

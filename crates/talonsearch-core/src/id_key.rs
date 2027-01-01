@@ -244,7 +244,12 @@ mod tests {
         drop(eng);
         let mut manifest: serde_json::Value =
             serde_json::from_slice(&fs::read(current.join("manifest.json")).unwrap()).unwrap();
-        manifest.as_object_mut().unwrap().remove("id_key").unwrap();
+        // Without the chain hash too: a current manifest minus `id_key` alone would now (and
+        // rightly) be refused for its hash, not for the missing key this test is about.
+        let object = manifest.as_object_mut().unwrap();
+        object.remove("id_key").unwrap();
+        object.remove("prev_hash");
+        object.remove("hash");
         fs::write(current.join("manifest.json"), manifest.to_string()).unwrap();
 
         let format2 = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/formats/2/index");
