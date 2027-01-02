@@ -649,6 +649,15 @@ impl NewForms {
         self.others.sort_by_key(|other| other.0);
     }
 
+    /// Whether a document has no spelling that is kept.
+    fn has_neither(&self) -> bool {
+        let mut others = self.others.iter().map(|other| other.0).peekable();
+        self.without.iter().any(|&doc| {
+            while others.next_if(|&other| other < doc).is_some() {}
+            others.peek() != Some(&doc)
+        })
+    }
+
     /// Adds the sets of the documents to `out`, with the numbers from `numbers`, whose number 1 has to be
     /// the usual spelling.
     pub(crate) fn write(&mut self, numbers: &[u8], out: &mut Vec<u8>) {
@@ -661,6 +670,8 @@ impl NewForms {
         for &(_, form) in &self.others {
             counts[usize::from(numbers[usize::from(form)]) - 1] += 1;
         }
+        // Two sets cannot say that a document has neither spelling. Three can, and nothing has the third.
+        let kept = if kept == 2 && self.has_neither() { 3 } else { kept };
         counts.truncate(kept);
         let mut without = self.without.iter().copied().peekable();
         let n = self.docs as usize;
@@ -706,6 +717,51 @@ impl NewForms {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A document whose spelling was not kept has none after a merge, also when only two others are left.
+    #[test]
+    fn documents_without_a_kept_spelling_stay_without_one() {
+        for none in [1usize, 2, 50] {
+            let docs: Vec<Vec<u16>> = (0..300)
+                .map(|doc| match doc {
+                    _ if doc % 301 < none => vec![],
+                    298 => vec![1],
+                    299 => vec![0, 1],
+                    _ => vec![0],
+                })
+                .collect();
+            let mut new = NewForms::default();
+            new.begin(0);
+            for forms in &docs {
+                new.push(forms.iter().copied());
+            }
+            let numbers = new.numbers(3);
+            assert_eq!(numbers, [1, 2, NOT_KEPT]);
+            let mut bytes = Vec::new();
+            new.write(&numbers, &mut bytes);
+            let mut cur = 0;
+            read_varint(&bytes, &mut cur);
+            let sets = read_sets(&bytes[cur..], docs.len(), |_, _| true).map(|(_, set)| set);
+            let mut all = FormsOfList::of_sets(sets.collect());
+            let mut few = Few::new(&bytes[cur..], docs.len(), {
+                let mut wanted = Numbers::NONE;
+                wanted.add(1);
+                wanted
+            });
+            let mut found = Vec::new();
+            for (doc, forms) in docs.iter().enumerate() {
+                let (block, slot) = (doc as u32 / BLOCK, doc % BLOCK as usize);
+                if slot == 0 {
+                    few.read(block);
+                }
+                assert_eq!(all.is_usual(block, slot), *forms == [0]);
+                all.of(slot, &mut found);
+                let wanted: Vec<u16> = forms.iter().map(|form| form + 1).collect();
+                assert_eq!(found, wanted, "document {doc}, {none} without");
+                assert_eq!(few.found >> slot & 1 == 1, forms.contains(&0), "document {doc}");
+            }
+        }
+    }
 
     /// Any spellings of any number of documents come back, a block at a time and out of order.
     #[test]
