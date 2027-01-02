@@ -3,8 +3,8 @@
 // worse needs the maintainer's approval. Instruction counts (bench/count.ts) can fall while the time of a search goes up.
 // Needs Linux, and a checkout of the last release. Run `bun run build:native && bun run build:wasm` in both.
 // Usage: bun bench/release-metrics.ts <that checkout> --previous v<version> [--rounds 10] [--builds 1] [--record]
-// Takes about two minutes on a quiet machine, and eight for each round of builds. `--record` adds the runs to those of
-// this commit that the file has: a build that is more than 10% slower needs two more, `--rounds 0 --builds 2`. Delete
+// Takes about two minutes on a quiet machine, and eight for each round of builds. `--record` adds the runs to those that
+// the file has of the same version: a build that is more than 10% slower needs two more, `--rounds 0 --builds 2`. Delete
 // the file to start again, as after runs that other work disturbed. Both sides use this version's client.
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
@@ -14,10 +14,16 @@ import { parseArgs } from "node:util";
 import { brotliCompressSync } from "node:zlib";
 import { TalonNativeIndex } from "../packages/talonsearch/src/native-bun.ts";
 import { builtLibrary } from "../native/bun-zstd/build.ts";
-import { assertCleanReleaseInputs, verifyRecordLibraries } from "../scripts/check-last-release.ts";
+import {
+  assertCleanReleaseInputs,
+  currentReleaseInputs,
+  METRICS_FILE,
+  verifyRecordLibraries,
+} from "../scripts/check-last-release.ts";
 import { CORPUS_FIELDS, FILTERS, generateProtocolV2Corpus, PLAIN_FIELDS } from "./corpus.ts";
 import { readBuildInfo } from "./count.ts";
 import { dirSizeBytes, measureP50 } from "./measure.ts";
+import { changeOf, type Kind, KINDS, middleOf, type Row, withRuns } from "./release-rows.ts";
 
 const DOCS = 200_000;
 const THREADS = Math.min(12, os.availableParallelism());
@@ -28,7 +34,6 @@ const WRITES = 3;
 const root = path.resolve(import.meta.dir, "..");
 const LIBRARY = "target/release/libtalonsearch_ffi.so";
 
-type Kind = "time" | "memory" | "size" | "build" | "rebuild";
 /** The values of one run, by kind and name. */
 type Run = Partial<Record<Kind, Record<string, number>>>;
 const UNITS: Record<Kind, string> = {
@@ -187,10 +192,14 @@ function sizesOf(tree: string): Run {
     ["browser engine, all languages", null],
   ] as const) {
     const dist = path.join(tree, "packages/talonsearch/dist");
-    const files = engine ? [`${engine}-en.wasm`, "talonsearch.wasm"] : ["talonsearch.wasm"];
+    if (!fs.existsSync(path.join(dist, "talonsearch.wasm"))) {
+      throw new Error(`${dist} has no engine: run \`bun run build:wasm\` there`);
+    }
+    const files = engine ? [`${engine}-en.wasm`, `${engine}.wasm`] : ["talonsearch.wasm"];
     const file = files.map((one) => path.join(dist, one)).find((one) => fs.existsSync(one));
     if (!file) {
-      throw new Error(`${dist} has no engine: run \`bun run build:wasm\` there`);
+      // v0.1.0 has no bundles.
+      continue;
     }
     size[`${name}, compressed`] = brotliCompressSync(fs.readFileSync(file)).length / 1024;
   }
@@ -200,7 +209,11 @@ function sizesOf(tree: string): Run {
 /** Seconds of a build of everything that is native, from nothing and after a change to one file. */
 function buildsOf(tree: string, dir: string): Run {
   const target = fs.mkdtempSync(path.join(dir, "target-"));
-  const env = { ...process.env, CARGO_TARGET_DIR: target, TALONSEARCH_BUN_ZSTD: builtLibrary() };
+  const env = {
+    ...process.env,
+    CARGO_TARGET_DIR: target,
+    TALONSEARCH_BUN_ZSTD: builtLibrary() ?? "",
+  };
   const packages = ["talonsearch-ffi", "talonsearchd", "talonsearch-cli"];
   const build = (): number => {
     const start = performance.now();
@@ -233,10 +246,10 @@ function buildsOf(tree: string, dir: string): Run {
 }
 
 /** One row for each name, with the values of both sides in the order of the rounds. */
-function rowsOf(before: Run[], after: Run[]) {
+function rowsOf(before: Run[], after: Run[]): Row[] {
   const all = (runs: Run[], kind: Kind, name: string) =>
     runs.map((run) => run[kind]?.[name]).filter((value) => value !== undefined);
-  return (Object.keys(UNITS) as Kind[]).flatMap((kind) => {
+  return KINDS.flatMap((kind) => {
     const names = new Set(after.flatMap((run) => Object.keys(run[kind] ?? {})));
     return [...names].map((name) => ({
       name,
@@ -305,33 +318,25 @@ function main({ older, previous, rounds, builds, isRecorded }: Options): void {
       return run;
     });
     inTurns(builds, (tree) => buildsOf(tree, dir));
-    const rows = rowsOf(...runs);
-    const file = path.join(root, "bench/results/release-metrics.json");
+    const file = path.join(root, METRICS_FILE);
+    const inputs = currentReleaseInputs(root);
     const saved =
       isRecorded && fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : null;
-    if (saved?.previous === previous && saved.commit === commit) {
-      for (const old of saved.rows as typeof rows) {
-        const row = rows.find(({ kind, name }) => kind === old.kind && name === old.name);
-        if (!row) {
-          rows.push(old);
-        } else if (row.kind !== "size") {
-          row.before.unshift(...old.before);
-          row.after.unshift(...old.after);
-        }
-      }
-      const kinds = Object.keys(UNITS);
-      rows.sort((a, b) => kinds.indexOf(a.kind) - kinds.indexOf(b.kind));
-    }
-    const middle = (values: number[]) => values.toSorted((a, b) => a - b)[values.length >> 1]!;
+    // By what it is built from, because adding the figures to a release commit makes another commit of it.
+    const isSame = saved?.previous === previous && Bun.deepEquals(saved.inputs, inputs);
+    const rows = withRuns(isSame ? saved.rows : [], rowsOf(...runs));
     console.log(`Metric\t${previous}\tthis version\tchange`);
-    for (const { name, unit, before, after } of rows) {
-      const [old, now] = [middle(before), middle(after)];
-      const change = ((now / old - 1) * 100).toFixed(1);
-      console.log(`${name}\t${old} ${unit}\t${now} ${unit}\t${change}%`);
+    for (const row of rows) {
+      const isNew = row.before.length === 0;
+      const old = isNew ? "" : `${Number(middleOf(row.before).toPrecision(5))} ${row.unit}`;
+      const change = isNew ? "new" : `${changeOf(row).toFixed(1)}%`;
+      console.log(
+        `${row.name}\t${old}\t${Number(middleOf(row.after).toPrecision(5))} ${row.unit}\t${change}`,
+      );
     }
     if (isRecorded) {
       assertCleanReleaseInputs(root);
-      fs.writeFileSync(file, `${JSON.stringify({ previous, commit, rows }, null, 2)}\n`);
+      fs.writeFileSync(file, `${JSON.stringify({ previous, commit, inputs, rows }, null, 2)}\n`);
     }
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });

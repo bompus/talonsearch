@@ -1,5 +1,6 @@
 #!/usr/bin/env bun
 // Verifies the saved performance comparison against the previous release tag (bench/results/last-release.json).
+// and the times, memory, sizes and builds (bench/results/release-metrics.json).
 // Never runs benchmarks or compiles native code; it only reads the recorded JSON and git metadata.
 // Usage: bun scripts/check-last-release.ts [v<version>]
 // Accepted regressions in bench/results/last-release.json use metric-qualified keys:
@@ -8,9 +9,11 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { problemsOf } from "../bench/release-rows.ts";
 import { withoutGitVariables } from "./git-env.ts";
 
 export const LAST_RELEASE_FILE = "bench/results/last-release.json";
+export const METRICS_FILE = "bench/results/release-metrics.json";
 export const COUNT_LIMIT_PERCENT = 0.5;
 export const DISK_LIMIT_PERCENT = 2;
 export const EXTRA_INPUT_PATHS = [
@@ -677,6 +680,24 @@ export function checkLastRelease(
   };
 }
 
+/** What keeps the version of HEAD from being released in the times, memory, sizes and builds that were measured. */
+export function checkReleaseMetrics(root: string, file = METRICS_FILE): string[] {
+  const version = `v${packageVersion(root)}`;
+  const previous = previousReleaseTag(root, version);
+  if (!previous) {
+    return [];
+  }
+  const metrics = JSON.parse(fs.readFileSync(path.resolve(root, file), "utf8"));
+  const problems = problemsOf(metrics, previous, version);
+  if (
+    !isRecord(metrics.inputs) ||
+    !inputsEqual(metrics.inputs as never, currentReleaseInputs(root))
+  ) {
+    problems.push("was measured with another version of the code");
+  }
+  return problems.map((problem) => `${file}: ${problem}`);
+}
+
 if (import.meta.main) {
   const root = path.resolve(import.meta.dir, "..");
   const versionArg = process.argv[2];
@@ -685,6 +706,11 @@ if (import.meta.main) {
     console.log(result.message);
   } else {
     console.error(result.message);
+    process.exit(1);
+  }
+  const problems = checkReleaseMetrics(root);
+  if (problems.length > 0) {
+    console.error(problems.join("\n"));
     process.exit(1);
   }
 }

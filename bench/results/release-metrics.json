@@ -1,6 +1,12 @@
 {
   "previous": "v0.1.0",
   "commit": "d1cd4f4657abce8d7a3bafa8f8c54f5e1b294793",
+  "inputs": {
+    "cratesTree": "4e7e9135fa935b9295fed400c582550c51614553",
+    "nativeTree": "ef73e250c8f3c493e3b32c6abb4f2c006022cf06",
+    "packagesTree": "6689d97b70ec0e33c7d9152db5ae428a18e9db19",
+    "buildInputsHash": "69c9d31d596b655fa36b4f52dd406ba1b1e34720456aff8b23e16ef216bda921"
+  },
   "rows": [
     {
       "name": "index 200,000 documents",
@@ -410,7 +416,7 @@
       "kind": "size",
       "unit": "KiB",
       "better": "lower",
-      "before": [982],
+      "before": [],
       "after": [560.25]
     },
     {

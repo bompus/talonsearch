@@ -227,7 +227,7 @@ In this run, a common word takes 0.001 ms in process, a Boolean OR 0.011 ms, a p
 
 ## Since v0.1.0: before and after
 
-Measured on 2027-01-02, with both versions on the same quiet machine: `bun bench/release-metrics.ts` runs them in turns, 10 times each, with 200,000 documents (Protocol v2). A value is the middle one of the runs, and a change compares each run with the one of the other version beside it. Every run is in [release-metrics.json](../bench/results/release-metrics.json). The comparison with other search engines above is a separate run.
+Measured on 2027-01-02, with both versions on the same quiet machine: `bun bench/release-metrics.ts` runs them in turns, 10 times each, with 200,000 documents (Protocol v2). A value is the middle of the runs, and a change compares each run with the one of the other version beside it. Every run is in [release-metrics.json](../bench/results/release-metrics.json). The comparison with other search engines above is a separate run.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="version-delta-dark.svg">
@@ -283,7 +283,7 @@ What you download or store. The programs grew with what this version added. The 
 | Server talonsearchd                              |          9,524 |         11,100 | +16.5% |
 | Server talonsearchd, compressed                  |          3,665 |          4,273 | +16.6% |
 | Browser engine, English, compressed              |            982 |            508 | -48.3% |
-| Browser engine for a bundle, English, compressed |            982 |            560 | -42.9% |
+| Browser engine for a bundle, English, compressed |                |            560 |    new |
 | Browser engine, all languages, compressed        |            982 |            625 | -36.3% |
 | Index of 200,000 documents                       |         35,933 |         35,271 |  -1.8% |
 

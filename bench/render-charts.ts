@@ -4,6 +4,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { esc, FONT, PALETTES } from "./chart-style.ts";
+import { changeOf, middleOf, type ReleaseMetrics } from "./release-rows.ts";
 
 const REPO_ROOT = path.resolve(import.meta.dir, "..");
 
@@ -565,10 +566,7 @@ const versionDelta = JSON.parse(
 /** Every run of both versions, by bench/release-metrics.ts. */
 const releaseMetrics = JSON.parse(
   fs.readFileSync(path.join(REPO_ROOT, "bench/results/release-metrics.json"), "utf8"),
-) as {
-  previous: string;
-  rows: { name: string; kind: string; unit: string; before: number[]; after: number[] }[];
-};
+) as ReleaseMetrics;
 
 /** Signed percent with the rounding the tables use; a value that rounds to zero reads +0.0%. */
 function deltaPct(row: { previous: number; current: number; changePercent?: number }): number {
@@ -611,18 +609,14 @@ function makeVersionDeltaSvg(theme: "dark" | "light"): string {
     digits: number;
     rows: { label: string; pct: number; absolute: string }[];
   }
-  const middle = (values: number[]): number => {
-    const sorted = values.toSorted((x, y) => x - y);
-    return (sorted[(sorted.length - 1) >> 1]! + sorted[sorted.length >> 1]!) / 2;
-  };
   const measured = (title: string, note: string, kinds: string[]): Panel => ({
     title: `${title} (% change) ↓`,
     note,
     digits: 1,
     rows: releaseMetrics.rows
-      .filter((row) => kinds.includes(row.kind))
+      .filter((row) => kinds.includes(row.kind) && row.before.length > 0)
       .map(({ name, unit, before, after }) => {
-        const [old, now] = [middle(before), middle(after)];
+        const [old, now] = [middleOf(before), middleOf(after)];
         const text = (value: number): string =>
           unit === "ms"
             ? value < 0.01
@@ -631,8 +625,7 @@ function makeVersionDeltaSvg(theme: "dark" | "light"): string {
             : `${value.toLocaleString("en-US", { maximumFractionDigits: 1 })} ${unit}`;
         return {
           label: name[0]!.toUpperCase() + name.slice(1),
-          // Each run is compared with the run of the other version right beside it.
-          pct: middle(before.map((value, run) => (after[run]! / value - 1) * 100)),
+          pct: changeOf({ before, after }),
           absolute: `${text(old)} → ${text(now)}`,
         };
       })

@@ -1,7 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 2163" width="960" height="2163" role="img" aria-labelledby="t d">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 2142" width="960" height="2142" role="img" aria-labelledby="t d">
   <title id="t">TalonSearch since v0.1.0: percent change in time, memory, sizes, builds and instructions</title>
   <desc id="d">Percent change from v0.1.0 to v0.2.0, lower is better (left of 0%). Time: best Delete 10,000 -56.3%, worst Open +10.5%. Most memory in use: best Most while searching +1.2%, worst Most, all operations +4.4%. Sizes: best Browser engine, English, compressed -48.3%, worst Command talonsearch +19.9%. Building TalonSearch: best Release build +23.3%, worst Release build after a change to the core +26.7%. Processor instructions: best Merge -16.35%, worst Newest first +4.96%. 7 newer features are listed with current values only. The tables on the page have every number.</desc>
-  <rect width="960" height="2163" rx="12" fill="#ffffff"/>
+  <rect width="960" height="2142" rx="12" fill="#ffffff"/>
   <g font-family="ui-sans-serif,system-ui,-apple-system,Segoe UI,sans-serif">
   <text x="16" y="32" font-size="19" font-weight="700" fill="#1f2328">Since v0.1.0</text>
   <text x="16" y="53" font-size="12.5" fill="#59636e">Percent change to v0.2.0; left of 0% is better in every panel. Measured 2027-01-02.</text>
@@ -139,188 +139,184 @@
   <text x="480.0" y="853" text-anchor="middle" font-size="10.5" fill="#59636e">0%</text>
   <text x="570.0" y="853" text-anchor="middle" font-size="10.5" fill="#59636e">+2.5%</text>
   <text x="660.0" y="853" text-anchor="middle" font-size="10.5" fill="#59636e">+5%</text>
-  <rect x="16" y="876" width="928" height="302" rx="10" fill="#f6f8fa" stroke="#d0d7de"/>
+  <rect x="16" y="876" width="928" height="281" rx="10" fill="#f6f8fa" stroke="#d0d7de"/>
   <text x="32" y="902" font-size="15" font-weight="700" fill="#1f2328">Sizes (% change) ↓</text>
   <text x="32" y="920" font-size="11.5" fill="#59636e">Programs, browser files and the index of 200,000 documents.</text>
-  <line x1="480" x2="480" y1="930" y2="1154" stroke="#d0d7de"/>
+  <line x1="480" x2="480" y1="930" y2="1133" stroke="#d0d7de"/>
   <text x="290" y="950" text-anchor="end" font-size="12" fill="#1f2328">Browser engine, English, compressed</text>
   <rect x="306.2" y="940" width="173.8" height="13" rx="3" fill="#0f766e"/>
   <text x="474" y="950.5" text-anchor="end" font-size="11.5" font-weight="600" fill="#ffffff">-48.3%</text>
   <text x="676" y="950.5" font-size="11" fill="#59636e">982 KiB → 507.9 KiB</text>
-  <text x="290" y="971" text-anchor="end" font-size="12" fill="#1f2328">Browser engine for a bundle, English, compressed</text>
-  <rect x="325.4" y="961" width="154.6" height="13" rx="3" fill="#0f766e"/>
-  <text x="474" y="971.5" text-anchor="end" font-size="11.5" font-weight="600" fill="#ffffff">-42.9%</text>
-  <text x="676" y="971.5" font-size="11" fill="#59636e">982 KiB → 560.3 KiB</text>
-  <text x="290" y="992" text-anchor="end" font-size="12" fill="#1f2328">Browser engine, all languages, compressed</text>
-  <rect x="349.3" y="982" width="130.7" height="13" rx="3" fill="#0f766e"/>
-  <text x="343.3" y="992.5" text-anchor="end" font-size="11.5" font-weight="600" fill="#0f766e">-36.3%</text>
-  <text x="676" y="992.5" font-size="11" fill="#59636e">982 KiB → 625.4 KiB</text>
-  <text x="290" y="1013" text-anchor="end" font-size="12" fill="#1f2328">Index of 200,000 documents</text>
-  <rect x="473.4" y="1003" width="6.6" height="13" rx="3" fill="#0f766e"/>
-  <text x="467.4" y="1013.5" text-anchor="end" font-size="11.5" font-weight="600" fill="#0f766e">-1.8%</text>
-  <text x="676" y="1013.5" font-size="11" fill="#59636e">35,933 KiB → 35,271 KiB</text>
-  <text x="290" y="1034" text-anchor="end" font-size="12" fill="#1f2328">Library</text>
-  <rect x="480" y="1024" width="48.9" height="13" rx="3" fill="#bc4c00"/>
-  <text x="534.9" y="1034.5" font-size="11.5" font-weight="600" fill="#bc4c00">+13.6%</text>
-  <text x="676" y="1034.5" font-size="11" fill="#59636e">9,420.2 KiB → 10,701 KiB</text>
-  <text x="290" y="1055" text-anchor="end" font-size="12" fill="#1f2328">Library, compressed</text>
-  <rect x="480" y="1045" width="51.3" height="13" rx="3" fill="#bc4c00"/>
-  <text x="537.3" y="1055.5" font-size="11.5" font-weight="600" fill="#bc4c00">+14.3%</text>
-  <text x="676" y="1055.5" font-size="11" fill="#59636e">3,490.1 KiB → 3,987.6 KiB</text>
-  <text x="290" y="1076" text-anchor="end" font-size="12" fill="#1f2328">Server talonsearchd</text>
-  <rect x="480" y="1066" width="59.6" height="13" rx="3" fill="#bc4c00"/>
-  <text x="545.6" y="1076.5" font-size="11.5" font-weight="600" fill="#bc4c00">+16.5%</text>
-  <text x="676" y="1076.5" font-size="11" fill="#59636e">9,524.1 KiB → 11,100 KiB</text>
-  <text x="290" y="1097" text-anchor="end" font-size="12" fill="#1f2328">Server talonsearchd, compressed</text>
-  <rect x="480" y="1087" width="59.7" height="13" rx="3" fill="#bc4c00"/>
-  <text x="545.7" y="1097.5" font-size="11.5" font-weight="600" fill="#bc4c00">+16.6%</text>
-  <text x="676" y="1097.5" font-size="11" fill="#59636e">3,665.3 KiB → 4,273.1 KiB</text>
-  <text x="290" y="1118" text-anchor="end" font-size="12" fill="#1f2328">Command talonsearch, compressed</text>
-  <rect x="480" y="1108" width="70.3" height="13" rx="3" fill="#bc4c00"/>
-  <text x="556.3" y="1118.5" font-size="11.5" font-weight="600" fill="#bc4c00">+19.5%</text>
-  <text x="676" y="1118.5" font-size="11" fill="#59636e">4,973.8 KiB → 5,945.2 KiB</text>
-  <text x="290" y="1139" text-anchor="end" font-size="12" fill="#1f2328">Command talonsearch</text>
-  <rect x="480" y="1129" width="71.8" height="13" rx="3" fill="#bc4c00"/>
-  <text x="557.8" y="1139.5" font-size="11.5" font-weight="600" fill="#bc4c00">+19.9%</text>
-  <text x="676" y="1139.5" font-size="11" fill="#59636e">12,529 KiB → 15,027 KiB</text>
-  <line x1="300" x2="660" y1="1154" y2="1154" stroke="#d0d7de"/>
-  <text x="300.0" y="1171" text-anchor="middle" font-size="10.5" fill="#59636e">-50%</text>
-  <text x="390.0" y="1171" text-anchor="middle" font-size="10.5" fill="#59636e">-25%</text>
-  <text x="480.0" y="1171" text-anchor="middle" font-size="10.5" fill="#59636e">0%</text>
-  <text x="570.0" y="1171" text-anchor="middle" font-size="10.5" fill="#59636e">+25%</text>
-  <text x="660.0" y="1171" text-anchor="middle" font-size="10.5" fill="#59636e">+50%</text>
-  <rect x="16" y="1194" width="928" height="134" rx="10" fill="#f6f8fa" stroke="#d0d7de"/>
-  <text x="32" y="1220" font-size="15" font-weight="700" fill="#1f2328">Building TalonSearch (% change) ↓</text>
-  <text x="32" y="1238" font-size="11.5" fill="#59636e">For those who compile it themselves.</text>
-  <line x1="480" x2="480" y1="1248" y2="1304" stroke="#d0d7de"/>
-  <text x="290" y="1268" text-anchor="end" font-size="12" fill="#1f2328">Release build</text>
-  <rect x="480" y="1258" width="139.8" height="13" rx="3" fill="#bc4c00"/>
-  <text x="625.8" y="1268.5" font-size="11.5" font-weight="600" fill="#bc4c00">+23.3%</text>
-  <text x="676" y="1268.5" font-size="11" fill="#59636e">102.2 s → 127.3 s</text>
-  <text x="290" y="1289" text-anchor="end" font-size="12" fill="#1f2328">Release build after a change to the core</text>
-  <rect x="480" y="1279" width="160.2" height="13" rx="3" fill="#bc4c00"/>
-  <text x="486" y="1289.5" font-size="11.5" font-weight="600" fill="#ffffff">+26.7%</text>
-  <text x="676" y="1289.5" font-size="11" fill="#59636e">95.7 s → 121.3 s</text>
-  <line x1="300" x2="660" y1="1304" y2="1304" stroke="#d0d7de"/>
-  <text x="300.0" y="1321" text-anchor="middle" font-size="10.5" fill="#59636e">-30%</text>
-  <text x="360.0" y="1321" text-anchor="middle" font-size="10.5" fill="#59636e">-20%</text>
-  <text x="420.0" y="1321" text-anchor="middle" font-size="10.5" fill="#59636e">-10%</text>
-  <text x="480.0" y="1321" text-anchor="middle" font-size="10.5" fill="#59636e">0%</text>
-  <text x="540.0" y="1321" text-anchor="middle" font-size="10.5" fill="#59636e">+10%</text>
-  <text x="600.0" y="1321" text-anchor="middle" font-size="10.5" fill="#59636e">+20%</text>
-  <text x="660.0" y="1321" text-anchor="middle" font-size="10.5" fill="#59636e">+30%</text>
-  <rect x="16" y="1344" width="928" height="512" rx="10" fill="#f6f8fa" stroke="#d0d7de"/>
-  <text x="32" y="1370" font-size="15" font-weight="700" fill="#1f2328">Processor instructions (% change) ↓</text>
-  <text x="32" y="1388" font-size="11.5" fill="#59636e">100,000 documents, one core. Fewer instructions do not always mean less time.</text>
-  <line x1="480" x2="480" y1="1398" y2="1832" stroke="#d0d7de"/>
-  <text x="290" y="1418" text-anchor="end" font-size="12" fill="#1f2328">Merge</text>
-  <rect x="332.8" y="1408" width="147.2" height="13" rx="3" fill="#0f766e"/>
-  <text x="474" y="1418.5" text-anchor="end" font-size="11.5" font-weight="600" fill="#ffffff">-16.35%</text>
-  <text x="676" y="1418.5" font-size="11" fill="#59636e">11,518,223,654 → 9,635,568,881</text>
-  <text x="290" y="1439" text-anchor="end" font-size="12" fill="#1f2328">Year</text>
-  <rect x="341.7" y="1429" width="138.3" height="13" rx="3" fill="#0f766e"/>
-  <text x="474" y="1439.5" text-anchor="end" font-size="11.5" font-weight="600" fill="#ffffff">-15.37%</text>
-  <text x="676" y="1439.5" font-size="11" fill="#59636e">85,091 → 72,012</text>
-  <text x="290" y="1460" text-anchor="end" font-size="12" fill="#1f2328">Year, most</text>
-  <rect x="358.9" y="1450" width="121.1" height="13" rx="3" fill="#0f766e"/>
-  <text x="352.9" y="1460.5" text-anchor="end" font-size="11.5" font-weight="600" fill="#0f766e">-13.45%</text>
-  <text x="676" y="1460.5" font-size="11" fill="#59636e">97,058 → 84,004</text>
-  <text x="290" y="1481" text-anchor="end" font-size="12" fill="#1f2328">One word</text>
-  <rect x="450.8" y="1471" width="29.2" height="13" rx="3" fill="#0f766e"/>
-  <text x="444.8" y="1481.5" text-anchor="end" font-size="11.5" font-weight="600" fill="#0f766e">-3.24%</text>
-  <text x="676" y="1481.5" font-size="11" fill="#59636e">138,172 → 133,699</text>
-  <text x="290" y="1502" text-anchor="end" font-size="12" fill="#1f2328">Phrase</text>
-  <rect x="473.0" y="1492" width="7.0" height="13" rx="3" fill="#0f766e"/>
-  <text x="467.0" y="1502.5" text-anchor="end" font-size="11.5" font-weight="600" fill="#0f766e">-0.78%</text>
-  <text x="676" y="1502.5" font-size="11" fill="#59636e">727,742 → 722,053</text>
-  <text x="290" y="1523" text-anchor="end" font-size="12" fill="#1f2328">With documents</text>
-  <rect x="474.4" y="1513" width="5.6" height="13" rx="3" fill="#0f766e"/>
-  <text x="468.4" y="1523.5" text-anchor="end" font-size="11.5" font-weight="600" fill="#0f766e">-0.62%</text>
-  <text x="676" y="1523.5" font-size="11" fill="#59636e">485,984 → 482,956</text>
-  <text x="290" y="1544" text-anchor="end" font-size="12" fill="#1f2328">Write</text>
-  <rect x="480" y="1534" width="0.3" height="13" rx="3" fill="#bc4c00"/>
-  <text x="486.3" y="1544.5" font-size="11.5" font-weight="600" fill="#bc4c00">+0.03%</text>
-  <text x="676" y="1544.5" font-size="11" fill="#59636e">709,160,322 → 709,403,886</text>
-  <text x="290" y="1565" text-anchor="end" font-size="12" fill="#1f2328">Customer filter</text>
-  <rect x="480" y="1555" width="3.6" height="13" rx="3" fill="#bc4c00"/>
-  <text x="489.6" y="1565.5" font-size="11.5" font-weight="600" fill="#bc4c00">+0.40%</text>
-  <text x="676" y="1565.5" font-size="11" fill="#59636e">129,891 → 130,414</text>
-  <text x="290" y="1586" text-anchor="end" font-size="12" fill="#1f2328">Status and year, most</text>
-  <rect x="480" y="1576" width="4.2" height="13" rx="3" fill="#bc4c00"/>
-  <text x="490.2" y="1586.5" font-size="11.5" font-weight="600" fill="#bc4c00">+0.47%</text>
-  <text x="676" y="1586.5" font-size="11" fill="#59636e">73,786 → 74,135</text>
-  <text x="290" y="1607" text-anchor="end" font-size="12" fill="#1f2328">Customer filter, most</text>
-  <rect x="480" y="1597" width="4.3" height="13" rx="3" fill="#bc4c00"/>
-  <text x="490.3" y="1607.5" font-size="11.5" font-weight="600" fill="#bc4c00">+0.48%</text>
-  <text x="676" y="1607.5" font-size="11" fill="#59636e">140,689 → 141,366</text>
-  <text x="290" y="1628" text-anchor="end" font-size="12" fill="#1f2328">Typo</text>
-  <rect x="480" y="1618" width="4.5" height="13" rx="3" fill="#bc4c00"/>
-  <text x="490.5" y="1628.5" font-size="11.5" font-weight="600" fill="#bc4c00">+0.50%</text>
-  <text x="676" y="1628.5" font-size="11" fill="#59636e">250,324 → 251,582</text>
-  <text x="290" y="1649" text-anchor="end" font-size="12" fill="#1f2328">Status, most</text>
-  <rect x="480" y="1639" width="4.6" height="13" rx="3" fill="#bc4c00"/>
-  <text x="490.6" y="1649.5" font-size="11.5" font-weight="600" fill="#bc4c00">+0.51%</text>
-  <text x="676" y="1649.5" font-size="11" fill="#59636e">71,671 → 72,034</text>
-  <text x="290" y="1670" text-anchor="end" font-size="12" fill="#1f2328">Status</text>
-  <rect x="480" y="1660" width="4.8" height="13" rx="3" fill="#bc4c00"/>
-  <text x="490.8" y="1670.5" font-size="11.5" font-weight="600" fill="#bc4c00">+0.53%</text>
-  <text x="676" y="1670.5" font-size="11" fill="#59636e">67,671 → 68,033</text>
-  <text x="290" y="1691" text-anchor="end" font-size="12" fill="#1f2328">Status and year</text>
-  <rect x="480" y="1681" width="4.9" height="13" rx="3" fill="#bc4c00"/>
-  <text x="490.9" y="1691.5" font-size="11.5" font-weight="600" fill="#bc4c00">+0.54%</text>
-  <text x="676" y="1691.5" font-size="11" fill="#59636e">64,181 → 64,529</text>
-  <text x="290" y="1712" text-anchor="end" font-size="12" fill="#1f2328">Part of a word</text>
-  <rect x="480" y="1702" width="8.6" height="13" rx="3" fill="#bc4c00"/>
-  <text x="494.6" y="1712.5" font-size="11.5" font-weight="600" fill="#bc4c00">+0.95%</text>
-  <text x="676" y="1712.5" font-size="11" fill="#59636e">200,469 → 202,382</text>
-  <text x="290" y="1733" text-anchor="end" font-size="12" fill="#1f2328">Either of two words</text>
-  <rect x="480" y="1723" width="10.3" height="13" rx="3" fill="#bc4c00"/>
-  <text x="496.3" y="1733.5" font-size="11.5" font-weight="600" fill="#bc4c00">+1.14%</text>
-  <text x="676" y="1733.5" font-size="11" fill="#59636e">528,815 → 534,824</text>
-  <text x="290" y="1754" text-anchor="end" font-size="12" fill="#1f2328">One rare word</text>
-  <rect x="480" y="1744" width="11.5" height="13" rx="3" fill="#bc4c00"/>
-  <text x="497.5" y="1754.5" font-size="11.5" font-weight="600" fill="#bc4c00">+1.28%</text>
-  <text x="676" y="1754.5" font-size="11" fill="#59636e">57,592 → 58,332</text>
-  <text x="290" y="1775" text-anchor="end" font-size="12" fill="#1f2328">With highlights</text>
-  <rect x="480" y="1765" width="12.9" height="13" rx="3" fill="#bc4c00"/>
-  <text x="498.9" y="1775.5" font-size="11.5" font-weight="600" fill="#bc4c00">+1.43%</text>
-  <text x="676" y="1775.5" font-size="11" fill="#59636e">940,397 → 953,858</text>
-  <text x="290" y="1796" text-anchor="end" font-size="12" fill="#1f2328">Two words</text>
-  <rect x="480" y="1786" width="16.1" height="13" rx="3" fill="#bc4c00"/>
-  <text x="502.1" y="1796.5" font-size="11.5" font-weight="600" fill="#bc4c00">+1.79%</text>
-  <text x="676" y="1796.5" font-size="11" fill="#59636e">366,630 → 373,206</text>
-  <text x="290" y="1817" text-anchor="end" font-size="12" fill="#1f2328">Newest first</text>
-  <rect x="480" y="1807" width="44.6" height="13" rx="3" fill="#bc4c00"/>
-  <text x="530.6" y="1817.5" font-size="11.5" font-weight="600" fill="#bc4c00">+4.96%</text>
-  <text x="676" y="1817.5" font-size="11" fill="#59636e">621,629 → 652,482</text>
-  <line x1="300" x2="660" y1="1832" y2="1832" stroke="#d0d7de"/>
-  <text x="300.0" y="1849" text-anchor="middle" font-size="10.5" fill="#59636e">-20%</text>
-  <text x="345.0" y="1849" text-anchor="middle" font-size="10.5" fill="#59636e">-15%</text>
-  <text x="390.0" y="1849" text-anchor="middle" font-size="10.5" fill="#59636e">-10%</text>
-  <text x="435.0" y="1849" text-anchor="middle" font-size="10.5" fill="#59636e">-5%</text>
-  <text x="480.0" y="1849" text-anchor="middle" font-size="10.5" fill="#59636e">0%</text>
-  <text x="525.0" y="1849" text-anchor="middle" font-size="10.5" fill="#59636e">+5%</text>
-  <text x="570.0" y="1849" text-anchor="middle" font-size="10.5" fill="#59636e">+10%</text>
-  <text x="615.0" y="1849" text-anchor="middle" font-size="10.5" fill="#59636e">+15%</text>
-  <text x="660.0" y="1849" text-anchor="middle" font-size="10.5" fill="#59636e">+20%</text>
-  <rect x="16" y="1872" width="928" height="223" rx="10" fill="#f6f8fa" stroke="#d0d7de"/>
-  <text x="32" y="1898" font-size="15" font-weight="700" fill="#1f2328">What v0.1.0 could not do</text>
-  <text x="32" y="1916" font-size="11.5" fill="#59636e">So there is no change to show.</text>
-  <text x="290" y="1946" text-anchor="end" font-size="12" fill="#1f2328">Grouped results (group_by)</text>
-  <text x="676" y="1946.5" font-size="11.5" fill="#59636e">0.86 ms at 50,000 documents</text>
-  <text x="290" y="1967" text-anchor="end" font-size="12" fill="#1f2328">Filter: any branches</text>
-  <text x="676" y="1967.5" font-size="11.5" fill="#59636e">0.028 ms at 50,000 documents</text>
-  <text x="290" y="1988" text-anchor="end" font-size="12" fill="#1f2328">Filter: nested all</text>
-  <text x="676" y="1988.5" font-size="11.5" fill="#59636e">0.003 ms at 50,000 documents</text>
-  <text x="290" y="2009" text-anchor="end" font-size="12" fill="#1f2328">Filter by document ID</text>
-  <text x="676" y="2009.5" font-size="11.5" fill="#59636e">0.093 ms at 50,000 documents</text>
-  <text x="290" y="2030" text-anchor="end" font-size="12" fill="#1f2328">Matching IDs with scores</text>
-  <text x="676" y="2030.5" font-size="11.5" fill="#59636e">0.72 ms at 50,000 documents</text>
-  <text x="290" y="2051" text-anchor="end" font-size="12" fill="#1f2328">CJK sub-term (検索)</text>
-  <text x="676" y="2051.5" font-size="11.5" fill="#59636e">0.001 ms at 20,000 documents</text>
-  <text x="290" y="2072" text-anchor="end" font-size="12" fill="#1f2328">CJK inside a compound (京タワー)</text>
-  <text x="676" y="2072.5" font-size="11.5" fill="#59636e">0.13 ms at 20,000 documents</text>
-  <text x="16" y="2135" font-size="11" fill="#59636e">Values are the middle of the runs. Changes compare each run with the one of the other version beside it.</text>
-  <text x="16" y="2149" font-size="11" fill="#59636e">From bench/results/release-metrics.json and bench/results/version-delta.json.</text>
+  <text x="290" y="971" text-anchor="end" font-size="12" fill="#1f2328">Browser engine, all languages, compressed</text>
+  <rect x="349.3" y="961" width="130.7" height="13" rx="3" fill="#0f766e"/>
+  <text x="343.3" y="971.5" text-anchor="end" font-size="11.5" font-weight="600" fill="#0f766e">-36.3%</text>
+  <text x="676" y="971.5" font-size="11" fill="#59636e">982 KiB → 625.4 KiB</text>
+  <text x="290" y="992" text-anchor="end" font-size="12" fill="#1f2328">Index of 200,000 documents</text>
+  <rect x="473.4" y="982" width="6.6" height="13" rx="3" fill="#0f766e"/>
+  <text x="467.4" y="992.5" text-anchor="end" font-size="11.5" font-weight="600" fill="#0f766e">-1.8%</text>
+  <text x="676" y="992.5" font-size="11" fill="#59636e">35,933 KiB → 35,271 KiB</text>
+  <text x="290" y="1013" text-anchor="end" font-size="12" fill="#1f2328">Library</text>
+  <rect x="480" y="1003" width="48.9" height="13" rx="3" fill="#bc4c00"/>
+  <text x="534.9" y="1013.5" font-size="11.5" font-weight="600" fill="#bc4c00">+13.6%</text>
+  <text x="676" y="1013.5" font-size="11" fill="#59636e">9,420.2 KiB → 10,701 KiB</text>
+  <text x="290" y="1034" text-anchor="end" font-size="12" fill="#1f2328">Library, compressed</text>
+  <rect x="480" y="1024" width="51.3" height="13" rx="3" fill="#bc4c00"/>
+  <text x="537.3" y="1034.5" font-size="11.5" font-weight="600" fill="#bc4c00">+14.3%</text>
+  <text x="676" y="1034.5" font-size="11" fill="#59636e">3,490.1 KiB → 3,987.6 KiB</text>
+  <text x="290" y="1055" text-anchor="end" font-size="12" fill="#1f2328">Server talonsearchd</text>
+  <rect x="480" y="1045" width="59.6" height="13" rx="3" fill="#bc4c00"/>
+  <text x="545.6" y="1055.5" font-size="11.5" font-weight="600" fill="#bc4c00">+16.5%</text>
+  <text x="676" y="1055.5" font-size="11" fill="#59636e">9,524.1 KiB → 11,100 KiB</text>
+  <text x="290" y="1076" text-anchor="end" font-size="12" fill="#1f2328">Server talonsearchd, compressed</text>
+  <rect x="480" y="1066" width="59.7" height="13" rx="3" fill="#bc4c00"/>
+  <text x="545.7" y="1076.5" font-size="11.5" font-weight="600" fill="#bc4c00">+16.6%</text>
+  <text x="676" y="1076.5" font-size="11" fill="#59636e">3,665.3 KiB → 4,273.1 KiB</text>
+  <text x="290" y="1097" text-anchor="end" font-size="12" fill="#1f2328">Command talonsearch, compressed</text>
+  <rect x="480" y="1087" width="70.3" height="13" rx="3" fill="#bc4c00"/>
+  <text x="556.3" y="1097.5" font-size="11.5" font-weight="600" fill="#bc4c00">+19.5%</text>
+  <text x="676" y="1097.5" font-size="11" fill="#59636e">4,973.8 KiB → 5,945.2 KiB</text>
+  <text x="290" y="1118" text-anchor="end" font-size="12" fill="#1f2328">Command talonsearch</text>
+  <rect x="480" y="1108" width="71.8" height="13" rx="3" fill="#bc4c00"/>
+  <text x="557.8" y="1118.5" font-size="11.5" font-weight="600" fill="#bc4c00">+19.9%</text>
+  <text x="676" y="1118.5" font-size="11" fill="#59636e">12,529 KiB → 15,027 KiB</text>
+  <line x1="300" x2="660" y1="1133" y2="1133" stroke="#d0d7de"/>
+  <text x="300.0" y="1150" text-anchor="middle" font-size="10.5" fill="#59636e">-50%</text>
+  <text x="390.0" y="1150" text-anchor="middle" font-size="10.5" fill="#59636e">-25%</text>
+  <text x="480.0" y="1150" text-anchor="middle" font-size="10.5" fill="#59636e">0%</text>
+  <text x="570.0" y="1150" text-anchor="middle" font-size="10.5" fill="#59636e">+25%</text>
+  <text x="660.0" y="1150" text-anchor="middle" font-size="10.5" fill="#59636e">+50%</text>
+  <rect x="16" y="1173" width="928" height="134" rx="10" fill="#f6f8fa" stroke="#d0d7de"/>
+  <text x="32" y="1199" font-size="15" font-weight="700" fill="#1f2328">Building TalonSearch (% change) ↓</text>
+  <text x="32" y="1217" font-size="11.5" fill="#59636e">For those who compile it themselves.</text>
+  <line x1="480" x2="480" y1="1227" y2="1283" stroke="#d0d7de"/>
+  <text x="290" y="1247" text-anchor="end" font-size="12" fill="#1f2328">Release build</text>
+  <rect x="480" y="1237" width="139.8" height="13" rx="3" fill="#bc4c00"/>
+  <text x="625.8" y="1247.5" font-size="11.5" font-weight="600" fill="#bc4c00">+23.3%</text>
+  <text x="676" y="1247.5" font-size="11" fill="#59636e">102.2 s → 127.3 s</text>
+  <text x="290" y="1268" text-anchor="end" font-size="12" fill="#1f2328">Release build after a change to the core</text>
+  <rect x="480" y="1258" width="160.2" height="13" rx="3" fill="#bc4c00"/>
+  <text x="486" y="1268.5" font-size="11.5" font-weight="600" fill="#ffffff">+26.7%</text>
+  <text x="676" y="1268.5" font-size="11" fill="#59636e">95.7 s → 121.3 s</text>
+  <line x1="300" x2="660" y1="1283" y2="1283" stroke="#d0d7de"/>
+  <text x="300.0" y="1300" text-anchor="middle" font-size="10.5" fill="#59636e">-30%</text>
+  <text x="360.0" y="1300" text-anchor="middle" font-size="10.5" fill="#59636e">-20%</text>
+  <text x="420.0" y="1300" text-anchor="middle" font-size="10.5" fill="#59636e">-10%</text>
+  <text x="480.0" y="1300" text-anchor="middle" font-size="10.5" fill="#59636e">0%</text>
+  <text x="540.0" y="1300" text-anchor="middle" font-size="10.5" fill="#59636e">+10%</text>
+  <text x="600.0" y="1300" text-anchor="middle" font-size="10.5" fill="#59636e">+20%</text>
+  <text x="660.0" y="1300" text-anchor="middle" font-size="10.5" fill="#59636e">+30%</text>
+  <rect x="16" y="1323" width="928" height="512" rx="10" fill="#f6f8fa" stroke="#d0d7de"/>
+  <text x="32" y="1349" font-size="15" font-weight="700" fill="#1f2328">Processor instructions (% change) ↓</text>
+  <text x="32" y="1367" font-size="11.5" fill="#59636e">100,000 documents, one core. Fewer instructions do not always mean less time.</text>
+  <line x1="480" x2="480" y1="1377" y2="1811" stroke="#d0d7de"/>
+  <text x="290" y="1397" text-anchor="end" font-size="12" fill="#1f2328">Merge</text>
+  <rect x="332.8" y="1387" width="147.2" height="13" rx="3" fill="#0f766e"/>
+  <text x="474" y="1397.5" text-anchor="end" font-size="11.5" font-weight="600" fill="#ffffff">-16.35%</text>
+  <text x="676" y="1397.5" font-size="11" fill="#59636e">11,518,223,654 → 9,635,568,881</text>
+  <text x="290" y="1418" text-anchor="end" font-size="12" fill="#1f2328">Year</text>
+  <rect x="341.7" y="1408" width="138.3" height="13" rx="3" fill="#0f766e"/>
+  <text x="474" y="1418.5" text-anchor="end" font-size="11.5" font-weight="600" fill="#ffffff">-15.37%</text>
+  <text x="676" y="1418.5" font-size="11" fill="#59636e">85,091 → 72,012</text>
+  <text x="290" y="1439" text-anchor="end" font-size="12" fill="#1f2328">Year, most</text>
+  <rect x="358.9" y="1429" width="121.1" height="13" rx="3" fill="#0f766e"/>
+  <text x="352.9" y="1439.5" text-anchor="end" font-size="11.5" font-weight="600" fill="#0f766e">-13.45%</text>
+  <text x="676" y="1439.5" font-size="11" fill="#59636e">97,058 → 84,004</text>
+  <text x="290" y="1460" text-anchor="end" font-size="12" fill="#1f2328">One word</text>
+  <rect x="450.8" y="1450" width="29.2" height="13" rx="3" fill="#0f766e"/>
+  <text x="444.8" y="1460.5" text-anchor="end" font-size="11.5" font-weight="600" fill="#0f766e">-3.24%</text>
+  <text x="676" y="1460.5" font-size="11" fill="#59636e">138,172 → 133,699</text>
+  <text x="290" y="1481" text-anchor="end" font-size="12" fill="#1f2328">Phrase</text>
+  <rect x="473.0" y="1471" width="7.0" height="13" rx="3" fill="#0f766e"/>
+  <text x="467.0" y="1481.5" text-anchor="end" font-size="11.5" font-weight="600" fill="#0f766e">-0.78%</text>
+  <text x="676" y="1481.5" font-size="11" fill="#59636e">727,742 → 722,053</text>
+  <text x="290" y="1502" text-anchor="end" font-size="12" fill="#1f2328">With documents</text>
+  <rect x="474.4" y="1492" width="5.6" height="13" rx="3" fill="#0f766e"/>
+  <text x="468.4" y="1502.5" text-anchor="end" font-size="11.5" font-weight="600" fill="#0f766e">-0.62%</text>
+  <text x="676" y="1502.5" font-size="11" fill="#59636e">485,984 → 482,956</text>
+  <text x="290" y="1523" text-anchor="end" font-size="12" fill="#1f2328">Write</text>
+  <rect x="480" y="1513" width="0.3" height="13" rx="3" fill="#bc4c00"/>
+  <text x="486.3" y="1523.5" font-size="11.5" font-weight="600" fill="#bc4c00">+0.03%</text>
+  <text x="676" y="1523.5" font-size="11" fill="#59636e">709,160,322 → 709,403,886</text>
+  <text x="290" y="1544" text-anchor="end" font-size="12" fill="#1f2328">Customer filter</text>
+  <rect x="480" y="1534" width="3.6" height="13" rx="3" fill="#bc4c00"/>
+  <text x="489.6" y="1544.5" font-size="11.5" font-weight="600" fill="#bc4c00">+0.40%</text>
+  <text x="676" y="1544.5" font-size="11" fill="#59636e">129,891 → 130,414</text>
+  <text x="290" y="1565" text-anchor="end" font-size="12" fill="#1f2328">Status and year, most</text>
+  <rect x="480" y="1555" width="4.2" height="13" rx="3" fill="#bc4c00"/>
+  <text x="490.2" y="1565.5" font-size="11.5" font-weight="600" fill="#bc4c00">+0.47%</text>
+  <text x="676" y="1565.5" font-size="11" fill="#59636e">73,786 → 74,135</text>
+  <text x="290" y="1586" text-anchor="end" font-size="12" fill="#1f2328">Customer filter, most</text>
+  <rect x="480" y="1576" width="4.3" height="13" rx="3" fill="#bc4c00"/>
+  <text x="490.3" y="1586.5" font-size="11.5" font-weight="600" fill="#bc4c00">+0.48%</text>
+  <text x="676" y="1586.5" font-size="11" fill="#59636e">140,689 → 141,366</text>
+  <text x="290" y="1607" text-anchor="end" font-size="12" fill="#1f2328">Typo</text>
+  <rect x="480" y="1597" width="4.5" height="13" rx="3" fill="#bc4c00"/>
+  <text x="490.5" y="1607.5" font-size="11.5" font-weight="600" fill="#bc4c00">+0.50%</text>
+  <text x="676" y="1607.5" font-size="11" fill="#59636e">250,324 → 251,582</text>
+  <text x="290" y="1628" text-anchor="end" font-size="12" fill="#1f2328">Status, most</text>
+  <rect x="480" y="1618" width="4.6" height="13" rx="3" fill="#bc4c00"/>
+  <text x="490.6" y="1628.5" font-size="11.5" font-weight="600" fill="#bc4c00">+0.51%</text>
+  <text x="676" y="1628.5" font-size="11" fill="#59636e">71,671 → 72,034</text>
+  <text x="290" y="1649" text-anchor="end" font-size="12" fill="#1f2328">Status</text>
+  <rect x="480" y="1639" width="4.8" height="13" rx="3" fill="#bc4c00"/>
+  <text x="490.8" y="1649.5" font-size="11.5" font-weight="600" fill="#bc4c00">+0.53%</text>
+  <text x="676" y="1649.5" font-size="11" fill="#59636e">67,671 → 68,033</text>
+  <text x="290" y="1670" text-anchor="end" font-size="12" fill="#1f2328">Status and year</text>
+  <rect x="480" y="1660" width="4.9" height="13" rx="3" fill="#bc4c00"/>
+  <text x="490.9" y="1670.5" font-size="11.5" font-weight="600" fill="#bc4c00">+0.54%</text>
+  <text x="676" y="1670.5" font-size="11" fill="#59636e">64,181 → 64,529</text>
+  <text x="290" y="1691" text-anchor="end" font-size="12" fill="#1f2328">Part of a word</text>
+  <rect x="480" y="1681" width="8.6" height="13" rx="3" fill="#bc4c00"/>
+  <text x="494.6" y="1691.5" font-size="11.5" font-weight="600" fill="#bc4c00">+0.95%</text>
+  <text x="676" y="1691.5" font-size="11" fill="#59636e">200,469 → 202,382</text>
+  <text x="290" y="1712" text-anchor="end" font-size="12" fill="#1f2328">Either of two words</text>
+  <rect x="480" y="1702" width="10.3" height="13" rx="3" fill="#bc4c00"/>
+  <text x="496.3" y="1712.5" font-size="11.5" font-weight="600" fill="#bc4c00">+1.14%</text>
+  <text x="676" y="1712.5" font-size="11" fill="#59636e">528,815 → 534,824</text>
+  <text x="290" y="1733" text-anchor="end" font-size="12" fill="#1f2328">One rare word</text>
+  <rect x="480" y="1723" width="11.5" height="13" rx="3" fill="#bc4c00"/>
+  <text x="497.5" y="1733.5" font-size="11.5" font-weight="600" fill="#bc4c00">+1.28%</text>
+  <text x="676" y="1733.5" font-size="11" fill="#59636e">57,592 → 58,332</text>
+  <text x="290" y="1754" text-anchor="end" font-size="12" fill="#1f2328">With highlights</text>
+  <rect x="480" y="1744" width="12.9" height="13" rx="3" fill="#bc4c00"/>
+  <text x="498.9" y="1754.5" font-size="11.5" font-weight="600" fill="#bc4c00">+1.43%</text>
+  <text x="676" y="1754.5" font-size="11" fill="#59636e">940,397 → 953,858</text>
+  <text x="290" y="1775" text-anchor="end" font-size="12" fill="#1f2328">Two words</text>
+  <rect x="480" y="1765" width="16.1" height="13" rx="3" fill="#bc4c00"/>
+  <text x="502.1" y="1775.5" font-size="11.5" font-weight="600" fill="#bc4c00">+1.79%</text>
+  <text x="676" y="1775.5" font-size="11" fill="#59636e">366,630 → 373,206</text>
+  <text x="290" y="1796" text-anchor="end" font-size="12" fill="#1f2328">Newest first</text>
+  <rect x="480" y="1786" width="44.6" height="13" rx="3" fill="#bc4c00"/>
+  <text x="530.6" y="1796.5" font-size="11.5" font-weight="600" fill="#bc4c00">+4.96%</text>
+  <text x="676" y="1796.5" font-size="11" fill="#59636e">621,629 → 652,482</text>
+  <line x1="300" x2="660" y1="1811" y2="1811" stroke="#d0d7de"/>
+  <text x="300.0" y="1828" text-anchor="middle" font-size="10.5" fill="#59636e">-20%</text>
+  <text x="345.0" y="1828" text-anchor="middle" font-size="10.5" fill="#59636e">-15%</text>
+  <text x="390.0" y="1828" text-anchor="middle" font-size="10.5" fill="#59636e">-10%</text>
+  <text x="435.0" y="1828" text-anchor="middle" font-size="10.5" fill="#59636e">-5%</text>
+  <text x="480.0" y="1828" text-anchor="middle" font-size="10.5" fill="#59636e">0%</text>
+  <text x="525.0" y="1828" text-anchor="middle" font-size="10.5" fill="#59636e">+5%</text>
+  <text x="570.0" y="1828" text-anchor="middle" font-size="10.5" fill="#59636e">+10%</text>
+  <text x="615.0" y="1828" text-anchor="middle" font-size="10.5" fill="#59636e">+15%</text>
+  <text x="660.0" y="1828" text-anchor="middle" font-size="10.5" fill="#59636e">+20%</text>
+  <rect x="16" y="1851" width="928" height="223" rx="10" fill="#f6f8fa" stroke="#d0d7de"/>
+  <text x="32" y="1877" font-size="15" font-weight="700" fill="#1f2328">What v0.1.0 could not do</text>
+  <text x="32" y="1895" font-size="11.5" fill="#59636e">So there is no change to show.</text>
+  <text x="290" y="1925" text-anchor="end" font-size="12" fill="#1f2328">Grouped results (group_by)</text>
+  <text x="676" y="1925.5" font-size="11.5" fill="#59636e">0.86 ms at 50,000 documents</text>
+  <text x="290" y="1946" text-anchor="end" font-size="12" fill="#1f2328">Filter: any branches</text>
+  <text x="676" y="1946.5" font-size="11.5" fill="#59636e">0.028 ms at 50,000 documents</text>
+  <text x="290" y="1967" text-anchor="end" font-size="12" fill="#1f2328">Filter: nested all</text>
+  <text x="676" y="1967.5" font-size="11.5" fill="#59636e">0.003 ms at 50,000 documents</text>
+  <text x="290" y="1988" text-anchor="end" font-size="12" fill="#1f2328">Filter by document ID</text>
+  <text x="676" y="1988.5" font-size="11.5" fill="#59636e">0.093 ms at 50,000 documents</text>
+  <text x="290" y="2009" text-anchor="end" font-size="12" fill="#1f2328">Matching IDs with scores</text>
+  <text x="676" y="2009.5" font-size="11.5" fill="#59636e">0.72 ms at 50,000 documents</text>
+  <text x="290" y="2030" text-anchor="end" font-size="12" fill="#1f2328">CJK sub-term (検索)</text>
+  <text x="676" y="2030.5" font-size="11.5" fill="#59636e">0.001 ms at 20,000 documents</text>
+  <text x="290" y="2051" text-anchor="end" font-size="12" fill="#1f2328">CJK inside a compound (京タワー)</text>
+  <text x="676" y="2051.5" font-size="11.5" fill="#59636e">0.13 ms at 20,000 documents</text>
+  <text x="16" y="2114" font-size="11" fill="#59636e">Values are the middle of the runs. Changes compare each run with the one of the other version beside it.</text>
+  <text x="16" y="2128" font-size="11" fill="#59636e">From bench/results/release-metrics.json and bench/results/version-delta.json.</text>
   </g>
 </svg>
