@@ -1,8 +1,6 @@
 use crate::analyzer::{has_accents, Analyzer, WORD_RULES};
 use crate::block_zstd::{Buffer, PackDict, Packer, UnpackDict, KEPT_ROOM};
-use crate::checked::{
-    is_damaged, prove, whole, write_sums, Checked, Damaged, SegmentSums, There, PIECE,
-};
+use crate::checked::{is_damaged, prove, whole, write_sums, Checked, Damaged, SegmentSums, There};
 use crate::clock::Ticks;
 use crate::codec::{
     pack_bm25f_tf, pack_bm25f_tf_3_norms, text_of, unpack_part, zstd_decompress_into, ListEncoder,
@@ -363,84 +361,98 @@ fn read_packed_bits(raw: &[u8], bit: usize, width: u32) -> u64 {
     (u64::from_le_bytes(buf) >> (bit & 7)) & ((1u64 << width) - 1)
 }
 
-/// External IDs of one segment, for reading many of them. A packed segment (`DOCID_MODE_PACKED`)
-/// decodes from the checked pieces of its offset stream: each piece is verified only when an ID
-/// in it is first read, the verified piece is reused while reads stay in it, and a damaged piece
-/// rejects only the IDs in it. Construction verifies nothing. Other modes fall back to
-/// [`StoredSegment::external_id`].
+/// `ids` in the order that [`StoredSegment::find_sorted`] takes, for callers that need no numbers.
+pub(crate) fn ids_to_find(ids: impl Iterator<Item = u64>) -> Vec<(u64, u32)> {
+    let mut ids: Vec<(u64, u32)> = ids.map(|id| (id, 0)).collect();
+    ids.sort_unstable();
+    ids
+}
+
+/// Reads many values of one packed stream of `docids.bin`, in any order. A damaged piece of the file
+/// ends only the requests that read a value in it.
+struct PackedReader<'a> {
+    file: &'a Checked,
+    /// The file, of which nothing is used before `file` has checked it.
+    raw: &'a [u8],
+    /// Where the stream starts in the file.
+    base: usize,
+    width: usize,
+}
+
+impl<'a> PackedReader<'a> {
+    fn new(seg: &'a StoredSegment, base: usize, width: u32) -> Self {
+        Self { file: &seg.docids, raw: seg.docids.raw(), base, width: width as usize }
+    }
+
+    #[expect(clippy::inline_always, reason = "a call takes longer than reading the value")]
+    #[inline(always)]
+    fn get(&self, idx: usize) -> u64 {
+        let bit = idx * self.width;
+        let from = self.base + (bit >> 3);
+        let word = match self.raw.get(from..).and_then(|bytes| bytes.first_chunk()) {
+            Some(word) if self.file.was_right(from, 8) => *word,
+            _ => self.file.number(from),
+        };
+        (u64::from_le_bytes(word) >> (bit & 7)) & ((1u64 << self.width) - 1)
+    }
+}
+
+/// External IDs of one segment, for reading many of them: see [`PackedReader`]. A segment that is not
+/// packed reads each with [`StoredSegment::external_id`].
 pub(crate) struct ExtIdDecoder<'a> {
     seg: &'a StoredSegment,
-    /// Packed offset width and its mask; `None` outside packed mode.
-    packed: Option<(u32, u64)>,
-    /// Bytes in the packed offset stream.
-    stream_len: usize,
-    /// The piece the last read verified: its first file byte and its bytes.
-    piece: Option<(usize, &'a [u8])>,
+    packed: Option<PackedReader<'a>>,
 }
 
 impl<'a> ExtIdDecoder<'a> {
     pub(crate) fn new(seg: &'a StoredSegment) -> Self {
-        let width = seg.docids_bits;
-        let packed = (seg.docids_mode == DOCID_MODE_PACKED).then(|| {
-            let mask = if width == 0 { 0 } else { (1u64 << width) - 1 };
-            (width, mask)
-        });
-        Self {
-            seg,
-            packed,
-            stream_len: packed_ids_len(seg.meta.doc_count as usize, width),
-            piece: None,
+        let packed = (seg.docids_mode == DOCID_MODE_PACKED)
+            .then(|| PackedReader::new(seg, DOCID_FILE_HDR, seg.docids_bits));
+        Self { seg, packed }
+    }
+
+    #[inline]
+    pub(crate) fn external_id(&self, internal_doc: u32) -> u64 {
+        match &self.packed {
+            None => self.seg.external_id(internal_doc),
+            Some(packed) => self.seg.min_ext_id + packed.get(internal_doc as usize),
+        }
+    }
+}
+
+/// The documents of one segment in the order of their IDs, for reading many of them.
+pub(crate) struct ByIdRank<'a> {
+    ids: ExtIdDecoder<'a>,
+    order: Option<PackedReader<'a>>,
+}
+
+impl<'a> ByIdRank<'a> {
+    pub(crate) fn new(seg: &'a StoredSegment) -> Self {
+        let order = (seg.docids_mode == DOCID_MODE_PACKED && !seg.docids_monotonic)
+            .then(|| PackedReader::new(seg, seg.docids_perm_offset, seg.docids_perm_bits));
+        Self { ids: seg.ext_id_decoder(), order }
+    }
+
+    #[inline]
+    pub(crate) fn doc(&self, rank: usize) -> u32 {
+        let seg = self.ids.seg;
+        match &self.order {
+            Some(order) => seg.doc_in_range(order.get(rank) as u32),
+            None if seg.docids_monotonic => rank as u32,
+            None => seg.doc_at_id_rank(rank),
         }
     }
 
     #[inline]
-    pub(crate) fn external_id(&mut self, internal_doc: u32) -> u64 {
-        match self.packed {
-            None => self.seg.external_id(internal_doc),
-            Some((0, _)) => self.seg.min_ext_id,
-            Some((width, mask)) => {
-                let bit = internal_doc as usize * width as usize;
-                let window = self.window(bit >> 3);
-                self.seg.min_ext_id + ((u64::from_le_bytes(window) >> (bit & 7)) & mask)
-            }
-        }
+    pub(crate) fn id(&self, doc: u32) -> u64 {
+        self.ids.external_id(doc)
     }
 
-    /// The 8 bytes at stream byte `byte`, from the cached piece when it covers them, else from
-    /// the piece's verified slice; a window straddling a piece boundary takes the checked read,
-    /// which verifies exactly the pieces it spans. Past the stream is the zero padding.
-    fn window(&mut self, byte: usize) -> [u8; 8] {
-        if byte >= self.stream_len {
-            return [0; 8];
-        }
-        let from = DOCID_FILE_HDR + byte;
-        let piece_start = from / PIECE * PIECE;
-        if let Some((start, bytes)) = self.piece {
-            if start == piece_start {
-                return match bytes
-                    .get(from - start..from - start + 8)
-                    .and_then(|w| w.first_chunk::<8>())
-                {
-                    Some(w) => *w,
-                    None => self.checked_window(from),
-                };
-            }
-        }
-        let end =
-            (piece_start + PIECE).min(DOCID_FILE_HDR + self.stream_len).min(self.seg.docids.len());
-        let bytes = self.seg.docids.slice(piece_start, end - piece_start);
-        self.piece = Some((piece_start, bytes));
-        match bytes
-            .get(from - piece_start..from - piece_start + 8)
-            .and_then(|w| w.first_chunk::<8>())
-        {
-            Some(w) => *w,
-            None => self.checked_window(from),
-        }
-    }
-
-    fn checked_window(&self, from: usize) -> [u8; 8] {
-        *self.seg.docids.slice(from, 8).first_chunk().unwrap()
+    /// The ID at a place in the order, and its document.
+    #[inline]
+    fn at(&self, rank: usize) -> (u64, u32) {
+        let doc = self.doc(rank);
+        (self.id(doc), doc)
     }
 }
 
@@ -4861,6 +4873,12 @@ impl StoredSegment {
             let p = self.docids_perm_offset + rank * 4;
             u32::from_le_bytes(self.docids.number(p))
         };
+        self.doc_in_range(doc)
+    }
+
+    /// `doc`, which the order of the IDs named. Ends the request when there is no such document.
+    #[inline]
+    fn doc_in_range(&self, doc: u32) -> u32 {
         if doc >= self.meta.doc_count {
             self.docids.why("docids.bin permutation entry out of range").stop();
         }
@@ -4901,8 +4919,8 @@ impl StoredSegment {
     }
 
     /// Finds many IDs at once. `ids` ascend, each with a number of the caller's; `found` gets that
-    /// number and the document. Reads this segment's IDs in order when that takes fewer steps than
-    /// a search for each.
+    /// number and the document. Each search goes on from the place of the one before, in steps that
+    /// double, so IDs that follow each other take one step each and few IDs take few steps.
     pub fn find_sorted(&self, ids: &[(u64, u32)], mut found: impl FnMut(u32, u32)) {
         let n = self.meta.doc_count as usize;
         if n == 0 {
@@ -4913,29 +4931,39 @@ impl StoredSegment {
         if from >= to {
             return;
         }
-        let ids = &ids[from..to];
-        if self.docids_mode == DOCID_MODE_CONSECUTIVE || ids.len() < n / 16 {
-            for &(id, caller) in ids {
-                if let Some(internal) = self.find_internal_id_by_ext_id(id) {
-                    found(caller, internal);
-                }
-            }
-            return;
-        }
-        let at = |rank: usize| {
-            let internal =
-                if self.docids_monotonic { rank as u32 } else { self.doc_at_id_rank(rank) };
-            (self.external_id(internal), internal)
-        };
+        let by_rank = ByIdRank::new(self);
         let mut rank = 0;
-        let (mut here, mut internal) = at(0);
-        for &(id, caller) in ids {
-            while here < id {
-                rank += 1;
-                if rank == n {
+        let (mut here, mut internal) = by_rank.at(0);
+        for &(id, caller) in &ids[from..to] {
+            if here < id {
+                // The ID at `low` is smaller, and the one at `high` is not.
+                let (mut low, mut step) = (rank, 1);
+                let mut high = loop {
+                    let next = low + step;
+                    if next >= n {
+                        break n;
+                    }
+                    (here, internal) = by_rank.at(next);
+                    if here >= id {
+                        break next;
+                    }
+                    low = next;
+                    step *= 2;
+                };
+                while high - low > 1 {
+                    let middle = low.midpoint(high);
+                    let at = by_rank.at(middle);
+                    if at.0 < id {
+                        low = middle;
+                    } else {
+                        high = middle;
+                        (here, internal) = at;
+                    }
+                }
+                if high == n {
                     return;
                 }
-                (here, internal) = at(rank);
+                rank = high;
             }
             if here == id {
                 found(caller, internal);
@@ -4983,11 +5011,8 @@ impl StoredSegment {
             }
             return;
         }
-        let at = |rank: usize| {
-            let internal =
-                if self.docids_monotonic { rank as u32 } else { self.doc_at_id_rank(rank) };
-            (self.external_id(internal), internal)
-        };
+        let by_rank = ByIdRank::new(self);
+        let at = |rank: usize| by_rank.at(rank);
         let first = clipped[0];
         ticks.tick(1);
         let (mut lo, mut hi) = (0usize, n);
@@ -5426,12 +5451,66 @@ mod tests {
             build_segment_from_docs(&docs, &seg_dir, &IndexSchema::default(), 1).unwrap();
             let segment = MmapSegment::open(&seg_dir).unwrap();
             assert_eq!(segment.docids_mode, super::DOCID_MODE_PACKED);
-            let mut decoded = segment.ext_id_decoder();
+            let decoded = segment.ext_id_decoder();
             for internal in 0..segment.meta.doc_count {
                 assert_eq!(decoded.external_id(internal), segment.external_id(internal));
             }
             // A doc past the end reads the zero padding instead of panicking.
             let _ = decoded.external_id(segment.meta.doc_count);
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        result.unwrap();
+    }
+
+    /// IDs in order, in runs, spread out or packed: many are looked up as one is, whether there or not,
+    /// asked for twice or outside of all.
+    #[test]
+    fn many_ids_are_found_as_one_is() {
+        use super::{ids_to_find, MmapSegment};
+        let dir = std::env::temp_dir().join(format!("talon-find-many-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let result = std::panic::catch_unwind(|| {
+            let orders: [fn(u64) -> u64; 4] = [
+                |i| 100 + i,
+                |i| 100 + i * 3,
+                |i| 100 + (i * 7919) % 30_011,
+                |i| 100 + ((i * 7919) % 30_011) * (1 << 40),
+            ];
+            for (nth, id_of) in orders.into_iter().enumerate() {
+                for count in [1, 2, 3_000] {
+                    let docs: Vec<DocInput> = (0..count)
+                        .map(|i| DocInput {
+                            id: id_of(i),
+                            title: "mug".into(),
+                            ..DocInput::default()
+                        })
+                        .collect();
+                    let seg_dir = dir.join(format!("seg_{nth}_{count}"));
+                    build_segment_from_docs(&docs, &seg_dir, &IndexSchema::default(), 1).unwrap();
+                    let seg = MmapSegment::open(&seg_dir).unwrap();
+                    let (first, last) = (seg.min_ext_id, seg.max_ext_id);
+                    let there: Vec<u64> = docs.iter().map(|doc| doc.id).collect();
+                    let gaps = there.iter().map(|id| id + 1);
+                    let asked = [
+                        vec![],
+                        vec![first],
+                        vec![last, last],
+                        vec![0, first - 1, last + 1, u64::MAX],
+                        there.iter().copied().chain(gaps).chain([0, u64::MAX]).collect(),
+                        there.iter().copied().step_by(97).chain([last]).collect(),
+                    ];
+                    for ids in asked {
+                        let ids = ids_to_find(ids.into_iter());
+                        let mut found = Vec::new();
+                        seg.find_sorted(&ids, |_, doc| found.push(doc));
+                        let one_by_one: Vec<u32> = ids
+                            .iter()
+                            .filter_map(|&(id, _)| seg.find_internal_id_by_ext_id(id))
+                            .collect();
+                        assert_eq!(found, one_by_one, "{nth}, {count}");
+                    }
+                }
+            }
         });
         let _ = std::fs::remove_dir_all(&dir);
         result.unwrap();
@@ -5466,7 +5545,7 @@ mod tests {
                     .filter(|&i| (DOCID_FILE_HDR + i * width / 8) % PIECE > PIECE - 8)
                     .count();
                 assert!(straddles > 0, "the corpus must straddle a piece boundary");
-                let mut decoded = segment.ext_id_decoder();
+                let decoded = segment.ext_id_decoder();
                 for internal in 0..segment.meta.doc_count {
                     assert_eq!(decoded.external_id(internal), segment.external_id(internal));
                 }
@@ -5480,7 +5559,7 @@ mod tests {
             std::fs::write(&docids, &bytes).unwrap();
             let segment = MmapSegment::open(&damaged_dir).unwrap();
             // Constructing a decoder verifies nothing, and an ID in piece 0 still reads.
-            let mut decoded = segment.ext_id_decoder();
+            let decoded = segment.ext_id_decoder();
             assert_eq!(decoded.external_id(0), segment.external_id(0));
             // Doc 9396's window covers file byte 20,000, so reading it is rejected.
             let hit = std::panic::catch_unwind(AssertUnwindSafe(|| decoded.external_id(9396)));

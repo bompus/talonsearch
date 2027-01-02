@@ -649,10 +649,11 @@ impl EngineCore {
             let file = self.persist_kept_tombstone(next_gen, entry, ts, &mut next)?;
             next.push(entry.name.clone(), file, Arc::clone(seg), ts.persisted());
         }
+        let gone = crate::segment::ids_to_find(gone.iter().copied());
         for (name, seg) in &built.segments {
             // The next WAL names these documents, so reopening the index marks them again.
-            let dead: Vec<u32> =
-                gone.iter().filter_map(|&id| seg.find_internal_id_by_ext_id(id)).collect();
+            let mut dead = Vec::new();
+            seg.find_sorted(&gone, |_, internal| dead.push(internal));
             let ts = SegmentTombstones::empty();
             let ts = ts.with_added(&dead).unwrap_or(ts);
             next.push(name.clone(), None, Arc::clone(seg), ts);

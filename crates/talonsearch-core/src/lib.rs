@@ -801,12 +801,13 @@ fn apply_ext_tombstones(
     tombstones: Vec<SegmentTombstones>,
     ids: &KeyedSet<u64>,
 ) -> Vec<SegmentTombstones> {
+    let ids = segment::ids_to_find(ids.iter().copied());
     segments
         .iter()
         .zip(tombstones)
         .map(|(seg, ts)| {
-            let dead: Vec<u32> =
-                ids.iter().filter_map(|&id| seg.find_internal_id_by_ext_id(id)).collect();
+            let mut dead = Vec::new();
+            seg.find_sorted(&ids, |_, internal| dead.push(internal));
             ts.with_added(&dead).unwrap_or(ts)
         })
         .collect()
@@ -2558,17 +2559,12 @@ impl EngineCore {
             }));
             return;
         }
+        let ids = segment::ids_to_find(tombstone_ids.iter().copied());
         let mut next_ts: Vec<SegmentTombstones> = Vec::with_capacity(cur.tombstones.len());
         let mut any_changed = false;
         for (seg, existing) in cur.segments.iter().zip(&cur.tombstones) {
             let mut added: Vec<u32> = Vec::new();
-            for &id in tombstone_ids {
-                if let Some(internal) = seg.find_internal_id_by_ext_id(id) {
-                    if !existing.contains(internal) {
-                        added.push(internal);
-                    }
-                }
-            }
+            seg.find_sorted(&ids, |_, internal| added.push(internal));
             if let Some(updated) = existing.with_added(&added) {
                 any_changed = true;
                 next_ts.push(updated);

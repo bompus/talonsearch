@@ -5,7 +5,7 @@
 //! segment (`file`). There every value is a number: a text is its place in a list of texts, a date its
 //! seconds since 1970. Yes and no are the texts `true` and `false`. So all filters end as ranges of numbers (`filter`).
 
-mod bits;
+pub(crate) mod bits;
 mod counts;
 mod few;
 pub(crate) mod file;

@@ -17,7 +17,7 @@ use super::FieldKind;
 use crate::analyzer::lowercase;
 use crate::clock::{Clock, Ticks};
 use crate::column::BLOCK;
-use crate::segment::{ExtIdDecoder, MmapSegment};
+use crate::segment::{ByIdRank, ExtIdDecoder, MmapSegment};
 use roaring::RoaringBitmap;
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -479,7 +479,7 @@ impl<'a> SegmentOrder<'a> {
     /// `tie` with the ID read through a bulk decoder, for loops over many documents. Callers
     /// pass `None` (and build no decoder) when the ID does not decide, so nothing is read.
     #[inline]
-    fn tie_decoded(&self, ids: Option<&mut ExtIdDecoder<'_>>, doc: u32) -> u64 {
+    fn tie_decoded(&self, ids: Option<&ExtIdDecoder<'_>>, doc: u32) -> u64 {
         match (self.order.by_id(), ids) {
             (Some(_), Some(ids)) => self.order.tie(ids.external_id(doc), 0),
             (Some(_), None) => self.order.tie(self.seg.external_id(doc), 0),
@@ -566,10 +566,10 @@ impl<'a> SegmentOrder<'a> {
             }
         }
         let mut first = FirstTies::new(count);
-        let mut ids = self.order.by_id().map(|_| self.seg.ext_id_decoder());
+        let ids = self.order.by_id().map(|_| self.seg.ext_id_decoder());
         for docs in self.ticks.pieces(docs) {
             docs.for_each(|doc| {
-                let tie = self.tie_decoded(ids.as_mut(), doc);
+                let tie = self.tie_decoded(ids.as_ref(), doc);
                 if after.is_none_or(|after| after.is_before_tie(tie)) {
                     first.offer(tie, doc);
                 }
@@ -591,7 +591,8 @@ impl<'a> SegmentOrder<'a> {
         is_in: impl Fn(u32) -> bool,
     ) -> Option<Vec<u32>> {
         let all = self.seg.meta.doc_count as usize;
-        let at = |n| self.seg.doc_at_id_rank(if descending { all - 1 - n } else { n });
+        let by_rank = ByIdRank::new(self.seg);
+        let at = |n| by_rank.doc(if descending { all - 1 - n } else { n });
         let (mut from, mut to) = (0, if after.is_some() { all } else { 0 });
         while from < to {
             let middle = from.midpoint(to);
@@ -601,7 +602,9 @@ impl<'a> SegmentOrder<'a> {
                 from = middle + 1;
             }
         }
-        let end = all.min(from.saturating_add(count + len as usize / 4));
+        // Spread out evenly, they take half of this way.
+        let way = self.way_to(count, len) as usize * 2;
+        let end = all.min(from.saturating_add(count + way));
         let mut page = Vec::with_capacity(count.min(end - from));
         for n in self.ticks.each(from..end) {
             #[cfg(test)]
@@ -617,10 +620,15 @@ impl<'a> SegmentOrder<'a> {
         (end == all).then_some(page)
     }
 
+    /// How many documents in the order of their IDs have `count` of `len` among them, when those are spread out evenly.
+    fn way_to(&self, count: usize, len: u64) -> u64 {
+        (count as u64).min(len) * u64::from(self.seg.meta.doc_count) / len.max(1)
+    }
+
     /// Whether going through all documents in the order of their IDs meets `count` of `len` sooner than reading
     /// the ID of each.
     fn are_many(&self, len: u64, count: usize) -> bool {
-        (count as u64).min(len) * u64::from(self.seg.meta.doc_count) < len * len
+        self.way_to(count, len) < len
     }
 
     /// `first_by_tie` for those of a stored set that were found.
@@ -650,9 +658,9 @@ impl<'a> SegmentOrder<'a> {
         // Few enough for one look before them.
         self.ticks.tick_list(len as u32);
         let mut first = FirstTies::new(count);
-        let mut ids = self.order.by_id().map(|_| self.seg.ext_id_decoder());
+        let ids = self.order.by_id().map(|_| self.seg.ext_id_decoder());
         found.each_in(set, |doc| {
-            let tie = self.tie_decoded(ids.as_mut(), doc);
+            let tie = self.tie_decoded(ids.as_ref(), doc);
             if after.is_none_or(|after| after.is_before_tie(tie)) {
                 first.offer(tie, doc);
             }

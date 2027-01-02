@@ -16,9 +16,10 @@ use crate::codec::DecodedPosBlock;
 use crate::combined::{needs_cjk_fuzzy_plan, prepare_request};
 use crate::doc::{FieldMask, FieldWeights, QueryKind, SearchRequest, SimilarWords, SortBy};
 use crate::memtable::{count_field_tfs, L0Exclude, L0Hit, L0Memtable};
+use crate::own::bits::Words;
 use crate::packing::{BitPacker, BitPacker4x};
 use crate::schema::IndexSchema;
-use crate::segment::{CachedFilter, MmapSegment, SegmentTombstones};
+use crate::segment::{ByIdRank, CachedFilter, MmapSegment, SegmentTombstones};
 use crate::{EngineCore, EngineSnapshot};
 use rayon::prelude::*;
 use roaring::RoaringBitmap;
@@ -1207,7 +1208,7 @@ enum Rest {
     /// The documents of a segment that are in the order of their IDs.
     InOrder(Arc<MmapSegment>, roaring::bitmap::IntoIter),
     /// Those of any other, from this place in the order of the IDs on.
-    ByRank(Arc<MmapSegment>, RoaringBitmap, usize),
+    ByRank(Arc<MmapSegment>, Words, usize),
 }
 
 impl Source {
@@ -1219,6 +1220,7 @@ impl Source {
             ahead.extend(docs.iter().map(|d| seg.external_id(d)));
             crate::sort::unstable(&mut ahead);
         } else {
+            let docs = Words::of(&docs, seg.meta.doc_count);
             rest = Rest::ByRank(seg, docs, 0);
         }
         Self { ahead, at: 0, rest }
@@ -1233,15 +1235,17 @@ impl Source {
             match &mut self.rest {
                 Rest::Nothing => {}
                 Rest::InOrder(seg, docs) => {
-                    self.ahead.extend(docs.take(block).map(|d| seg.external_id(d)));
+                    let ids = seg.ext_id_decoder();
+                    self.ahead.extend(docs.take(block).map(|d| ids.external_id(d)));
                 }
                 Rest::ByRank(seg, docs, rank) => {
                     let end = seg.meta.doc_count as usize;
+                    let by_rank = ByIdRank::new(seg);
                     while *rank < end && self.ahead.len() < block {
-                        let doc = seg.doc_at_id_rank(*rank);
+                        let doc = by_rank.doc(*rank);
                         *rank += 1;
-                        if docs.contains(doc) {
-                            self.ahead.push(seg.external_id(doc));
+                        if docs.has(doc) {
+                            self.ahead.push(by_rank.id(doc));
                         }
                     }
                 }

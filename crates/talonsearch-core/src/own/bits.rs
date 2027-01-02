@@ -147,7 +147,8 @@ impl Words {
         self.bits.get(at * PART_WORDS..(at + 1) * PART_WORDS)
     }
 
-    pub(super) fn has(&self, doc: u32) -> bool {
+    #[inline]
+    pub(crate) fn has(&self, doc: u32) -> bool {
         let at = doc as usize & 0xffff;
         self.part((doc >> 16) as usize).is_some_and(|words| words[at / 64] >> (at % 64) & 1 == 1)
     }

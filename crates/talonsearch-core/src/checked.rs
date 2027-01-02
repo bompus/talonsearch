@@ -731,7 +731,7 @@ impl Checked {
 
     /// Whether bytes that lie in one piece were checked before.
     #[inline]
-    fn was_right(&self, from: usize, len: usize) -> bool {
+    pub(crate) fn was_right(&self, from: usize, len: usize) -> bool {
         let Some(sums) = &self.sums else { return true };
         let piece = from / PIECE;
         let word = sums.right.get(piece / 64).map_or(0, |word| word.load(Ordering::Relaxed));
