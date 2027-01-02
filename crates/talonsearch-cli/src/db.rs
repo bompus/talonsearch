@@ -324,9 +324,9 @@ impl Database {
         skipped: &SkippedRows,
         on_doc: impl FnMut(DocInput) -> io::Result<()>,
     ) -> io::Result<()> {
-        let now = SkippedRows::default();
+        let now = skipped.for_read();
         self.read_rows(src, mapper, None, Some(&now), on_doc)?;
-        skipped.set(now.count());
+        skipped.take(&now);
         Ok(())
     }
 

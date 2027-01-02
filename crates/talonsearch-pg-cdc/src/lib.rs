@@ -907,7 +907,10 @@ impl CdcProcessor {
         let Some(rel) = self.relations.get(&rel_id) else {
             return Ok(None);
         };
-        let key = current_cell(tuple, old_tuple, rel.layout.id_index()).unwrap_or_default();
+        let Some(key) = current_cell(tuple, old_tuple, rel.layout.id_index()) else {
+            // Says why the row has no ID, by which it could be read.
+            return self.extract_engine_and_id(rel_id, tuple, old_tuple).map(|_| None);
+        };
         let Some(fetch) = &self.fetch_row else {
             let reason = if rel.missing_filter_col {
                 "a mapped or filter column omitted from the WAL relation (for example, a generated column or publication column list)"
@@ -2238,6 +2241,7 @@ mod tests {
 
     #[test]
     fn a_row_that_cannot_become_a_document_is_left_out() {
+        use std::sync::atomic::{AtomicU64, Ordering};
         let dir = std::env::temp_dir().join(format!("talon_pg_bad_row_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let schema: IndexSchema =
@@ -2249,21 +2253,22 @@ mod tests {
             ..TableMapping::default()
         };
         let mut proc = CdcProcessor::new_multi(vec![(map, Arc::clone(&engine))], None).unwrap();
-        proc.apply_message(PgOutputMsg::Relation {
+        let relation = |replica_identity, columns| PgOutputMsg::Relation {
             rel_id: 7,
             namespace: "public".into(),
             name: "items".into(),
-            replica_identity: b'd',
-            columns: [("id", 20, 1), ("name", 25, 0), ("sold_at", 25, 0)]
-                .map(|(name, type_oid, flags)| crate::pgoutput::ColumnDef {
+            replica_identity,
+            columns: [("id", 20, 1), ("name", 25, 0), ("sold_at", 25, 0)][..columns]
+                .iter()
+                .map(|&(name, type_oid, flags)| crate::pgoutput::ColumnDef {
                     flags,
                     name: name.into(),
                     type_oid,
                     type_mod: -1,
                 })
-                .into(),
-        })
-        .unwrap();
+                .collect(),
+        };
+        proc.apply_message(relation(b'd', 3)).unwrap();
         let text = |s: &str| TupleValue::Text(s.into());
         let row = |id: &str, date: &str| vec![text(id), text("Lamp"), text(date)];
         let key = |id: &str| vec![text(id), TupleValue::Null, TupleValue::Null];
@@ -2287,6 +2292,25 @@ mod tests {
             proc.apply_message(PgOutputMsg::Delete { rel_id: 7, key_tuple: key(id) }).unwrap();
         }
         assert!(has(2));
+
+        // A row that is to be read, as `sold_at` is not in the change, and that has no ID to read it by.
+        let asked = Arc::new(AtomicU64::new(0));
+        let fetched = Arc::clone(&asked);
+        proc.set_fetch_row(Arc::new(move |_, _, _, _| {
+            fetched.fetch_add(1, Ordering::Relaxed);
+            Ok((None, 0))
+        }));
+        proc.apply_message(relation(b'f', 2)).unwrap();
+        proc.relations.get_mut(&7).unwrap().missing_filter_col = true;
+        let short = |id| vec![id, text("Lamp")];
+        let before = skipped.count();
+        proc.apply_message(insert(short(TupleValue::Null))).unwrap();
+        proc.apply_message(update(Some(short(text("2"))), short(TupleValue::Null))).unwrap();
+        assert_eq!((has(2), skipped.count() - before), (false, 2));
+        let unknown = update(None, short(TupleValue::UnchangedToast));
+        let err = proc.apply_message(unknown).unwrap_err().to_string();
+        assert!(err.contains("REPLICA IDENTITY"), "{err}");
+        assert_eq!(asked.load(Ordering::Relaxed), 0);
         drop((proc, engine));
         let _ = fs::remove_dir_all(&dir);
     }

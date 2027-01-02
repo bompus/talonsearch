@@ -715,13 +715,14 @@ fn table_oid_sql(schema: &str, table: &str) -> String {
     )
 }
 
-/// Reads one row by primary key, for changes that leave out a value the index does not hold.
+/// Reads one row by primary key, for changes that leave out a value the index does not hold. Inside is
+/// what is wrong with the row, and around it what is wrong with the connection.
 fn fetch_row(
     stream: &mut PgStream,
     m: &TableMapping,
     reader: &RowReader,
     id: &str,
-) -> io::Result<Option<DocInput>> {
+) -> io::Result<io::Result<Option<DocInput>>> {
     let sql = format!(
         "SELECT * FROM {}.{} WHERE {} = $1",
         quote_pg_ident(&m.schema),
@@ -734,12 +735,11 @@ fn fetch_row(
         let layout = reader.layout(&m.table, cols, false)?;
         let cell = |i: usize| row.get(i).and_then(|v| v.as_deref()).map(Cow::Borrowed);
         if !reader.is_excluded(&layout, cell) {
-            // After the last row, so that the connection stays usable.
             out = Some(reader.read_doc(&layout, cell));
         }
         Ok(())
     })?;
-    out.transpose()
+    Ok(out.transpose())
 }
 
 /// Waits until queries see every commit that is in the server's log now. Call before reading a table
@@ -974,7 +974,7 @@ impl RowSource {
         id: &str,
         xid: u32,
     ) -> io::Result<(Option<DocInput>, u64)> {
-        self.read(xid, |stream| {
+        let (doc, read_to) = self.read(xid, |stream| {
             let doc = fetch_row(stream, m, reader, id)?;
             // After the row, which may be newer than the change that asked for it. Only `serve` compares it.
             let mut read_to = 0;
@@ -986,7 +986,8 @@ impl RowSource {
                 })?;
             }
             Ok((doc, read_to))
-        })
+        })?;
+        Ok((doc?, read_to))
     }
 
     fn oid(&self, m: &TableMapping, xid: u32) -> io::Result<Option<u32>> {

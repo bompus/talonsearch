@@ -647,10 +647,14 @@ fn bad_row(msg: String) -> io::Error {
 
 /// Counts the rows that an index leaves out since its source was last read whole.
 #[derive(Debug, Clone, Default)]
-pub struct SkippedRows(Arc<AtomicU64>);
+pub struct SkippedRows {
+    count: Arc<AtomicU64>,
+    /// All since a read of the whole source left out none. A source can be read each second.
+    seen: Arc<AtomicU64>,
+}
 
 impl SkippedRows {
-    /// How many skipped rows of one count the log names. After that, each time the count doubles.
+    /// How many skipped rows the log names. After that, one each time their number doubles.
     const NAMED: u64 = 10;
 
     /// Counts the row that `e` is about. Any other error is given back.
@@ -658,8 +662,9 @@ impl SkippedRows {
         if e.get_ref().and_then(|e| e.downcast_ref::<BadRow>()).is_none() {
             return Err(e);
         }
-        let n = self.0.fetch_add(1, Ordering::Relaxed) + 1;
-        if n <= Self::NAMED || n.is_power_of_two() {
+        let n = self.count.fetch_add(1, Ordering::Relaxed) + 1;
+        let seen = self.seen.fetch_add(1, Ordering::Relaxed) + 1;
+        if seen <= Self::NAMED || seen.is_power_of_two() {
             talonsearch_core::log!(
                 "talonsearch: {label}: {e}, so the index leaves this row out ({n} left out)"
             );
@@ -668,17 +673,27 @@ impl SkippedRows {
     }
 
     pub fn count(&self) -> u64 {
-        self.0.load(Ordering::Relaxed)
+        self.count.load(Ordering::Relaxed)
     }
 
-    /// Takes the count of a new read of the whole source.
-    pub fn set(&self, n: u64) {
-        self.0.store(n, Ordering::Relaxed);
+    /// A count of its own for a new read of the whole source.
+    #[must_use]
+    pub fn for_read(&self) -> Self {
+        Self { count: Arc::default(), seen: Arc::clone(&self.seen) }
+    }
+
+    /// Takes the count of that read, which is done.
+    pub fn take(&self, read: &Self) {
+        let n = read.count();
+        self.count.store(n, Ordering::Relaxed);
+        if n == 0 {
+            self.seen.store(0, Ordering::Relaxed);
+        }
     }
 
     /// The count itself, for the status of a server.
     pub fn counter(&self) -> Arc<AtomicU64> {
-        Arc::clone(&self.0)
+        Arc::clone(&self.count)
     }
 }
 
@@ -1605,5 +1620,21 @@ mod tests {
         assert!(
             missing.contains("no column `status`") || missing.contains("no column `deleted_at`")
         );
+    }
+
+    /// A source that is read each second would fill the log with its bad rows.
+    #[test]
+    fn skipped_rows_are_counted_for_each_read_and_named_once() {
+        let skipped = SkippedRows::default();
+        let seen = || skipped.seen.load(Ordering::Relaxed);
+        for round in 1..=3 {
+            let read = skipped.for_read();
+            (0..4).for_each(|_| read.skip("table t", bad_row("no".into())).unwrap());
+            skipped.take(&read);
+            assert_eq!((skipped.count(), seen()), (4, round * 4));
+        }
+        assert!(skipped.skip("table t", invalid("not a row".into())).is_err());
+        skipped.take(&skipped.for_read());
+        assert_eq!((skipped.count(), seen()), (0, 0));
     }
 }
