@@ -1246,6 +1246,23 @@ fn rank_with_own(
     limit: usize,
     recorder: Option<&Recorder>,
 ) -> io::Result<(Ranked, OwnAnswer)> {
+    // A profile says what each segment had, so that search looks at each.
+    let all = if recorder.is_none() { pages::all_by_id(part, req, limit) } else { None };
+    if let Some(hits) = all {
+        let mut sorted: Vec<_> = hits.iter().copied().map(SortedHit::by_id).collect();
+        let next = next_page(&[part], schema, &mut sorted, req, limit)?;
+        let live = part.live_docs();
+        let words = SearchedWords { total_corpus_docs: live.max(1), ..SearchedWords::none() };
+        let ranked = Ranked {
+            hits,
+            total_hits: live.into(),
+            facets: None,
+            matched: None,
+            words,
+            group_overflow: false,
+        };
+        return Ok((ranked, (None, next)));
+    }
     let (mut ranked, to_count) = rank_and_match(
         req,
         |req| {

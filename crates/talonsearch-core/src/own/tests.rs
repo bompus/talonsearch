@@ -1524,6 +1524,133 @@ fn a_value_that_no_hit_has_costs_no_look_at_every_document() {
     assert_eq!(passed(json!({})), right(0));
 }
 
+/// First pages, and those after any ID, there or not, are what a look at every document gives: with filters whose documents lie
+/// together among the IDs, spread out or few, in segments and in memory, where many are replaced or deleted.
+#[test]
+fn a_page_after_any_id_is_that_of_a_look_at_every_document() {
+    const DOCS: usize = 3_000;
+    let dir = TempDir::new("after_any");
+    let mut rng = Rng(5);
+    for round in 0..6 {
+        let schema = r#"{"fields": {"id": "id", "title": "title", "part": "filter", "price": "number", "rare": "number"}}"#;
+        let engine = TalonEngine::create_empty(
+            &dir.at(&round.to_string()),
+            serde_json::from_str(schema).unwrap(),
+        )
+        .unwrap();
+        let mut docs: BTreeMap<u64, (usize, usize, usize)> = BTreeMap::new();
+        let mut write = |rng: &mut Rng, ids: Vec<u64>| {
+            let rows = ids.into_iter().map(|id| {
+                let doc = (id as usize / 3 * 4 / DOCS, rng.below(3), rng.below(200));
+                docs.insert(id, doc);
+                // Titles in no order, or the segment would have the documents in the order of their IDs.
+                json!({ "id": id, "title": format!("mug {}", rng.below(900)), "part": format!("p{}", doc.0), "price": doc.1, "rare": doc.2 })
+            });
+            let rows: Vec<Value> = rows.collect();
+            engine.upsert(engine.mapper().docs_from_value(rows.into()).unwrap()).unwrap();
+        };
+        write(&mut rng, (0..DOCS as u64).map(|n| n * 3).collect());
+        engine.flush_l0(1).unwrap();
+        for _ in 0..round % 3 {
+            let ids = (0..150).map(|_| rng.below(DOCS * 3) as u64).collect::<BTreeSet<_>>();
+            write(&mut rng, ids.into_iter().collect());
+            if round % 2 == 0 {
+                engine.flush_l0(1).unwrap();
+            }
+        }
+        if round > 2 {
+            // In one stretch, which is most of the segment in the last round.
+            let gone = if round == 5 { 1_000..7_500 } else { 2_000..3_500 };
+            let gone: Vec<u64> = docs.range(gone).map(|(id, _)| *id).collect();
+            engine.delete_batch_live(&gone).unwrap();
+            docs.retain(|id, _| gone.binary_search(id).is_err());
+        }
+        for _ in 0..400 {
+            let (part, price, rare) = (rng.below(4), rng.below(3), rng.below(200));
+            let filter = [
+                json!({}),
+                json!({ "part": format!("p{part}") }),
+                json!({ "price": price }),
+                json!({ "rare": rare }),
+                json!({ "part": format!("p{part}"), "price": price }),
+            ];
+            let which = rng.below(5);
+            let passes = |doc: &(usize, usize, usize)| {
+                (!matches!(which, 1 | 4) || doc.0 == part)
+                    && (!matches!(which, 2 | 4) || doc.1 == price)
+                    && (which != 3 || doc.2 == rare)
+            };
+            let (by, descending) = (rng.below(3), rng.one_in(2));
+            let key = |id: u64, doc: &(usize, usize, usize)| {
+                ([0, doc.1, doc.0][by], if descending { !id } else { id })
+            };
+            let any = rng.below(DOCS * 3) as u64;
+            let after_id = [0, 1 << 60, any, any, any, any][rng.below(6)];
+            let is_first = rng.one_in(6);
+            let of_after = (part, price, rare);
+            let id = if descending { "-id" } else { "id" };
+            let (sort, after) = match by {
+                0 => (json!([id]), json!([after_id])),
+                1 => (json!(["price", id]), json!([price, after_id])),
+                _ => (json!(["part", id]), json!([format!("p{part}"), after_id])),
+            };
+            let limit = [1, 10, 100, 1_000][rng.below(4)];
+            let mut right: Vec<_> = docs
+                .iter()
+                .filter(|(_, doc)| passes(doc))
+                .map(|(id, doc)| (key(*id, doc), *id))
+                .collect();
+            let total = right.len() as u64;
+            right.sort_unstable();
+            right.retain(|(other, _)| is_first || *other > key(after_id, &of_after));
+            right.truncate(limit);
+            let mut asked =
+                json!({ "query": "*", "filter": filter[which], "sort": sort, "limit": limit });
+            if !is_first {
+                asked["after"] = after;
+            }
+            let found = engine.search(&request_of(&engine, asked.clone())).unwrap();
+            let ids: Vec<u64> = found.hits.iter().map(|hit| hit.id).collect();
+            assert_eq!(ids, right.iter().map(|(_, id)| *id).collect::<Vec<_>>(), "{asked}");
+            assert_eq!(found.total_hits, total, "{asked}");
+            assert_eq!(found.next.is_some(), ids.len() == limit, "{asked}");
+        }
+    }
+}
+
+/// The next page is found in the order of the IDs, and a filter on other IDs ends the walk soon.
+#[test]
+fn a_page_after_an_id_costs_no_look_at_every_document() {
+    let dir = TempDir::new("after_few");
+    let fields = json!({ "fields": { "id": "id", "title": "title", "half": "filter", "odd": "filter", "price": "number" } });
+    let engine =
+        TalonEngine::create_empty(&dir.at("index"), serde_json::from_value(fields).unwrap());
+    let engine = engine.unwrap();
+    let doc = |id: u64| json!({ "id": id, "title": format!("mug {}", id * 7_919 % 1_009), "half": format!("h{}", id / 4_000), "odd": id % 2 == 1, "price": id * 7_919 % 1_009 });
+    let docs: Vec<_> = (0..8_000).map(doc).collect();
+    engine.upsert(engine.mapper().docs_from_value(docs.into()).unwrap()).unwrap();
+    engine.flush_l0(1).unwrap();
+    let passed = |filter: Value, after: Option<u64>| {
+        let mut asked = json!({ "query": "*", "filter": filter, "sort": ["id"], "limit": 10 });
+        if let Some(after) = after {
+            asked["after"] = json!([after]);
+        }
+        PASSED.set(0);
+        let hits = engine.search(&request_of(&engine, asked)).unwrap().hits;
+        (hits.iter().map(|hit| hit.id).collect::<Vec<_>>(), PASSED.get())
+    };
+    assert_eq!(passed(json!({}), Some(99)), ((100..110).collect(), 0));
+    assert_eq!(passed(json!({}), None), ((0..10).collect(), 0));
+    for (after, first) in [(None, 1), (Some(99), 101)] {
+        let (ids, steps) = passed(json!({ "odd": true }), after);
+        assert_eq!(ids, (0..10).map(|n| first + n * 2).collect::<Vec<_>>());
+        assert!((1..50).contains(&steps), "{steps} documents");
+        let (ids, steps) = passed(json!({ "half": "h1" }), after);
+        assert_eq!(ids, (4_000..4_010).collect::<Vec<_>>());
+        assert!((1..1_100).contains(&steps), "{steps} documents");
+    }
+}
+
 /// A reader looks for a word with an accent beside the same letters without one. For a count and a filter
 /// it is another value.
 #[test]

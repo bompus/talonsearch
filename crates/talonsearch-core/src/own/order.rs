@@ -531,15 +531,15 @@ impl<'a> SegmentOrder<'a> {
         let Some(descending) = self.order.by_id() else {
             return docs.iter().take(count).collect();
         };
-        let is_after = |&doc: &u32| after.is_none_or(|after| after.is_before_tie(self.tie(doc)));
         if self.seg.docids_monotonic() {
             let mut docs = docs.iter();
             if after.is_some() {
+                let is_after = |doc| after.is_none_or(|after| after.is_before_tie(self.tie(doc)));
                 // Find the boundary in the segment, then skip straight to a matching document.
                 let (mut lo, mut hi) = (0, self.seg.meta.doc_count);
                 while lo < hi {
                     let mid = lo + (hi - lo) / 2;
-                    if is_after(&mid) == descending {
+                    if is_after(mid) == descending {
                         lo = mid + 1;
                     } else {
                         hi = mid;
@@ -559,51 +559,55 @@ impl<'a> SegmentOrder<'a> {
             };
         }
         if self.are_many(docs.len(), count) {
-            let Some(begin) = after else {
-                let in_order = self.all_by_id(descending);
-                return in_order.filter(|&doc| docs.contains(doc)).take(count).collect();
-            };
-            if let Some(page) = self.page_by_id(docs, count, descending, begin) {
+            let (len, all) = (docs.len(), u64::from(self.seg.meta.doc_count));
+            let is_in = |doc| len == all || docs.contains(doc);
+            if let Some(page) = self.walk_by_id(descending, after, len, count, is_in) {
                 return page;
             }
         }
         let mut first = FirstTies::new(count);
         let mut ids = self.order.by_id().map(|_| self.seg.ext_id_decoder());
         for docs in self.ticks.pieces(docs) {
-            docs.filter(is_after)
-                .for_each(|doc| first.offer(self.tie_decoded(ids.as_mut(), doc), doc));
+            docs.for_each(|doc| {
+                let tie = self.tie_decoded(ids.as_mut(), doc);
+                if after.is_none_or(|after| after.is_before_tie(tie)) {
+                    first.offer(tie, doc);
+                }
+            });
         }
         first.docs()
     }
 
-    /// Seek in the ID permutation. A gap in the matches can be arbitrarily long, so if
-    /// the next few ranks do not fill the page, let the caller read the matches instead.
+    /// The first `count` of the `len` documents that `is_in` accepts, by going through the segment in the order of
+    /// the IDs. The wanted ones can all be far away, so a long way without one ends it with `None`: then reading
+    /// the ID of each of them is faster.
     #[cold]
-    fn page_by_id(
+    fn walk_by_id(
         &self,
-        docs: &RoaringBitmap,
-        count: usize,
         descending: bool,
-        begin: Begin,
+        after: Option<Begin>,
+        len: u64,
+        count: usize,
+        is_in: impl Fn(u32) -> bool,
     ) -> Option<Vec<u32>> {
         let all = self.seg.meta.doc_count as usize;
         let at = |n| self.seg.doc_at_id_rank(if descending { all - 1 - n } else { n });
-        let (mut lo, mut hi) = (0, all);
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2;
-            if begin.is_before_tie(self.tie(at(mid))) {
-                hi = mid;
+        let (mut from, mut to) = (0, if after.is_some() { all } else { 0 });
+        while from < to {
+            let middle = from.midpoint(to);
+            if after.is_none_or(|after| after.is_before_tie(self.tie(at(middle)))) {
+                to = middle;
             } else {
-                lo = mid + 1;
+                from = middle + 1;
             }
         }
-        // Allow up to 32 probes per hit, but spend at most an eighth of a scan on gaps.
-        let len = docs.len() as usize;
-        let probes = count.saturating_mul(32).min(count + (len - count) / 8);
-        let end = all.min(lo.saturating_add(probes));
-        let mut page = Vec::with_capacity(count.min(end - lo));
-        for doc in self.ticks.each(lo..end).map(at) {
-            if len == all || docs.contains(doc) {
+        let end = all.min(from.saturating_add(count + len as usize / 4));
+        let mut page = Vec::with_capacity(count.min(end - from));
+        for n in self.ticks.each(from..end) {
+            #[cfg(test)]
+            PASSED.set(PASSED.get() + 1);
+            let doc = at(n);
+            if is_in(doc) {
                 page.push(doc);
                 if page.len() == count {
                     return Some(page);
@@ -611,18 +615,6 @@ impl<'a> SegmentOrder<'a> {
             }
         }
         (end == all).then_some(page)
-    }
-
-    /// All documents of the segment in the order of their IDs.
-    fn all_by_id(&self, descending: bool) -> impl Iterator<Item = u32> + '_ {
-        let all = self.seg.meta.doc_count as usize;
-        self.ticks
-            .each(0..all)
-            .inspect(|_| {
-                #[cfg(test)]
-                PASSED.set(PASSED.get() + 1);
-            })
-            .map(move |n| self.seg.doc_at_id_rank(if descending { all - 1 - n } else { n }))
     }
 
     /// Whether going through all documents in the order of their IDs meets `count` of `len` sooner than reading
@@ -642,15 +634,17 @@ impl<'a> SegmentOrder<'a> {
         // At most so many, as counting those that were found takes as long as reading them.
         let len = bits::len(set).min(all);
         if self.are_many(len, count) {
-            let by_id =
-                self.order.by_id().filter(|_| after.is_none() && !self.seg.docids_monotonic());
+            let by_id = self.order.by_id().filter(|_| !self.seg.docids_monotonic());
             let Some(descending) = by_id else {
                 return self.first_by_tie(&found.docs_in(set), count, after);
             };
             // Of a large set, few can have been found. Looking for those among all documents would take long.
-            if self.are_many(found.count_in(set), count) {
-                let is_in = |&doc: &u32| found.has(doc) && bits::has(set, doc);
-                return self.all_by_id(descending).filter(is_in).take(count).collect();
+            let len = found.count_in(set);
+            if self.are_many(len, count) {
+                let is_in = |doc| found.has(doc) && bits::has(set, doc);
+                if let Some(page) = self.walk_by_id(descending, after, len, count, is_in) {
+                    return page;
+                }
             }
         }
         // Few enough for one look before them.

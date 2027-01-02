@@ -13,9 +13,9 @@ use super::{
 };
 use crate::clock::{Clock, Ticks};
 use crate::combined::prepare_request;
-use crate::doc::{DocInput, QueryKind, SearchHit, SearchRequest, SortBy};
+use crate::doc::{DocInput, FilterSpec, QueryKind, SearchHit, SearchRequest, SortBy};
 use crate::memtable::TableFilter;
-use crate::own::FieldKind;
+use crate::own::{After, FieldKind, SortBy as By};
 use crate::schema::IndexSchema;
 use crate::segment::{CachedFilter, MmapSegment, SegmentTombstones};
 use crate::{EngineCore, EngineSnapshot};
@@ -437,7 +437,9 @@ impl HitPages {
         // and one that stops soon ranks few hits for nothing.
         let more = self.left.unwrap_or(self.passed.saturating_mul(2)).max(want).min(MOST_KEPT);
         if let Rest::After(id) = self.rest {
-            self.rest = Rest::ById(ById::after(id, &self.snap, &self.req, clock));
+            let descending = self.req.sort_by == SortBy::IdDesc;
+            let (part, filter) = (all_of(&self.snap, clock), &self.req.filter);
+            self.rest = Rest::ById(ById::after(Some(id), part, filter, descending, usize::MAX));
         }
         let (hits, words, last) = match &mut self.rest {
             Rest::Ranked { hits, words, last } => (hits, words, last),
@@ -473,12 +475,47 @@ impl HitPages {
     }
 }
 
+/// The first `limit` hits of a search for all documents by ID alone, which needs no set of them. `None` for any
+/// other search.
+pub(super) fn all_by_id(
+    part: Part<'_>,
+    req: &SearchRequest,
+    limit: usize,
+) -> Option<Vec<InternalHit>> {
+    let [sort] = &*req.sort else { return None };
+    let last = match &*req.after {
+        [] => None,
+        [After::Id(last)] => Some(*last),
+        _ => return None,
+    };
+    let is_plain = sort.by == By::Id
+        && matches!(req.query, QueryKind::MatchAll)
+        && req.filter.is_empty()
+        && req.exclude_terms.is_empty()
+        && req.facets.is_empty()
+        && !req.need_facets
+        && req.group_by.is_none()
+        && !req.explain
+        && req.offset == 0
+        && part.only.is_none()
+        && part.l0_excluded.is_none();
+    // Deleted documents are passed one by one, and there can be many before the next hit.
+    let few_dead = |(seg, dead): (&Arc<MmapSegment>, &SegmentTombstones)| {
+        dead.len() * 8 <= u64::from(seg.meta.doc_count)
+    };
+    if !is_plain || !part.segments.iter().zip(part.tombstones).all(few_dead) {
+        return None;
+    }
+    let hits = ById::after(last, part, &req.filter, sort.descending, limit);
+    Some(hits.take(limit).collect())
+}
+
 /// All documents that a filter allows, in the order of their IDs.
 struct ById {
     descending: bool,
     /// The segments, oldest first, then memory, each with its next document.
     sources: Vec<(usize, IdAndDoc, Source)>,
-    last: u64,
+    last: Option<u64>,
 }
 
 type IdAndDoc = (u64, u32);
@@ -501,24 +538,31 @@ impl Iterator for Source {
 }
 
 impl ById {
-    fn after(last: u64, snap: &EngineSnapshot, req: &SearchRequest, clock: &Clock) -> Self {
+    /// The caller takes `most` hits at most.
+    fn after(
+        last: Option<u64>,
+        part: Part<'_>,
+        filter: &FilterSpec,
+        descending: bool,
+        most: usize,
+    ) -> Self {
+        let Part { segments, tombstones, l0, clock, .. } = part;
         let ticks = &Ticks::new(clock);
-        let descending = req.sort_by == SortBy::IdDesc;
-        let is_after = |id: u64| if descending { id < last } else { id > last };
-        let mut sources = Vec::with_capacity(snap.segments.len() + 1);
+        let is_after =
+            |id: u64| last.is_none_or(|last| if descending { id < last } else { id > last });
+        let mut sources = Vec::with_capacity(segments.len() + 1);
         let mut add = |seg_idx: usize, mut source: Source| {
             if let Some(first) = source.next() {
                 sources.push((seg_idx, first, source));
             }
         };
-        let filter_empty = req.filter.is_empty();
-        let filter_flags =
-            if filter_empty { FilterFlags::PLAIN } else { FilterFlags::of(&req.filter) };
-        for (i, (seg, dead)) in snap.segments.iter().zip(&snap.tombstones).enumerate() {
+        let filter_empty = filter.is_empty();
+        let filter_flags = if filter_empty { FilterFlags::PLAIN } else { FilterFlags::of(filter) };
+        for (i, (seg, dead)) in segments.iter().zip(tombstones).enumerate() {
             let filter = if filter_empty {
                 None
             } else {
-                resolve_filter_with_flags(seg, &req.filter, filter_flags, ticks)
+                resolve_filter_with_flags(seg, filter, filter_flags, ticks)
             };
             let few = seg.meta.doc_count / 8;
             let live = |d: &u32| !dead.contains(*d) && is_after(seg.external_id(*d));
@@ -540,8 +584,8 @@ impl ById {
             }
         }
         let mut in_memory: Vec<IdAndDoc> = Vec::new();
-        for part in snap.l0.read().iter() {
-            let filter = TableFilter::new(part, &req.filter, ticks);
+        for part in l0.read().iter() {
+            let filter = TableFilter::new(part, filter, ticks);
             if let Some(places) = filter.included_places(part).filter(|p| p.len() < part.docs.len())
             {
                 for &place in places {
@@ -560,10 +604,8 @@ impl ById {
                 in_memory.extend(wanted.map(|(id, place)| (id, part.base + place)));
             }
         }
-        crate::sort::unstable(&mut in_memory);
-        if descending {
-            in_memory.reverse();
-        }
+        let in_memory =
+            ticks.first(in_memory, most, |a, b| if descending { b.cmp(a) } else { a.cmp(b) });
         add(usize::MAX, Source::List(in_memory.into_iter()));
         Self { descending, sources, last }
     }
@@ -587,8 +629,8 @@ impl Iterator for ById {
                 None => drop(self.sources.remove(at)),
             }
             // A document that is on its way from one source to another is in both.
-            if ext_id != self.last {
-                self.last = ext_id;
+            if self.last != Some(ext_id) {
+                self.last = Some(ext_id);
                 let (score, body_pos, sort_year) = (1.0, None, 0);
                 return Some(InternalHit {
                     ext_id,
@@ -623,24 +665,32 @@ impl Walk {
     }
 
     fn after(
-        last: u64,
+        last: Option<u64>,
         seg: &Arc<MmapSegment>,
         dead: &SegmentTombstones,
         filter: Option<CachedFilter>,
         descending: bool,
     ) -> Self {
-        let (mut from, mut to) = (0, seg.meta.doc_count as usize);
-        let end = to;
-        while from < to {
-            let middle = from.midpoint(to);
-            let id = seg.external_id(Self::doc_at(seg, middle));
-            if id < last || id == last && !descending {
-                from = middle + 1;
-            } else {
-                to = middle;
+        let end = seg.meta.doc_count as usize;
+        let ranks = if let Some(last) = last {
+            let (mut from, mut to) = (0, end);
+            while from < to {
+                let middle = from.midpoint(to);
+                let id = seg.external_id(Self::doc_at(seg, middle));
+                if id < last || id == last && !descending {
+                    from = middle + 1;
+                } else {
+                    to = middle;
+                }
             }
-        }
-        let ranks = if descending { 0..from } else { from..end };
+            if descending {
+                0..from
+            } else {
+                from..end
+            }
+        } else {
+            0..end
+        };
         let none_dead = dead.is_empty();
         Self { seg: Arc::clone(seg), dead: dead.clone(), none_dead, filter, descending, ranks }
     }

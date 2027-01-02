@@ -66,6 +66,11 @@ pub(super) struct SortedHit {
 }
 
 impl SortedHit {
+    /// A hit of a search in one index that is sorted by ID alone.
+    pub(super) const fn by_id(hit: InternalHit) -> Self {
+        Self { index: 0, hit, group: 0, values: Vec::new() }
+    }
+
     /// The values as the answer gives them, in a form that `after` takes from every client.
     pub(super) fn answer(&self, sorts: &[OwnSort], id: &Value, has_several: bool) -> Vec<Value> {
         let mut values = self.values.iter();

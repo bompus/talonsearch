@@ -80,6 +80,18 @@ pub(super) fn note_open_readers(count: usize) {
     OPEN_READERS_HIGH_WATER.set(OPEN_READERS_HIGH_WATER.get().max(count));
 }
 
+fn remove_deleted(docs: &mut RoaringBitmap, tombstones: &SegmentTombstones) {
+    if tombstones.is_empty() {
+        return;
+    }
+    // Each document that is taken out of a run splits it, which moves the runs behind it. With so many of them,
+    // one bit for each document is faster.
+    if tombstones.len() * 4_096 > docs.len() {
+        docs.remove_run_compression();
+    }
+    *docs -= tombstones.to_roaring().as_ref();
+}
+
 #[expect(clippy::too_many_arguments, reason = "internal scorer with ACL pushdown and facets")]
 pub(super) fn search_l1_match_all(
     seg: &MmapSegment,
@@ -111,17 +123,13 @@ pub(super) fn search_l1_match_all(
         let docs = filter_range.map_or(0..end, |(lo, hi)| lo..hi.saturating_add(1).min(end));
         if let Some(slot) = facet_bm_out {
             let mut matched = doc_range(docs.clone());
-            if !tombstones.is_empty() {
-                matched -= tombstones.to_roaring().as_ref();
-            }
+            remove_deleted(&mut matched, tombstones);
             *slot = Some(matched);
         }
         return match_range(seg, sort_by, docs, tombstones, limit, ticks);
     };
     let mut matched = bm.clone();
-    if !tombstones.is_empty() {
-        matched -= tombstones.to_roaring().as_ref();
-    }
+    remove_deleted(&mut matched, tombstones);
     let total = matched.len();
     let out = select_sorted_docs(seg, &matched, None, sort_by, limit, ticks);
     if let Some(slot) = facet_bm_out {
