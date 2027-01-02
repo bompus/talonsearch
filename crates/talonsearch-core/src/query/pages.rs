@@ -198,6 +198,7 @@ impl HitPages {
             return Ok((Vec::new(), None));
         }
         let clock = req.clock();
+        all_of(&snap, &clock).check_filter(&req)?;
         let (mut req, near, schema_without_synonyms) = {
             let eff = priv_schema.as_ref().unwrap_or(schema);
             with_near(&snap, eff, req, &clock)?
@@ -298,6 +299,7 @@ impl HitPages {
             None => (state.primary, None, None),
         };
         let clock = req.clock();
+        all_of(&snap, &clock).check_filter(&req)?;
         let (req, near, schema_without_synonyms) = {
             let eff = priv_schema.as_ref().unwrap_or(schema);
             with_near(&snap, eff, req, &clock)?
@@ -706,6 +708,35 @@ mod tests {
         eng.upsert_batch_live((0..900).map(|i| doc(i * 11, 1)).collect()).unwrap();
         eng.delete_batch_live(&(0..300).map(|i| i * 17 + 1).collect::<Vec<_>>()).unwrap();
         (dir, eng)
+    }
+
+    #[test]
+    fn a_filter_whose_file_is_damaged_is_an_error() {
+        let (dir, eng) = engine("damaged");
+        eng.compact(1).unwrap();
+        drop(eng);
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let file = entry.unwrap().path().join("roaring.bin");
+            if file.is_file() {
+                std::fs::write(file, b"damaged").unwrap();
+            }
+        }
+        let eng = TalonEngine::open(&dir).unwrap();
+        let filter = FilterSpec {
+            exclude_statuses: Some(vec!["draft".to_owned()]),
+            ..FilterSpec::default()
+        };
+        let req = SearchRequest { filter, need_scores: true, ..parse_query("policy", 20) };
+        for sort_by in [SortBy::Relevance, SortBy::IdAsc, SortBy::YearDesc] {
+            let req = SearchRequest { sort_by, ..req.clone() };
+            assert!(eng.first_hits(req.clone(), None).is_err(), "{sort_by:?}");
+            let by_title =
+                |hit: &SearchHit| hit.doc.as_ref().map_or_else(String::new, |d| d.title.clone());
+            let state = eng.state().unwrap();
+            assert!(eng.first_hits_by(state, req, &by_title, false).is_err(), "{sort_by:?}");
+        }
+        drop(eng);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn requests() -> Vec<SearchRequest> {
