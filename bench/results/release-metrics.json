@@ -20,7 +20,8 @@
       ],
       "after": [
         0.13944, 0.13735, 0.13098, 0.13725, 0.14349, 0.13662, 0.14088, 0.13696, 0.13911, 0.13922
-      ]
+      ],
+      "accepted": "approved-by-owner (v0.2.0 release decision, 2027-01-02): +10.5%, small next to what v0.2.0 adds"
     },
     {
       "name": "one word",
@@ -118,7 +119,8 @@
       "after": [
         0.002227, 0.002255, 0.002223, 0.002222, 0.002328, 0.002293, 0.002281, 0.002244, 0.002229,
         0.002231
-      ]
+      ],
+      "accepted": "approved-by-owner (v0.2.0 release decision, 2027-01-02): +7.3%, small next to what v0.2.0 adds"
     },
     {
       "name": "as you type",
@@ -330,7 +332,8 @@
       "unit": "MiB",
       "better": "lower",
       "before": [422.21, 413.11, 420.36, 399.88, 413.64, 414.46, 412, 419.94, 410.88, 422.16],
-      "after": [430.83, 427.8, 452.03, 432.75, 432.55, 446.46, 429.59, 436.32, 414.69, 444.92]
+      "after": [430.83, 427.8, 452.03, 432.75, 432.55, 446.46, 429.59, 436.32, 414.69, 444.92],
+      "accepted": "approved-by-owner (v0.2.0 release decision, 2027-01-02): +4.4%, the price of the features new in v0.2.0"
     },
     {
       "name": "most while searching",
@@ -346,7 +349,8 @@
       "unit": "KiB",
       "better": "lower",
       "before": [9420.2],
-      "after": [10701]
+      "after": [10701],
+      "accepted": "approved-by-owner (v0.2.0 release decision, 2027-01-02): +13.6%, v0.2.0 has half as much code again, for its new features"
     },
     {
       "name": "library, compressed",
@@ -354,7 +358,8 @@
       "unit": "KiB",
       "better": "lower",
       "before": [3490.1],
-      "after": [3987.6]
+      "after": [3987.6],
+      "accepted": "approved-by-owner (v0.2.0 release decision, 2027-01-02): +14.3%, v0.2.0 has half as much code again, for its new features"
     },
     {
       "name": "command talonsearch",
@@ -362,7 +367,8 @@
       "unit": "KiB",
       "better": "lower",
       "before": [12529],
-      "after": [15027]
+      "after": [15027],
+      "accepted": "approved-by-owner (v0.2.0 release decision, 2027-01-02): +19.9%, v0.2.0 has half as much code again, for its new features"
     },
     {
       "name": "command talonsearch, compressed",
@@ -370,7 +376,8 @@
       "unit": "KiB",
       "better": "lower",
       "before": [4973.8],
-      "after": [5945.2]
+      "after": [5945.2],
+      "accepted": "approved-by-owner (v0.2.0 release decision, 2027-01-02): +19.5%, v0.2.0 has half as much code again, for its new features"
     },
     {
       "name": "server talonsearchd",
@@ -378,7 +385,8 @@
       "unit": "KiB",
       "better": "lower",
       "before": [9524.1],
-      "after": [11100]
+      "after": [11100],
+      "accepted": "approved-by-owner (v0.2.0 release decision, 2027-01-02): +16.5%, v0.2.0 has half as much code again, for its new features"
     },
     {
       "name": "server talonsearchd, compressed",
@@ -386,7 +394,8 @@
       "unit": "KiB",
       "better": "lower",
       "before": [3665.3],
-      "after": [4273.1]
+      "after": [4273.1],
+      "accepted": "approved-by-owner (v0.2.0 release decision, 2027-01-02): +16.6%, v0.2.0 has half as much code again, for its new features"
     },
     {
       "name": "browser engine, English, compressed",
@@ -426,7 +435,8 @@
       "unit": "s",
       "better": "lower",
       "before": [102.19, 103.48, 102.19],
-      "after": [127.58, 127.29, 126]
+      "after": [127.58, 127.29, 126],
+      "accepted": "approved-by-owner (v0.2.0 release decision, 2027-01-02): +23.3%, v0.2.0 has half as much code again, built with the same settings"
     },
     {
       "name": "release build after a change to the core",
@@ -434,7 +444,8 @@
       "unit": "s",
       "better": "lower",
       "before": [96.042, 95.602, 95.722],
-      "after": [121.69, 121.27, 119.93]
+      "after": [121.69, 121.27, 119.93],
+      "accepted": "approved-by-owner (v0.2.0 release decision, 2027-01-02): +26.7%, v0.2.0 has half as much code again, built with the same settings"
     }
   ]
 }

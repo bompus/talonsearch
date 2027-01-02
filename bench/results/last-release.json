@@ -335,5 +335,16 @@
       }
     }
   },
-  "accepted": {}
+  "accepted": {
+    "instructions:one rare word": "approved-by-owner (v0.2.0 release decision, 2027-01-02): +1.28% instructions, for the features of v0.2.0",
+    "instructions:two words": "approved-by-owner (v0.2.0 release decision, 2027-01-02): +1.79% instructions, for the features of v0.2.0",
+    "instructions:either of two words": "approved-by-owner (v0.2.0 release decision, 2027-01-02): +1.14% instructions, for the features of v0.2.0",
+    "instructions:part of a word": "approved-by-owner (v0.2.0 release decision, 2027-01-02): +0.95% instructions, for the features of v0.2.0",
+    "instructions:typo": "approved-by-owner (v0.2.0 release decision, 2027-01-02): +0.50% instructions, for the features of v0.2.0",
+    "instructions:newest first": "approved-by-owner (v0.2.0 release decision, 2027-01-02): +4.96% instructions, for the features of v0.2.0",
+    "instructions:with highlights": "approved-by-owner (v0.2.0 release decision, 2027-01-02): +1.43% instructions, for the features of v0.2.0",
+    "instructions:status": "approved-by-owner (v0.2.0 release decision, 2027-01-02): +0.53% instructions, for the features of v0.2.0",
+    "instructions:status, most": "approved-by-owner (v0.2.0 release decision, 2027-01-02): +0.51% instructions, for the features of v0.2.0",
+    "instructions:status and year": "approved-by-owner (v0.2.0 release decision, 2027-01-02): +0.54% instructions, for the features of v0.2.0"
+  }
 }
