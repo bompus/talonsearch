@@ -973,8 +973,8 @@ impl RowSource {
         reader: &RowReader,
         id: &str,
         xid: u32,
-    ) -> io::Result<(Option<DocInput>, u64)> {
-        let (doc, read_to) = self.read(xid, |stream| {
+    ) -> io::Result<(io::Result<Option<DocInput>>, u64)> {
+        self.read(xid, |stream| {
             let doc = fetch_row(stream, m, reader, id)?;
             // After the row, which may be newer than the change that asked for it. Only `serve` compares it.
             let mut read_to = 0;
@@ -986,8 +986,7 @@ impl RowSource {
                 })?;
             }
             Ok((doc, read_to))
-        })?;
-        Ok((doc?, read_to))
+        })
     }
 
     fn oid(&self, m: &TableMapping, xid: u32) -> io::Result<Option<u32>> {

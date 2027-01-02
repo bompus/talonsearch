@@ -23,9 +23,10 @@ use talonsearch_core::{now_unix_ms, WriterHealthState};
 
 /// Reads one row's current document from the database, or `None` when the row is gone.
 /// The number is that of the transaction whose change needs it, which the answer must include. With the row
-/// comes a position in the server's log that is not before any change in it.
+/// comes a position in the server's log that is not before any change in it, also when the row cannot be a
+/// document, which is the error inside.
 pub type FetchRow = Arc<
-    dyn Fn(&TableMapping, &RowReader, &str, u32) -> io::Result<(Option<DocInput>, u64)>
+    dyn Fn(&TableMapping, &RowReader, &str, u32) -> io::Result<(io::Result<Option<DocInput>>, u64)>
         + Send
         + Sync,
 >;
@@ -843,7 +844,7 @@ impl CdcProcessor {
     /// An ID that is there and that no document can have (such as `-1` in an index of whole numbers) was
     /// never indexed, which is `Ok(None)`. A missing or NULL ID cell (for example when `REPLICA IDENTITY`
     /// omits the configured document ID column) returns an error so deletes cannot be silently dropped,
-    /// except where the other values show that the whole row came.
+    /// except where the whole row came.
     fn extract_representable_id(
         &self,
         rel_id: u32,
@@ -852,8 +853,7 @@ impl CdcProcessor {
         let Some(rel) = self.relations.get(&rel_id) else {
             return Ok(None);
         };
-        let has_cell = cell(tuple, rel.layout.id_index()).is_some()
-            || (rel.replica_identity == b'f' && (0..tuple.len()).any(|i| cell(tuple, i).is_some()));
+        let has_cell = cell(tuple, rel.layout.id_index()).is_some() || rel.replica_identity == b'f';
         match rel.reader.read_id(&rel.layout, |i| cell(tuple, i)) {
             Ok(id) => Ok(Some((rel.engine_idx, id))),
             Err(_) if has_cell => Ok(None),
@@ -861,16 +861,18 @@ impl CdcProcessor {
         }
     }
 
-    /// The ID of the new version of a row. Without one it is an error, unless the old version came too,
-    /// which then says what document to delete.
+    /// The ID of the new version of a row, if it has one. When it did not come, that is an error, unless the
+    /// old version came too, which then says what document to delete.
     fn new_id(
         &self,
         rel_id: u32,
         tuple: &[TupleValue],
         has_old: bool,
     ) -> io::Result<Option<DocRef>> {
+        let at = self.relations.get(&rel_id).map(|rel| rel.layout.id_index());
+        let is_null = matches!(at.and_then(|at| tuple.get(at)), Some(TupleValue::Null));
         match self.extract_representable_id(rel_id, tuple) {
-            Err(_) if has_old => Ok(None),
+            Err(_) if has_old || is_null => Ok(None),
             id => Ok(id?.map(|(_, id)| id)),
         }
     }
@@ -929,7 +931,7 @@ impl CdcProcessor {
         if let Some(limit) = &self.limit {
             limit.has_read_to(read_to);
         }
-        Ok(doc)
+        doc
     }
 
     fn lookup_existing_for_toast(
@@ -992,7 +994,7 @@ impl CdcProcessor {
                 if let Some(limit) = &self.limit {
                     limit.has_read_to(read_to);
                 }
-                Ok(doc)
+                doc
             }
             (Err(e), None) => Err(e),
         }
@@ -1476,7 +1478,7 @@ mod tests {
 
         // A row that is read from the table may have changes from up to where the log then ended.
         proc.set_fetch_row(Arc::new(|_, _, _, _| {
-            Ok((Some(DocInput { id: 2, title: "newer".into(), ..DocInput::default() }), 900))
+            Ok((Ok(Some(DocInput { id: 2, title: "newer".into(), ..DocInput::default() })), 900))
         }));
         proc.apply_message(begin(290)).unwrap();
         proc.apply_message(PgOutputMsg::Update {
@@ -1491,7 +1493,7 @@ mod tests {
         assert_eq!((limit(), proc.last_lsn()), (900, 300));
 
         // Also when the row was gone by then, and nothing is written: the change was left out for that.
-        proc.set_fetch_row(Arc::new(|_, _, _, _| Ok((None, 950))));
+        proc.set_fetch_row(Arc::new(|_, _, _, _| Ok((Ok(None), 950))));
         proc.apply_message(begin(390)).unwrap();
         proc.apply_message(PgOutputMsg::Update {
             rel_id: 1,
@@ -1502,6 +1504,21 @@ mod tests {
         proc.apply_message(commit(400)).unwrap();
         proc.end_session().unwrap();
         assert_eq!((limit(), proc.last_lsn()), (950, 400));
+
+        // And when it could not be a document any more.
+        proc.set_fetch_row(Arc::new(|_, reader, _, _| {
+            let columns = [("id", ColumnKind::Number), ("title", ColumnKind::Text)]
+                .map(|(name, kind)| Column { name: name.into(), kind });
+            let layout = reader.layout("t", &columns, false)?;
+            Ok((reader.read_doc(&layout, |_| None).map(Some), 960))
+        }));
+        proc.apply_message(begin(390)).unwrap();
+        let tuple = row("3", TupleValue::UnchangedToast);
+        proc.apply_message(PgOutputMsg::Update { rel_id: 1, old_tuple: None, new_tuple: tuple })
+            .unwrap();
+        proc.apply_message(commit(400)).unwrap();
+        proc.end_session().unwrap();
+        assert_eq!((limit(), proc.last_lsn()), (960, 400));
 
         // An index is emptied before the transaction ends.
         proc.apply_message(begin(990)).unwrap();
@@ -2015,7 +2032,7 @@ mod tests {
 
         // With fetch_row configured, UnchangedToast on a `where` column delegates to live row fetch
         // and deletes when the row no longer satisfies `where`.
-        proc.set_fetch_row(Arc::new(|_, _, _, _| Ok((None, 0))));
+        proc.set_fetch_row(Arc::new(|_, _, _, _| Ok((Ok(None), 0))));
         proc.apply_message(PgOutputMsg::Update {
             rel_id: 10,
             old_tuple: None,
@@ -2298,7 +2315,7 @@ mod tests {
         let fetched = Arc::clone(&asked);
         proc.set_fetch_row(Arc::new(move |_, _, _, _| {
             fetched.fetch_add(1, Ordering::Relaxed);
-            Ok((None, 0))
+            Ok((Ok(None), 0))
         }));
         proc.apply_message(relation(b'f', 2)).unwrap();
         proc.relations.get_mut(&7).unwrap().missing_filter_col = true;
@@ -2307,6 +2324,10 @@ mod tests {
         proc.apply_message(insert(short(TupleValue::Null))).unwrap();
         proc.apply_message(update(Some(short(text("2"))), short(TupleValue::Null))).unwrap();
         assert_eq!((has(2), skipped.count() - before), (false, 2));
+        proc.apply_message(update(None, short(TupleValue::Null))).unwrap();
+        assert_eq!(skipped.count() - before, 3);
+        let key_tuple = vec![TupleValue::Null, TupleValue::Null];
+        proc.apply_message(PgOutputMsg::Delete { rel_id: 7, key_tuple }).unwrap();
         let unknown = update(None, short(TupleValue::UnchangedToast));
         let err = proc.apply_message(unknown).unwrap_err().to_string();
         assert!(err.contains("REPLICA IDENTITY"), "{err}");
@@ -2384,9 +2405,9 @@ mod tests {
             let values = [key, title.as_str(), "t", vis];
             let cell = |i: usize| Some(Cow::Borrowed(values[i]));
             if reader.is_excluded(&layout, cell) {
-                Ok((None, 0))
+                Ok((Ok(None), 0))
             } else {
-                Ok((Some(reader.read_doc(&layout, cell)?), 0))
+                Ok((reader.read_doc(&layout, cell).map(Some), 0))
             }
         }));
         proc.apply_message(PgOutputMsg::Insert {
@@ -2479,7 +2500,7 @@ mod tests {
             let layout = reader.layout("docs", &cols, false)?;
             let values = [key, "Generated Title", "Body text", "t"];
             let doc = reader.read_doc(&layout, |i| Some(Cow::Borrowed(values[i])))?;
-            Ok((Some(doc), 0))
+            Ok((Ok(Some(doc)), 0))
         }));
         proc_has
             .apply_message(PgOutputMsg::Relation {
@@ -2526,7 +2547,7 @@ mod tests {
         let fn_cnt = Arc::clone(&fetches_no);
         proc_no.set_fetch_row(Arc::new(move |_, _, _, _| {
             fn_cnt.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            Ok((None, 0))
+            Ok((Ok(None), 0))
         }));
         proc_no
             .apply_message(PgOutputMsg::Relation {
@@ -2614,7 +2635,7 @@ mod tests {
             let layout = reader.layout("items", &cols, false)?;
             let row = [key, "Generated Added Title", "Updated Body", "t"];
             let doc = reader.read_doc(&layout, |i| Some(std::borrow::Cow::Borrowed(row[i])))?;
-            Ok((Some(doc), 0))
+            Ok((Ok(Some(doc)), 0))
         }));
 
         // Initially table lacks `title` -> streams directly without fetching.
