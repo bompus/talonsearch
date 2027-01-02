@@ -671,7 +671,11 @@ impl MysqlCdcProcessor {
         for row in rows {
             for (column, charset) in columns {
                 let value = column.at.and_then(|at| cell(row, at));
-                if value.is_some_and(|v| is_unsure(&v, charset)) {
+                // A writer with another `binlog_row_image` leaves columns out, which is not NULL.
+                let is_left_out = column
+                    .at
+                    .is_some_and(|at| matches!(row.get(at), None | Some(RowValue::Omitted)));
+                if is_left_out || value.is_some_and(|v| is_unsure(&v, charset)) {
                     self.targets.note_all(column.query);
                 } else {
                     self.targets.note_row(&[*column], |i| cell(row, i));
@@ -3337,6 +3341,43 @@ mod tests {
 
             drop((exact_proc, exact_eng, ci_proc, ci_eng));
             let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn a_followed_column_that_is_left_out_may_change_any_document() {
+        let dir = std::env::temp_dir().join(format!("talon_mysql_left_out_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let schema: IndexSchema =
+            serde_json::from_str(r#"{"fields": {"title": "title"}}"#).unwrap();
+        for (value, is_unread) in
+            [(RowValue::Omitted, true), (RowValue::Null, false), (RowValue::Int(7), true)]
+        {
+            let engine = Arc::new(TalonEngine::create_empty(&dir, schema.clone()).unwrap());
+            let mut proc = MysqlCdcProcessor::new_multi(vec![], None).unwrap();
+            proc.follow_query(FollowedQuery {
+                engine: Arc::clone(&engine),
+                query: "SELECT id, title FROM app.items".into(),
+                dialect: talonsearch_cdc_common::followed::Dialect::MySql,
+                tables: vec![talonsearch_cdc_common::followed::FollowedTable {
+                    schema: "app".into(),
+                    table: "items".into(),
+                    column: "tenant_id".into(),
+                }],
+                compare: Arc::new(|_| Ok(true)),
+                compare_every: Duration::from_secs(3600),
+                compare_in: Duration::from_secs(3600),
+            });
+            proc.apply_raw_event(&rotate_frame("mysql-bin.000001", 4, 0)).unwrap();
+            proc.apply_raw_event(&fde_crc32_frame()).unwrap();
+            let cols = ["id", "title", "status", "tenant_id", "published"];
+            proc.apply_raw_event(&table_map_frame(101, "app", "items", &cols, 200)).unwrap();
+            let mut row = vec![RowValue::Null; cols.len()];
+            row[3] = value.clone();
+            proc.note_rows(101, [&row].into_iter());
+            assert_eq!(proc.targets.is_unread(), is_unread, "{value:?}");
+            drop((proc, engine));
+            fs::remove_dir_all(&dir).unwrap();
         }
     }
 
