@@ -45,6 +45,13 @@ same local release commit: run `bun bench/count.ts <previous-lib> --record`
 adding any accepted regressions under `accepted` using metric-qualified keys
 (`"instructions:<row>"`, `"memory:<row>"`, or `"growth:<row>"`).
 
+Then measure everything against the last release on a quiet machine:
+`bun bench/release-metrics.ts <checkout of the last release> --previous v<previous> --record`
+times what users do, and measures memory, download sizes and builds, into
+`bench/results/release-metrics.json`. Show the maintainer these times, not
+only instruction counts, and every row that got worse: each one is fixed, or
+the maintainer accepts it. A new feature gets rows in that script.
+
 Amend the release commit with the updated charts and benchmark records (changes
 under `bench/` leave `HEAD:crates`, `HEAD:native`, and `HEAD:packages` intact),
 then verify `bun bench/check-benchmarked.mjs` and
