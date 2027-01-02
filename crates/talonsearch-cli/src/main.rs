@@ -1089,7 +1089,6 @@ fn index_dir_with_config_in(
     };
     let idx = match cfg.index(name) {
         Ok(idx) => idx,
-        Err(_) if is_folder && explicit_dir => return Ok((folder, None)),
         Err(_) if is_folder => {
             let folder_canon = match fs::canonicalize(&folder) {
                 Ok(p) => p,
@@ -3048,6 +3047,13 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "{err}");
         assert!(err.to_string().contains("private"), "{err}");
         assert!(!root.join("case_private.tsb").exists());
+
+        // So does the path of the folder, when the config is named too.
+        let named = Args { config: Some(cfg_path.clone()), ..Args::default() };
+        let words = ["./notes".to_owned(), "path_private.tsb".to_owned()];
+        let err = cmd_bundle_in(&named, &cfg_path, &words, &root).unwrap_err();
+        assert!(err.to_string().contains("private"), "{err}");
+        assert!(!root.join("path_private.tsb").exists());
 
         #[cfg(unix)]
         {

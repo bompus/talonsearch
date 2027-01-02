@@ -971,9 +971,16 @@ impl RowReader {
             for (col_name, cond) in pred.iter() {
                 match find(col_name) {
                     Some(pos) => {
-                        if have[pos].kind == ColumnKind::Json && cond.has_value_check() {
+                        let has_many = matches!(
+                            have[pos].kind,
+                            ColumnKind::Json
+                                | ColumnKind::TextList
+                                | ColumnKind::NumberList
+                                | ColumnKind::BoolList
+                        );
+                        if has_many && cond.has_value_check() {
                             return Err(invalid(format!(
-                                "{label}: `where.{col_name}` only supports `exists` on JSON columns"
+                                "{label}: `where.{col_name}` only supports `exists` on JSON and array columns"
                             )));
                         }
                         predicates.push((pos, cond.clone()));
@@ -1592,7 +1599,19 @@ mod tests {
                 Some(pred),
             );
             let err = reader.layout("t", &cols, false).unwrap_err().to_string();
-            assert!(err.contains("only supports `exists` on JSON columns"), "{bad}: {err}");
+            assert!(err.contains("only supports `exists` on JSON and array"), "{bad}: {err}");
+        }
+
+        // Nor is `{internal}`, as PostgreSQL writes an array, compared with `internal`.
+        for kind in [ColumnKind::TextList, ColumnKind::NumberList, ColumnKind::BoolList] {
+            let mut cols = cols.clone();
+            cols[2].kind = kind;
+            assert!(reader_ok.layout("t", &cols, false).is_ok());
+            let pred = RowPredicate::from_json(&json!({"meta": {"not": "internal"}})).unwrap();
+            let mapper = Arc::new(DocMapper::new(&schema));
+            let reader = RowReader::for_index_with_where(&mapper, None, Some(pred));
+            let err = reader.layout("t", &cols, false).unwrap_err().to_string();
+            assert!(err.contains("only supports `exists` on JSON and array"), "{err}");
         }
     }
 

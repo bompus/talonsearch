@@ -2917,7 +2917,10 @@ mod tests {
         let json_err = validate_empty_table_columns(&json_reader, "table items", &cols, false)
             .unwrap_err()
             .to_string();
-        assert!(json_err.contains("only supports `exists` on JSON columns"), "{json_err}");
+        assert!(
+            json_err.contains("only supports `exists` on JSON and array columns"),
+            "{json_err}"
+        );
 
         // Incompatible document ID column type (e.g. VARCHAR PK for a numeric ID index) is
         // rejected on BOTH an empty table and a populated table whose SQL WHERE pushdown prunes

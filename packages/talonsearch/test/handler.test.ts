@@ -256,6 +256,17 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
     const withDocData = (await withDoc.json()) as SearchResponse;
     expect(withDocData.hits[0]?.doc?.id).toBe(1);
 
+    // A handler keeps its own authorize() when the app changes the object for the next one.
+    const reused: TalonHandlerOptions = { authorize: () => ({ tenant_id: 7 }) };
+    const first = createTalonHandler(index, reused);
+    delete reused.authorize;
+    const all = createTalonHandler(index, reused);
+    const count = async (h: typeof first) => {
+      const res = await h(new Request("http://localhost/search?q=family"));
+      return ((await res.json()) as SearchResponse).total_hits;
+    };
+    expect(await count(first)).toBeLessThan(await count(all));
+
     // 9. GET parity for sort, custom snippet tags, and fail-closed POST types
     const marksHandler = createTalonHandler(index, {
       allowHighlightMarkup: true,

@@ -3743,10 +3743,16 @@ fn serve_one_http_request(
     ServeOutcome::Close
 }
 
+/// The parts of a path between its slashes. A path with more slashes in front names no route, so that a rule
+/// of a proxy for `/aliases/` also holds for `//aliases/`.
+fn segments(path: &str) -> std::str::Split<'_, char> {
+    path.strip_prefix('/').unwrap_or_default().split('/')
+}
+
 /// Announces the batch that a request brings to an open sync, which cannot be committed until it is there.
 fn arriving_batch(reg: &IndexRegistry, method: &str, path: &str) -> Option<AdmittedBatch> {
     // Reads the path as `dispatch_http` does.
-    let mut parts = path.trim_start_matches('/').split('/');
+    let mut parts = segments(path);
     let is_index = parts.next() == Some("indexes");
     let (name, route, id) = (parts.next()?, parts.next()?, parts.next()?);
     let is_batch = is_index && method == "POST" && route == "sync" && parts.next().is_none();
@@ -3771,7 +3777,7 @@ fn arriving_batch(reg: &IndexRegistry, method: &str, path: &str) -> Option<Admit
 
 /// Whether a request writes documents, or makes an index, whose settings can have many synonyms.
 fn brings_documents(method: &str, path: &str) -> bool {
-    let mut parts = path.trim_start_matches('/').split('/');
+    let mut parts = segments(path);
     let route = (parts.next(), parts.next(), parts.next(), parts.next());
     match route {
         (Some("indexes"), _, Some("documents"), Some("get")) => method != "POST",
@@ -4020,7 +4026,7 @@ fn dispatch_http_with_admitted(
         return ("200 OK", None);
     }
 
-    let mut seg_iter = path.trim_start_matches('/').split('/');
+    let mut seg_iter = segments(path);
     let s0 = seg_iter.next();
     let s1 = seg_iter.next();
     let s2 = seg_iter.next();
@@ -5266,15 +5272,15 @@ mod tests {
         let core_a_id = reg.syncs.lock().get(&token).unwrap().core_sync_id.clone();
         assert_ne!(token, core_a_id);
         let engine_a = reg.get("a").unwrap();
-        for start in ["/", "//"] {
-            let path = format!("{start}indexes/a/sync/{token}");
-            let announced = arriving_batch(&reg, "POST", &path);
-            assert!(announced.is_some(), "{path}");
-            let commit = engine_a.sync_commit(&core_a_id, true);
-            assert!(commit.is_err(), "{path} {commit:?}");
-            assert!(arriving_batch(&reg, "DELETE", &path).is_none());
-            assert!(arriving_batch(&reg, "POST", &format!("{path}/commit")).is_none());
-        }
+        let path = format!("/indexes/a/sync/{token}");
+        let announced = arriving_batch(&reg, "POST", &path);
+        assert!(announced.is_some());
+        let commit = engine_a.sync_commit(&core_a_id, true);
+        assert!(commit.is_err(), "{commit:?}");
+        assert!(arriving_batch(&reg, "DELETE", &path).is_none());
+        assert!(arriving_batch(&reg, "POST", &format!("{path}/commit")).is_none());
+        // It has no route.
+        assert!(arriving_batch(&reg, "POST", &format!("/{path}")).is_none());
         // Raw core engine sync IDs (including managed DB syncs) are never admitted over HTTP.
         assert!(arriving_batch(&reg, "POST", &format!("/indexes/a/sync/{core_a_id}")).is_none());
         drop(engine_a);
@@ -6940,6 +6946,15 @@ mod tests {
             ("200".into(), serde_json::json!({"aliases": {}}))
         );
         assert_eq!(call(&reg, "POST", "/aliases", "", b"{}").0, "405");
+        // A rule of a proxy for `/aliases/` or `/indexes/` must hold for each path that has a route.
+        for path in [
+            "//aliases/products",
+            "aliases/products",
+            "//indexes/products",
+            "///indexes/products/search",
+        ] {
+            assert_eq!(call(&reg, "GET", path, "", b"").0, "404", "{path}");
+        }
         assert_eq!(call(&reg, "GET", "/aliases/products", "", b"").0, "405");
 
         // Create v1 + auxiliary index for multi-index search/complete.

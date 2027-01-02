@@ -529,7 +529,7 @@ export function createTalonHandler(
   const maxBodyBytes = Math.max(1024, Math.floor(options.maxBodyBytes ?? 65_536));
   const corsOrigin = options.corsOrigin;
   // As they are now: the app may change the object for the next handler.
-  const allowed = { ...options };
+  const allowed = { ...options, authorize: options.authorize };
   const filterFields = new Set(options.filterFields);
   const facetFields = new Set(options.facetFields);
   const sortFields = new Set(options.sortFields);
@@ -729,9 +729,9 @@ export function createTalonHandler(
       }
 
       let includePrivate = false;
-      if (options.authorize) {
+      if (allowed.authorize) {
         const input = { query: simpleQuery, request: structuredReq, filter, limit };
-        const decision = await decide(options, req, input, defaultLimit, maxLimit, filterFields);
+        const decision = await decide(allowed, req, input, defaultLimit, maxLimit, filterFields);
         if (decision instanceof Response) {
           if (corsOrigin && !decision.headers.has("access-control-allow-origin")) {
             const headers = new Headers(decision.headers);
