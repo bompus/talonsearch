@@ -147,8 +147,11 @@ impl Store {
     /// Keeps files from being deleted while they are read. A store without the file has none that
     /// deletes, such as a copy on a read-only disk.
     fn lock_for_restore(&self) -> io::Result<Option<File>> {
-        let Ok(file) = File::open(self.root.join(MARK)) else {
-            return Ok(None);
+        let mark = self.root.join(MARK);
+        let file = match File::open(&mark) {
+            Ok(file) => file,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(io::Error::new(e.kind(), format!("{}: {e}", mark.display()))),
         };
         lock(&file, true, "a backup to this directory is running")?;
         Ok(Some(file))
@@ -910,6 +913,26 @@ mod tests {
             assert!(changed.count() <= usize::from(is_packed));
         }
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_restore_goes_on_without_the_lock_only_where_there_is_none() {
+        let root = std::env::temp_dir().join(format!("talon_unlocked_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir(&root).unwrap();
+        let store = Store { root: root.clone() };
+        assert!(store.lock_for_restore().unwrap().is_none());
+        fs::write(root.join(MARK), b"").unwrap();
+        assert!(store.lock_for_restore().unwrap().is_some());
+        // Another failure to open it, which root has as well.
+        #[cfg(unix)]
+        {
+            fs::remove_file(root.join(MARK)).unwrap();
+            std::os::unix::fs::symlink(MARK, root.join(MARK)).unwrap();
+            let error = store.lock_for_restore().unwrap_err().to_string();
+            assert!(error.contains(MARK), "{error}");
+        }
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

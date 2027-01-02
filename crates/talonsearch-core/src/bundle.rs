@@ -601,7 +601,10 @@ fn write_new_bundle_file(
             }
             Err(e) => return Err(e),
         }
-        let _ = crate::sync_dir(&parent_canon);
+        // A failed export leaves no file, so that it can be tried again.
+        crate::sync_dir(&parent_canon).inspect_err(|_| {
+            let _ = fs::remove_file(&final_dest);
+        })?;
         Ok(stats)
     })();
     if result.is_err() {
@@ -871,6 +874,26 @@ mod tests {
             orig_ptr as usize + payload_start
         );
         assert_eq!(loaded.search_parsed("lantern", 10).unwrap().hits[0].id, 1);
+    }
+
+    #[test]
+    fn an_export_that_a_power_loss_could_undo_fails_and_can_be_repeated() {
+        let dir = std::env::temp_dir().join(format!("talon_bundle_sync_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let eng = TalonEngine::create_empty(&dir.join("index"), IndexSchema::default()).unwrap();
+        eng.upsert_batch_live(vec![DocInput { id: 1, ..DocInput::default() }]).unwrap();
+        let out = dir.join("out");
+        fs::create_dir(&out).unwrap();
+        let file = out.join("site.tsb");
+        crate::maintenance::tests::fail_sync_after(0);
+        let error = eng.write_bundle_file(&file).unwrap_err();
+        crate::maintenance::tests::clear_sync_failures();
+        assert_eq!(error.to_string(), "injected");
+        assert_eq!(fs::read_dir(&out).unwrap().count(), 0);
+        eng.write_bundle_file(&file).unwrap();
+        assert!(file.exists());
+        drop(eng);
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

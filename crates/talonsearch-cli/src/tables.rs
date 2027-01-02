@@ -1339,7 +1339,13 @@ fn compare(
                 let _ = db::clear_comparison_stale_file(&data_dir, &l.name);
                 l.publish_comparison_health(true);
             } else {
-                let _ = db::mark_comparison_stale_file(&data_dir, &l.name, &l.rows_id);
+                if let Err(e) = db::mark_comparison_stale_file(&data_dir, &l.name, &l.rows_id) {
+                    talonsearch_core::log!(
+                        "talonsearch: could not save that `{}` has to be compared with its query: {e}; \
+                         after a restart it waits for its usual time",
+                        l.name
+                    );
+                }
                 l.publish_comparison_health(false);
             }
             Ok(())
