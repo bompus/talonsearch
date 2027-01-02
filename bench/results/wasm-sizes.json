@@ -1,24 +1,24 @@
 {
   "engines": {
     "talonsearch-en.wasm": {
-      "brotli": 516020,
-      "gzip": 658838,
-      "raw": 1571452
+      "brotli": 520294,
+      "gzip": 663561,
+      "raw": 1583434
     },
     "talonsearch.wasm": {
-      "brotli": 636647,
-      "gzip": 832728,
-      "raw": 2104667
+      "brotli": 640180,
+      "gzip": 835432,
+      "raw": 2116480
     },
     "talonsearch-bundle-en.wasm": {
-      "brotli": 570000,
-      "gzip": 725886,
-      "raw": 1718069
+      "brotli": 573213,
+      "gzip": 730849,
+      "raw": 1727667
     },
     "talonsearch-bundle.wasm": {
-      "brotli": 689950,
-      "gzip": 899262,
-      "raw": 2243777
+      "brotli": 693206,
+      "gzip": 904240,
+      "raw": 2253369
     }
   },
   "grew": [
@@ -26,6 +26,16 @@
       "date": "2027-01-01",
       "engines": ["talonsearch.wasm", "talonsearch-bundle.wasm"],
       "why": "the engines for every language also say whether they search Chinese, Japanese and Korean"
+    },
+    {
+      "date": "2027-01-02",
+      "engines": [
+        "talonsearch-en.wasm",
+        "talonsearch.wasm",
+        "talonsearch-bundle-en.wasm",
+        "talonsearch-bundle.wasm"
+      ],
+      "why": "pages by ID read from where they begin, a list of IDs looks at only its documents (up to 290 times as fast), and a limit for IDs with scores"
     }
   ]
 }
