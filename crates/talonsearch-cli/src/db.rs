@@ -78,6 +78,18 @@ pub(crate) fn quote_literal(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
+/// The same for MySQL and MariaDB, where what a backslash means depends on the server's settings.
+pub(crate) fn quote_mysql_literal(s: &str) -> String {
+    if !s.contains('\\') {
+        return quote_literal(s);
+    }
+    let mut out = "_utf8mb4 x'".to_owned();
+    for b in s.bytes() {
+        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{b:02x}"));
+    }
+    out + "'"
+}
+
 impl Database {
     pub(crate) fn connect_info(url: &str) -> io::Result<Self> {
         if url.starts_with("postgres://") || url.starts_with("postgresql://") {
@@ -253,9 +265,17 @@ impl Database {
         }
     }
 
+    /// A text in SQL of this database.
+    pub(crate) fn literal(&self, s: &str) -> String {
+        match self {
+            Self::Pg(_) => quote_literal(s),
+            Self::Mysql(_) => quote_mysql_literal(s),
+        }
+    }
+
     /// Whether the name in `table` is that of a view, which may return an ID more than once, as a query may.
     pub(crate) fn is_view(&self, schema: &str, table: &str) -> io::Result<bool> {
-        let (schema, table) = (quote_literal(schema), quote_literal(table));
+        let (schema, table) = (self.literal(schema), self.literal(table));
         let views = match self {
             Self::Pg(_) => format!(
                 "SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
@@ -2130,6 +2150,13 @@ pub(crate) fn group_key(src: &Source) -> io::Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_backslash_cannot_end_a_text_of_mysql() {
+        assert_eq!(quote_mysql_literal("it's"), "'it''s'");
+        assert_eq!(quote_mysql_literal("a\\"), "_utf8mb4 x'615c'");
+        assert_eq!(quote_literal("a\\"), "'a\\'");
+    }
 
     #[test]
     fn each_database_has_a_slot_name_of_its_own_that_postgresql_takes() {

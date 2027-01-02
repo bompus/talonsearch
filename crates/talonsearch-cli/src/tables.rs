@@ -61,9 +61,9 @@ pub(crate) fn mysql_where_id_uniqueness_sql(schema: &str, table: &str, id_col: &
          HAVING COUNT(*) = 1 \
            AND MAX(LOWER(COLUMN_NAME)) = LOWER({}) \
          LIMIT 1",
-        db::quote_literal(schema),
-        db::quote_literal(table),
-        db::quote_literal(id_col),
+        db::quote_mysql_literal(schema),
+        db::quote_mysql_literal(table),
+        db::quote_mysql_literal(id_col),
     )
 }
 
@@ -246,7 +246,7 @@ impl Database {
     ) -> io::Result<Vec<String>> {
         let mut out = Vec::new();
         for followed @ FollowedTable { schema, table, column } in tables {
-            let (s, t) = (db::quote_literal(schema), db::quote_literal(table));
+            let (s, t) = (self.literal(schema), self.literal(table));
             // Column, kind of the table, its name as it is, and the type of the column with MySQL.
             let sql = match self {
                 Self::Pg(_) => format!(
@@ -822,9 +822,9 @@ impl Database {
         let sql = format!(
             "SELECT COLUMN_NAME, COLUMN_TYPE, CHARACTER_SET_NAME FROM INFORMATION_SCHEMA.COLUMNS \
              WHERE TABLE_SCHEMA = {} AND TABLE_NAME = {} AND LOWER(COLUMN_NAME) = LOWER({}) LIMIT 1",
-            db::quote_literal(&schema),
-            db::quote_literal(&table),
-            db::quote_literal(id_col),
+            self.literal(&schema),
+            self.literal(&table),
+            self.literal(id_col),
         );
         let rows = self.rows(&sql)?;
         let Some(row) = rows.first() else { return Ok(None) };
@@ -926,8 +926,8 @@ impl Database {
                 let sql = format!(
                     "SELECT COLUMN_NAME, COLUMN_TYPE FROM INFORMATION_SCHEMA.COLUMNS \
                      WHERE TABLE_SCHEMA = {} AND TABLE_NAME = {} ORDER BY ORDINAL_POSITION",
-                    db::quote_literal(schema),
-                    db::quote_literal(table)
+                    self.literal(schema),
+                    self.literal(table)
                 );
                 let mut out = Vec::new();
                 for row in self.rows(&sql)? {
@@ -973,8 +973,8 @@ impl Database {
         let sql = format!(
             "SELECT COLUMN_NAME, COLUMN_TYPE, CHARACTER_SET_NAME, EXTRA FROM INFORMATION_SCHEMA.COLUMNS \
              WHERE TABLE_SCHEMA = {} AND TABLE_NAME = {}",
-            db::quote_literal(&schema),
-            db::quote_literal(&table)
+            self.literal(&schema),
+            self.literal(&table)
         );
         let mut problems = mysql_where_column_problems_from_rows(
             &label,
@@ -994,8 +994,8 @@ impl Database {
                AND kcu.REFERENCED_TABLE_NAME IS NOT NULL \
                AND (UPPER(rc.DELETE_RULE) IN ('SET NULL', 'CASCADE', 'SET DEFAULT') \
                  OR UPPER(rc.UPDATE_RULE) IN ('SET NULL', 'CASCADE', 'SET DEFAULT'))",
-            db::quote_literal(&schema),
-            db::quote_literal(&table)
+            self.literal(&schema),
+            self.literal(&table)
         );
         let fk_rows = self.rows(&fk_sql)?;
         if !fk_rows.is_empty() {
@@ -1148,7 +1148,7 @@ impl Database {
     fn text_of(&self, src: &Source) -> io::Result<String> {
         let Some(view) = &src.table else { return self.query_of(src) };
         let (schema, table) = self.table_parts(view)?;
-        let (s, t) = (db::quote_literal(&schema), db::quote_literal(&table));
+        let (s, t) = (self.literal(&schema), self.literal(&table));
         let sql = match self {
             Self::Pg(_) => format!(
                 "SELECT pg_get_viewdef(c.oid) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = {s} AND c.relname = {t}"
