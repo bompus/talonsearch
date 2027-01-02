@@ -354,16 +354,20 @@ impl Followed {
         let ignore_case = self.of.dialect == Dialect::MySql;
         let sql = rows_with_ids(&self.of.query, self.reader.id_name(), asked, self.of.dialect);
         let mut twice: HashMap<u64, String> = HashMap::new();
+        let mut left_out: HashMap<u64, DocRef> = HashMap::new();
         db.rows(&sql, &mut |columns, row| {
             let layout = match &layout {
                 Some(l) => l,
                 None => layout.insert(self.reader.layout("query", columns, ignore_case)?),
             };
             let cell = |i: usize| row.get(i).and_then(|v| v.as_deref()).map(Cow::Borrowed);
-            // One that is left out counts as gone below.
             let doc = match self.reader.read_doc(layout, cell) {
                 Ok(doc) => doc,
-                Err(e) => return self.of.skipped.skip("query", e),
+                Err(e) => {
+                    self.of.skipped.skip("query", e)?;
+                    left_out.extend(self.reader.read_id(layout, cell).ok().map(|r| (r.id, r)));
+                    return Ok(());
+                }
             };
             if let Some(other) = found.insert(doc.id, doc) {
                 twice.insert(other.id, other.key);
@@ -379,6 +383,11 @@ impl Followed {
             self.compare_soon();
         }
         found.retain(|id, _| !twice.contains_key(id));
+        // One that is left out is gone, also where the database has its ID in other letters than asked.
+        for r in asked {
+            left_out.remove(&r.id);
+        }
+        let asked = &[asked, &left_out.into_values().collect::<Vec<_>>()].concat()[..];
         db.before_write()?;
         let engine = &self.of.engine;
         // Before a look at what the index has, which a comparison may be about to change.
@@ -857,6 +866,60 @@ mod tests {
             drop((targets, engine));
             std::fs::remove_dir_all(&dir).unwrap();
         }
+    }
+
+    #[test]
+    fn a_row_that_is_left_out_takes_its_document_in_the_letters_of_the_database() {
+        /// Finds `ABC` by any letters, in a row that has no date.
+        struct AnyCase;
+        impl ReadRows for AnyCase {
+            fn wait_until_visible(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+
+            fn rows(&mut self, _: &str, on_row: &mut OnRow<'_>) -> io::Result<()> {
+                let columns = ["id", "title", "sold"]
+                    .map(|name| Column { name: name.to_owned(), kind: ColumnKind::Text });
+                on_row(&columns, ["ABC", "Lamp", "soon"].map(|v| Some(v.to_owned())).to_vec())
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("talon_followed_case_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let schema = serde_json::json!({
+            "fields": { "id": "text_id", "title": "title", "sold": "date" },
+        });
+        let schema = serde_json::from_value(schema).unwrap();
+        let engine = Arc::new(TalonEngine::create_empty(&dir, schema).unwrap());
+        let doc = |id| serde_json::json!({ "id": id, "title": "Lamp", "sold": "2026-01-02" });
+        let docs = engine.mapper().docs_from_value([doc("ABC"), doc("other")].into()).unwrap();
+        engine.upsert(docs).unwrap();
+        let skipped = SkippedRows::default();
+        let mut targets = Targets::new(Vec::new());
+        targets.follow_query(FollowedQuery {
+            engine: Arc::clone(&engine),
+            query: "SELECT id, title, sold FROM parents JOIN children".into(),
+            dialect: Dialect::MySql,
+            tables: vec![FollowedTable {
+                schema: "s".into(),
+                table: "children".into(),
+                column: "parent".into(),
+            }],
+            compare: Arc::new(|_| Ok(true)),
+            compare_every: Duration::from_secs(3600),
+            compare_in: Duration::from_secs(3600),
+            skipped: skipped.clone(),
+        });
+        let column = targets.followed_columns("s.children", &["parent".to_owned()], true);
+        targets.note_row(&column, |_| Some(Cow::Borrowed("abc")));
+        targets.read_followed(&mut AnyCase).unwrap();
+        let has = |id: &str| {
+            let id = engine.mapper().parse_ref(&Value::from(id)).unwrap().id;
+            engine.get_doc(id).unwrap().is_some()
+        };
+        assert_eq!((has("ABC"), has("other"), skipped.count()), (false, true, 1));
+        drop((targets, engine));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
