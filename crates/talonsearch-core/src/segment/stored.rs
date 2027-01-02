@@ -371,8 +371,8 @@ fn pack_json(extras: &[Cow<'_, str>], of_segment: &[u8], raw: &mut Vec<u8>) -> O
             plain_fields(extra, |name, value| {
                 is_sorted &= last < Some(name);
                 last = Some(name);
-                // Most have the same names.
-                if names.get(at) != Some(&name) {
+                // Most have the same names. Each new one moves those behind it, so many stay JSON.
+                if names.get(at) != Some(&name) && names.len() <= MAX_ROW_NAMES {
                     at = names.binary_search(&name).unwrap_or_else(|at| {
                         names.insert(at, name);
                         at
@@ -381,7 +381,7 @@ fn pack_json(extras: &[Cow<'_, str>], of_segment: &[u8], raw: &mut Vec<u8>) -> O
                 at += 1;
                 values.push((name, value));
             })?;
-            is_sorted.then_some(())?;
+            (is_sorted && names.len() <= MAX_ROW_NAMES).then_some(())?;
         }
         ends.push(values.len());
     }
@@ -795,6 +795,25 @@ mod tests {
         r#"{"color":"blue","year":2023}"#,
         r#"{"year":2023}"#,
     ];
+
+    #[test]
+    fn documents_with_very_many_own_fields_come_back_at_once() {
+        let json = |from: usize, n: usize| {
+            let fields: Vec<_> = (from..from + n).map(|i| format!("\"k{i:06}\":{i}")).collect();
+            format!("{{{}}}", fields.join(","))
+        };
+        let most = MAX_ROW_NAMES;
+        for extras in [
+            vec![json(0, most)],
+            vec![json(0, most + 1)],
+            vec![json(most, most / 2), json(0, most / 2 + 1)],
+            vec![json(100_000, 100_000), json(0, 100_000)],
+        ] {
+            let docs: Vec<DocInput> =
+                extras.into_iter().map(|extra| DocInput { extra, ..DocInput::default() }).collect();
+            check(&docs);
+        }
+    }
 
     #[test]
     fn a_block_gives_back_every_document_as_it_was() {
