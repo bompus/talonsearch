@@ -63,6 +63,7 @@ The first release that you can install. If you built the code of the tag `v0.1.0
 - **PostgreSQL, MySQL and MariaDB:** `talonsearch serve` fills indexes from them and follows their changes, also when another server takes over. PostgreSQL can be followed at a standby, and MariaDB in a Galera cluster.
 - **Documents from several tables:** a view or a query joins them and is read every minute, or the tables are followed and a change is found within a second.
 - **Only some rows:** `where` picks the rows of a table that go into the index, also as they change.
+- **A row that cannot be indexed** is left out and the others stay current. The log says why, and `GET /health` has the number of these rows.
 - **Direct writes too:** with `"allow_writes": true`, your program can write to an index that is also filled on a timer.
 
 **Tools**

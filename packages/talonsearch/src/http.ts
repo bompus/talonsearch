@@ -479,6 +479,8 @@ export class TalonHttpClient {
     indexes: string[];
     /** Indexes that may be behind the database they follow. Left out when there are none. */
     stale?: string[];
+    /** By index, how many rows of its database cannot be documents and are left out. Left out when there are none. */
+    skipped_rows?: Record<string, number>;
     /** Indexes of an earlier version that are being built again. Left out when there are none. */
     upgrading?: string[];
     /** Those that this server does not build again, as it only reads, or could not. */

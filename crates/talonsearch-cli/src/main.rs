@@ -26,6 +26,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
+use talonsearch_cdc_common::SkippedRows;
 use talonsearch_core::own_file::create_anew;
 use talonsearch_core::{
     default_threads, now_unix_ms, DocInput, DocMapper, DocRef, FramePacker, IdsRequest, Mapped,
@@ -1315,6 +1316,7 @@ fn cmd_sync(args: &Args, cfg: &Config, names: &[String]) -> io::Result<()> {
             ))
         })?;
         let db = Database::connect_info(&src.resolved_url()?)?;
+        let skipped = SkippedRows::default();
         // Once no server has the index open. The rows read here can be newer than the position that
         // `serve` saved, and a failover could lose them after it, so `serve` reads the table again. With
         // PostgreSQL it reads all of its group, or it could get changes from before these rows.
@@ -1325,14 +1327,19 @@ fn cmd_sync(args: &Args, cfg: &Config, names: &[String]) -> io::Result<()> {
             if let Some(group) = db::group_key(src)? {
                 db::forget_group(&cfg.data_dir, &group)?;
             }
-            db::sync_index(&db, src, eng, args.allow_empty, &cfg.data_dir, &idx.name)
+            db::sync_index(&db, src, eng, args.allow_empty, &cfg.data_dir, &idx.name, &skipped)
         };
         let r = if args.rebuild {
             rebuild(cfg, idx, args.allow_empty, |eng| sync(eng, false))
         } else {
             cfg.open(idx).and_then(|eng| sync(&eng, true))
         };
-        out.push(report_json(idx, r.map_err(|e| at(idx, &e))?));
+        let mut report = report_json(idx, r.map_err(|e| at(idx, &e))?);
+        // Only when there are some, which the log explains.
+        if skipped.count() > 0 {
+            report["skipped_rows"] = skipped.count().into();
+        }
+        out.push(report);
     }
     print_json(&json!({"indexes": out}));
     Ok(())
@@ -1821,6 +1828,7 @@ fn cmd_serve(cfg: &Config) -> io::Result<()> {
             stale: Arc::clone(&stale),
             stream_stale: Arc::new(AtomicBool::new(true)),
             comparison_stale: Arc::new(AtomicBool::new(comparison_stale)),
+            skipped: SkippedRows::default(),
         };
         if let Some(eng) = eng {
             eng.write_from(&rows_id);
@@ -1842,6 +1850,7 @@ fn cmd_serve(cfg: &Config) -> io::Result<()> {
             engine,
             source: rows_id,
             stale,
+            skipped_rows: item.skipped.counter(),
             allow_writes: src.allow_writes,
         });
         match (group, src.mode()?) {
@@ -2005,7 +2014,15 @@ fn read_on_a_timer(item: LiveIndex, db: Database, every: Duration, data_dir: Pat
         }
         // One that has held its whole source also follows it to empty.
         let read = |engine| {
-            db::sync_index(&db, &item.source, engine, db::has_copy(&item), &data_dir, &item.name)
+            db::sync_index(
+                &db,
+                &item.source,
+                engine,
+                db::has_copy(&item),
+                &data_dir,
+                &item.name,
+                &item.skipped,
+            )
         };
         let res = item.engine().and_then(|engine| read(engine));
         let state = if res.is_ok() {
@@ -2602,6 +2619,7 @@ mod tests {
             stale: Arc::new(AtomicBool::new(true)),
             stream_stale: Arc::new(AtomicBool::new(true)),
             comparison_stale: Arc::new(AtomicBool::new(false)),
+            skipped: SkippedRows::default(),
         };
         // Even if a prior CDC cursor were present in memory, timer publish resets source_lsn to 0.
         eng.set_writer_health(WriterHealthState::Ready, 100, 100, 0xDEAD_BEEF);
@@ -2647,6 +2665,7 @@ mod tests {
             stale: Arc::clone(&stale),
             stream_stale: Arc::new(AtomicBool::new(true)),
             comparison_stale: Arc::new(AtomicBool::new(comparison_stale)),
+            skipped: SkippedRows::default(),
         };
         publish_initial_health(&eng, "rows_q", comparison_stale);
 

@@ -789,17 +789,16 @@ fn parse_text_row(pkt: &[u8], is_bit: &[bool]) -> io::Result<Vec<Option<String>>
     Ok(out)
 }
 
-fn validate_sql_ident(name: &str, label: &str) -> io::Result<()> {
-    if name.is_empty()
-        || name.len() > 128
-        || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'$')
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("invalid MySQL {label} identifier: {name:?}"),
-        ));
+/// A text in a query. What a backslash in quotes means depends on the settings of the server.
+pub fn quote_mysql_literal(s: &str) -> String {
+    if !s.contains('\\') {
+        return format!("'{}'", s.replace('\'', "''"));
     }
-    Ok(())
+    let mut out = "_utf8mb4 x'".to_owned();
+    for b in s.bytes() {
+        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{b:02x}"));
+    }
+    out + "'"
 }
 
 /// The names in `enum('a','b')` or `set('a','b')`.
@@ -995,12 +994,12 @@ fn introspect_table_columns(
     let mappings: Vec<(String, String)> =
         processor.targets.mappings().iter().map(|m| (m.schema.clone(), m.table.clone())).collect();
     for (schema, table) in mappings {
-        validate_sql_ident(&schema, "schema")?;
-        validate_sql_ident(&table, "table")?;
         let sql = format!(
             "SELECT COLUMN_NAME, COLUMN_TYPE, CHARACTER_SET_NAME, EXTRA FROM INFORMATION_SCHEMA.COLUMNS \
-             WHERE TABLE_SCHEMA = '{schema}' AND TABLE_NAME = '{table}' \
-             ORDER BY ORDINAL_POSITION"
+             WHERE TABLE_SCHEMA = {} AND TABLE_NAME = {} \
+             ORDER BY ORDINAL_POSITION",
+            quote_mysql_literal(&schema),
+            quote_mysql_literal(&table)
         );
         if let Ok((_, rows)) = conn.query_text(&sql) {
             if !rows.is_empty() {
@@ -1102,8 +1101,9 @@ fn introspect_table_columns(
                                ON rc.CONSTRAINT_SCHEMA = kcu.CONSTRAINT_SCHEMA \
                               AND rc.CONSTRAINT_NAME = kcu.CONSTRAINT_NAME \
                               AND rc.TABLE_NAME = kcu.TABLE_NAME \
-                             WHERE kcu.TABLE_SCHEMA = '{schema}' AND kcu.TABLE_NAME = '{table}' \
-                               AND kcu.REFERENCED_TABLE_NAME IS NOT NULL"
+                             WHERE kcu.TABLE_SCHEMA = {} AND kcu.TABLE_NAME = {} \
+                               AND kcu.REFERENCED_TABLE_NAME IS NOT NULL",
+ quote_mysql_literal(&schema), quote_mysql_literal(&table)
                         );
                         let (_, fk_rows) = conn.query_text(&fk_sql)?;
                         let where_cols: Vec<&str> = pred.columns().collect();
@@ -1572,6 +1572,7 @@ mod tests {
             table: "docs".into(),
             soft_delete_col: None,
             row_predicate: None,
+            ..TableMapping::default()
         };
         let mut proc = MysqlCdcProcessor::new_multi(
             vec![(map, Arc::clone(&eng))],
@@ -1897,6 +1898,7 @@ mod tests {
             compare: Arc::new(|_| Ok(true)),
             compare_every: hour,
             compare_in: hour,
+            skipped: talonsearch_cdc_common::SkippedRows::default(),
         });
 
         let cfg = MysqlReplConfig {
@@ -2209,6 +2211,7 @@ mod tests {
             }),
             compare_every: Duration::from_secs(3600),
             compare_in: Duration::from_secs(3600),
+            skipped: talonsearch_cdc_common::SkippedRows::default(),
         });
 
         let cfg = MysqlReplConfig {

@@ -1047,6 +1047,13 @@ impl IndexRegistry {
         lagging.map(|m| m.name.as_str()).collect()
     }
 
+    /// Indexes that leave out rows of their database, and how many.
+    fn skipped_rows(&self) -> BTreeMap<&str, u64> {
+        let counts =
+            self.managed.iter().map(|m| (&*m.name, m.skipped_rows.load(Ordering::Relaxed)));
+        counts.filter(|(_, n)| *n > 0).collect()
+    }
+
     fn list(&self) -> Vec<String> {
         let mut names: Vec<String> = self.catalog.load().indexes.keys().cloned().collect();
         names.sort_unstable();
@@ -2008,6 +2015,9 @@ struct HealthResp<'a> {
     indexes: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     stale: Vec<&'a str>,
+    /// How many rows of its source an index leaves out, since that was last read whole.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    skipped_rows: BTreeMap<&'a str, u64>,
     /// Made by an earlier version, and built again now.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     upgrading: Vec<String>,
@@ -3950,6 +3960,7 @@ fn dispatch_http_with_admitted(
             git_sha: talonsearch_core::GIT_SHA,
             indexes: reg.list(),
             stale: reg.stale(),
+            skipped_rows: reg.skipped_rows(),
             upgrading: reg.outdated(true),
             outdated: reg.outdated(false),
         };
@@ -4806,6 +4817,8 @@ pub struct ManagedIndex {
     pub source: String,
     /// Set while the index may lag its database. `GET /health` lists such indexes.
     pub stale: Arc<AtomicBool>,
+    /// How many rows of its source cannot become documents. `GET /health` shows it.
+    pub skipped_rows: Arc<AtomicU64>,
     /// Allow HTTP document writes (`POST`/`PATCH`/`DELETE /documents`) alongside periodic timer
     /// reconciliation (`allow_writes: true` in `talonsearch.json`).
     pub allow_writes: bool,
@@ -5234,6 +5247,7 @@ mod tests {
             ))),
             source: "table".to_owned(),
             stale: Arc::default(),
+            skipped_rows: Arc::default(),
             allow_writes: false,
         }];
         let reg = IndexRegistry::open(dir.clone(), false, false, managed, None, slow).unwrap();
@@ -5285,6 +5299,7 @@ mod tests {
                 engine: Arc::new(OnceLock::from(Arc::clone(&eng_ro))),
                 source: "table".to_owned(),
                 stale: Arc::default(),
+                skipped_rows: Arc::default(),
                 allow_writes: false,
             },
             ManagedIndex {
@@ -5292,6 +5307,7 @@ mod tests {
                 engine: Arc::new(OnceLock::from(Arc::clone(&eng_rw))),
                 source: "query".to_owned(),
                 stale: Arc::default(),
+                skipped_rows: Arc::default(),
                 allow_writes: true,
             },
         ];

@@ -641,13 +641,15 @@ impl CdcProcessor {
                     match check {
                         RowCheck::Exclude => {}
                         RowCheck::Include => {
-                            if let Some(doc) = self.tuple_to_doc(rel_id, &tuple, None, None)? {
+                            let doc = self.tuple_to_doc(rel_id, &tuple, None, None);
+                            if let Some(doc) = self.or_skip(rel_id, doc)? {
                                 self.write(engine_idx, DocOp::Upsert(doc))?;
                                 self.stats.inserts += 1;
                             }
                         }
                         RowCheck::NeedsFetch => {
-                            if let Some(doc) = self.fetch_live_doc(rel_id, &tuple, None)? {
+                            let doc = self.fetch_live_doc(rel_id, &tuple, None);
+                            if let Some(doc) = self.or_skip(rel_id, doc)? {
                                 self.write(engine_idx, DocOp::Upsert(doc))?;
                                 self.stats.inserts += 1;
                             }
@@ -701,8 +703,12 @@ impl CdcProcessor {
                         }
                     }
                     RowCheck::Include => {
-                        let Some((_, new_id)) = self.extract_engine_and_id(rel_id, &new_tuple)?
-                        else {
+                        let new_id =
+                            self.extract_engine_and_id(rel_id, &new_tuple, old_tuple.as_deref());
+                        let Some((_, new_id)) = self.or_skip(rel_id, new_id)? else {
+                            if let Some(old_id) = old_id {
+                                self.write(engine_idx, DocOp::Delete(old_id))?;
+                            }
                             return Ok(());
                         };
                         let changed_old_id = old_id.filter(|old| *old != new_id);
@@ -713,18 +719,21 @@ impl CdcProcessor {
                             &new_tuple,
                             old_tuple.as_deref(),
                             changed_old_id.as_ref(),
-                        )?;
+                        );
+                        let new_doc = self.or_skip(rel_id, new_doc)?;
                         if let Some(old_id) = changed_old_id {
                             self.write(engine_idx, DocOp::Delete(old_id))?;
                         }
                         if let Some(doc) = new_doc {
                             self.write(engine_idx, DocOp::Upsert(doc))?;
                             self.stats.updates += 1;
+                        } else {
+                            self.write(engine_idx, DocOp::Delete(new_id))?;
                         }
                     }
                     RowCheck::NeedsFetch => {
-                        let fetched =
-                            self.fetch_live_doc(rel_id, &new_tuple, old_tuple.as_deref())?;
+                        let fetched = self.fetch_live_doc(rel_id, &new_tuple, old_tuple.as_deref());
+                        let fetched = self.or_skip(rel_id, fetched)?;
                         let new_id = self.new_id(rel_id, &new_tuple, old_tuple.is_some())?;
                         if let Some(doc) = fetched {
                             if let Some(old_id) =
@@ -801,19 +810,40 @@ impl CdcProcessor {
         &self,
         rel_id: u32,
         tuple: &[TupleValue],
+        old_tuple: Option<&[TupleValue]>,
     ) -> io::Result<Option<(usize, DocRef)>> {
         let Some(rel) = self.relations.get(&rel_id) else {
             return Ok(None);
         };
-        rel.reader.read_id(&rel.layout, |i| cell(tuple, i)).map(|id| Some((rel.engine_idx, id)))
+        let at = rel.layout.id_index();
+        if matches!(tuple.get(at), Some(TupleValue::UnchangedToast))
+            && current_cell(tuple, old_tuple, at).is_none()
+        {
+            let m = &self.targets.mappings()[rel.mapping];
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                no_identity(&m.schema, &m.table),
+            ));
+        }
+        let id = rel.reader.read_id(&rel.layout, |i| current_cell(tuple, old_tuple, i))?;
+        Ok(Some((rel.engine_idx, id)))
+    }
+
+    /// Counts a row that cannot become a document, for which this is `None`.
+    fn or_skip<T>(&self, rel_id: u32, of_row: io::Result<Option<T>>) -> io::Result<Option<T>> {
+        of_row.or_else(|e| {
+            let Some(rel) = self.relations.get(&rel_id) else { return Err(e) };
+            let m = &self.targets.mappings()[rel.mapping];
+            m.skipped.skip(&format!("{}.{}", m.schema, m.table), e).map(|()| None)
+        })
     }
 
     /// Extracts `(engine_idx, id)` for a replica-identity old or delete tuple.
     ///
-    /// On filtered tables, an explicitly present but unrepresentable ID cell (such as `-1` on an
-    /// unsigned numeric index) could never have been indexed and returns `Ok(None)`. A missing or
-    /// NULL ID cell (for example when `REPLICA IDENTITY` omits the configured document ID column)
-    /// always returns an error so deletes cannot be silently dropped.
+    /// An ID that is there and that no document can have (such as `-1` in an index of whole numbers) was
+    /// never indexed, which is `Ok(None)`. A missing or NULL ID cell (for example when `REPLICA IDENTITY`
+    /// omits the configured document ID column) returns an error so deletes cannot be silently dropped,
+    /// except where the other values show that the whole row came.
     fn extract_representable_id(
         &self,
         rel_id: u32,
@@ -822,10 +852,11 @@ impl CdcProcessor {
         let Some(rel) = self.relations.get(&rel_id) else {
             return Ok(None);
         };
-        let has_cell = cell(tuple, rel.layout.id_index()).is_some();
+        let has_cell = cell(tuple, rel.layout.id_index()).is_some()
+            || (rel.replica_identity == b'f' && (0..tuple.len()).any(|i| cell(tuple, i).is_some()));
         match rel.reader.read_id(&rel.layout, |i| cell(tuple, i)) {
             Ok(id) => Ok(Some((rel.engine_idx, id))),
-            Err(_) if has_cell && rel.reader.has_row_filter() => Ok(None),
+            Err(_) if has_cell => Ok(None),
             Err(e) => Err(e),
         }
     }
@@ -923,7 +954,7 @@ impl CdcProcessor {
         let Some(rel) = self.relations.get(&rel_id) else {
             return Ok(None);
         };
-        let Some((engine_idx, id)) = self.extract_engine_and_id(rel_id, tuple)? else {
+        let Some((engine_idx, id)) = self.extract_engine_and_id(rel_id, tuple, old_tuple)? else {
             return Ok(None);
         };
         // PostgreSQL omits large values that did not change, unless the old row was logged in full.
@@ -1033,6 +1064,7 @@ mod tests {
             table: "articles".into(),
             soft_delete_col: None,
             row_predicate: None,
+            ..TableMapping::default()
         };
 
         let mut proc =
@@ -1173,7 +1205,7 @@ mod tests {
         .unwrap();
         assert_eq!(reader.search_parsed("xylophone99", 5).unwrap().hits[0].id, 99);
 
-        // Malformed tenant_id/year must fail loudly instead of coercing to tenant 0!
+        // A row with a malformed tenant_id is left out instead of coercing to tenant 0!
         let bad_tenant = proc.apply_message(PgOutputMsg::Insert {
             rel_id: 16384,
             tuple: vec![
@@ -1187,7 +1219,9 @@ mod tests {
                 TupleValue::Text("2026".into()),
             ],
         });
-        assert!(bad_tenant.is_err());
+        bad_tenant.unwrap();
+        assert!(engine.get_doc(101).unwrap().is_none());
+        assert_eq!(proc.targets.mappings()[0].skipped.count(), 1);
 
         // Unrecoverable UnchangedToast (unknown doc id + no old_tuple) must fail loudly!
         let bad_toast = proc.apply_message(PgOutputMsg::Update {
@@ -1229,12 +1263,14 @@ mod tests {
             table: "pages".into(),
             soft_delete_col: Some("del".into()),
             row_predicate: None,
+            ..TableMapping::default()
         };
         let users_map = TableMapping {
             schema: "public".into(),
             table: "users".into(),
             soft_delete_col: Some("del".into()),
             row_predicate: None,
+            ..TableMapping::default()
         };
 
         let mut proc = CdcProcessor::new_multi(
@@ -1520,6 +1556,7 @@ mod tests {
             compare: Arc::new(|_| Ok(true)),
             compare_every: hour,
             compare_in: hour,
+            skipped: talonsearch_cdc_common::SkippedRows::default(),
         });
         for (rel_id, name) in [(1, "t"), (2, "u")] {
             let column = |name: &str| pgoutput::ColumnDef {
@@ -1758,6 +1795,7 @@ mod tests {
             compare: Arc::new(|_| Ok(true)),
             compare_every: hour,
             compare_in: hour,
+            skipped: talonsearch_cdc_common::SkippedRows::default(),
         });
         let column = |name: &str| pgoutput::ColumnDef {
             flags: u8::from(name == "id"),
@@ -1819,6 +1857,7 @@ mod tests {
             table: "articles".into(),
             soft_delete_col: Some("deleted_at".into()),
             row_predicate: Some(pred),
+            ..TableMapping::default()
         };
         let mut proc = CdcProcessor::new_multi(vec![(map, Arc::clone(&engine))], None).unwrap();
 
@@ -2079,6 +2118,7 @@ mod tests {
             }),
             compare_every: Duration::from_secs(3600),
             compare_in: Duration::ZERO,
+            skipped: talonsearch_cdc_common::SkippedRows::default(),
         });
 
         let col = |name: &str| pgoutput::ColumnDef {
@@ -2197,6 +2237,61 @@ mod tests {
     }
 
     #[test]
+    fn a_row_that_cannot_become_a_document_is_left_out() {
+        let dir = std::env::temp_dir().join(format!("talon_pg_bad_row_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let schema: IndexSchema =
+            serde_json::from_str(r#"{"fields": {"name": "title", "sold_at": "date"}}"#).unwrap();
+        let engine = Arc::new(TalonEngine::create_empty(&dir, schema).unwrap());
+        let map = TableMapping {
+            schema: "public".into(),
+            table: "items".into(),
+            ..TableMapping::default()
+        };
+        let mut proc = CdcProcessor::new_multi(vec![(map, Arc::clone(&engine))], None).unwrap();
+        proc.apply_message(PgOutputMsg::Relation {
+            rel_id: 7,
+            namespace: "public".into(),
+            name: "items".into(),
+            replica_identity: b'd',
+            columns: [("id", 20, 1), ("name", 25, 0), ("sold_at", 25, 0)]
+                .map(|(name, type_oid, flags)| crate::pgoutput::ColumnDef {
+                    flags,
+                    name: name.into(),
+                    type_oid,
+                    type_mod: -1,
+                })
+                .into(),
+        })
+        .unwrap();
+        let text = |s: &str| TupleValue::Text(s.into());
+        let row = |id: &str, date: &str| vec![text(id), text("Lamp"), text(date)];
+        let key = |id: &str| vec![text(id), TupleValue::Null, TupleValue::Null];
+        let skipped = proc.targets.mappings()[0].skipped.clone();
+        let has = |id: u64| engine.get_doc(id).unwrap().is_some();
+        let good = "2026-01-02";
+        let insert = |tuple| PgOutputMsg::Insert { rel_id: 7, tuple };
+        let update = |old_tuple, new_tuple| PgOutputMsg::Update { rel_id: 7, old_tuple, new_tuple };
+
+        for tuple in [row("1", good), row("2", "0044-99-99 BC"), row("3", good), row("-4", good)] {
+            proc.apply_message(insert(tuple)).unwrap();
+        }
+        assert_eq!((has(1), has(2), has(3), skipped.count()), (true, false, true, 2));
+        // The document of an earlier version goes, also under the ID that the row had.
+        proc.apply_message(update(None, row("1", "never"))).unwrap();
+        proc.apply_message(update(Some(key("3")), row("5", "never"))).unwrap();
+        assert_eq!((has(1), has(3), has(5), skipped.count()), (false, false, false, 4));
+        // A row comes back once it is put right, and one without a document can be deleted.
+        proc.apply_message(update(None, row("2", good))).unwrap();
+        for id in ["-4", "5"] {
+            proc.apply_message(PgOutputMsg::Delete { rel_id: 7, key_tuple: key(id) }).unwrap();
+        }
+        assert!(has(2));
+        drop((proc, engine));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn unpublished_or_generated_where_column_uses_fetch_row_fallback() {
         let dir = std::env::temp_dir().join(format!("talon_pg_where_gen_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -2213,6 +2308,7 @@ mod tests {
             table: "articles".into(),
             soft_delete_col: None,
             row_predicate: Some(pred),
+            ..TableMapping::default()
         };
         let mut proc = CdcProcessor::new_multi(vec![(map, Arc::clone(&engine))], None).unwrap();
         let col = |name: &str, oid| pgoutput::ColumnDef {
@@ -2337,6 +2433,7 @@ mod tests {
             row_predicate: Some(
                 RowPredicate::from_json(&serde_json::json!({"published": true})).unwrap(),
             ),
+            ..TableMapping::default()
         };
         let mut proc_has =
             CdcProcessor::new_multi(vec![(map_has, Arc::clone(&eng_has))], None).unwrap();
@@ -2392,6 +2489,7 @@ mod tests {
             row_predicate: Some(
                 RowPredicate::from_json(&serde_json::json!({"published": true})).unwrap(),
             ),
+            ..TableMapping::default()
         };
         let mut proc_no =
             CdcProcessor::new_multi(vec![(map_no, Arc::clone(&eng_no))], None).unwrap();
@@ -2455,6 +2553,7 @@ mod tests {
             row_predicate: Some(
                 RowPredicate::from_json(&serde_json::json!({"published": true})).unwrap(),
             ),
+            ..TableMapping::default()
         };
         let mut proc = CdcProcessor::new_multi(vec![(map, Arc::clone(&eng))], None).unwrap();
         proc.set_table_columns(
@@ -2577,6 +2676,7 @@ mod tests {
             table: "articles".into(),
             soft_delete_col: None,
             row_predicate: Some(pred),
+            ..TableMapping::default()
         };
         let mut proc = CdcProcessor::new_multi(vec![(map, Arc::clone(&engine))], None).unwrap();
         let col = |name: &str, oid| pgoutput::ColumnDef {
@@ -2635,12 +2735,10 @@ mod tests {
         .unwrap();
         assert!(engine.get_doc(42).unwrap().is_none());
 
-        // A matching row with `-1` still fails loudly on invalid ID.
-        let err = proc
-            .apply_message(PgOutputMsg::Insert { rel_id: 30, tuple: row("-1", "Bad Live", "t") })
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("must be a valid ID"), "{err}");
+        // A matching row with `-1` is left out and counted.
+        proc.apply_message(PgOutputMsg::Insert { rel_id: 30, tuple: row("-1", "Bad Live", "t") })
+            .unwrap();
+        assert_eq!(proc.targets.mappings()[0].skipped.count(), 1);
 
         // A key-only DELETE (or old_tuple UPDATE) missing the configured document ID column
         // (NULL cell, e.g. replica identity switched from FULL to DEFAULT) MUST fail loudly even
@@ -2682,6 +2780,7 @@ mod tests {
             table: "articles".into(),
             soft_delete_col: None,
             row_predicate: Some(pred),
+            ..TableMapping::default()
         };
         let mut proc = CdcProcessor::new_multi(vec![(map, Arc::clone(&engine))], None).unwrap();
         let col = |name: &str, oid, type_mod| pgoutput::ColumnDef {

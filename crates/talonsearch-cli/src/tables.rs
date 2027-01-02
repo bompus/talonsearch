@@ -14,6 +14,7 @@ use talonsearch_cdc_common::followed::{
 };
 use talonsearch_cdc_common::{is_connection_error, Column};
 use talonsearch_core::{DocMapper, DocRef};
+use talonsearch_mysql_cdc::wire::quote_mysql_literal;
 use talonsearch_pg_cdc::wire as pg;
 
 /// From here on, a search server feels slow to follow, and the database has work with each change.
@@ -61,9 +62,9 @@ pub(crate) fn mysql_where_id_uniqueness_sql(schema: &str, table: &str, id_col: &
          HAVING COUNT(*) = 1 \
            AND MAX(LOWER(COLUMN_NAME)) = LOWER({}) \
          LIMIT 1",
-        db::quote_mysql_literal(schema),
-        db::quote_mysql_literal(table),
-        db::quote_mysql_literal(id_col),
+        quote_mysql_literal(schema),
+        quote_mysql_literal(table),
+        quote_mysql_literal(id_col),
     )
 }
 
@@ -1199,7 +1200,8 @@ pub(crate) fn followed_query(
     let compared = std::fs::metadata(db::fill_file(data_dir, &l.name)).and_then(|m| m.modified());
     let age = compared.ok().and_then(|at| SystemTime::now().duration_since(at).ok());
     let (of, source, mapper) = (db.clone(), l.source.clone(), Arc::clone(l.engine()?.mapper()));
-    let read = move |on_doc: &mut db::OnDoc<'_>| of.read_docs(&source, &mapper, None, on_doc);
+    let skipped = l.skipped.clone();
+    let read = move |on_doc: &mut db::OnDoc<'_>| of.read_all(&source, &mapper, &skipped, on_doc);
     let compare_in = if db::has_comparison_stale(data_dir, &l.name, &l.rows_id) {
         Duration::ZERO
     } else {
@@ -1213,6 +1215,7 @@ pub(crate) fn followed_query(
         compare: compare(db.clone(), l.clone(), data_dir.to_owned(), group.to_owned(), oid, read),
         compare_every: every,
         compare_in,
+        skipped: l.skipped.clone(),
     })
 }
 
@@ -1369,6 +1372,7 @@ mod tests {
                 stale: Arc::new(AtomicBool::new(false)),
                 stream_stale: Arc::new(AtomicBool::new(false)),
                 comparison_stale: Arc::new(AtomicBool::new(false)),
+                skipped: talonsearch_cdc_common::SkippedRows::default(),
             };
             let fill = db::fill_file(&dir, "p");
             std::fs::write(&fill, "of the next session").unwrap();
@@ -1409,6 +1413,7 @@ mod tests {
                 }),
                 compare_every: Duration::from_secs(3600),
                 compare_in: Duration::ZERO,
+                skipped: talonsearch_cdc_common::SkippedRows::default(),
             });
             targets.read_followed(&mut NoRows).unwrap();
             is_there.recv().unwrap();
@@ -2127,8 +2132,17 @@ mod tests {
                 .join(format!("talon_mysql_sync_binid_{}_{idx_i}", std::process::id()));
             let _ = std::fs::remove_dir_all(&sync_dir);
             let eng = TalonEngine::create_empty(&sync_dir.join("items"), schema).unwrap();
-            let sync_err =
-                db::sync_index(&db, &src, &eng, true, &sync_dir, "items").unwrap_err().to_string();
+            let sync_err = db::sync_index(
+                &db,
+                &src,
+                &eng,
+                true,
+                &sync_dir,
+                "items",
+                &talonsearch_cdc_common::SkippedRows::default(),
+            )
+            .unwrap_err()
+            .to_string();
             assert!(sync_err.contains("document ID column `id`"), "{bad_id_type}: {sync_err}");
             assert!(!eng.is_complete(&db.rows_id(&src)));
             assert!(!db::where_filtered_file(&sync_dir, "items").exists());
@@ -2305,7 +2319,16 @@ mod tests {
                 })
                 .unwrap();
                 assert_eq!(seen, vec![(7, "View Doc".to_owned())]);
-                db::sync_index(&db, &src, &eng, true, &sync_dir, "items_v").unwrap();
+                db::sync_index(
+                    &db,
+                    &src,
+                    &eng,
+                    true,
+                    &sync_dir,
+                    "items_v",
+                    &talonsearch_cdc_common::SkippedRows::default(),
+                )
+                .unwrap();
                 assert_eq!(eng.get_doc(7).unwrap().unwrap().title, "View Doc");
             } else {
                 let err = db.read_docs(&src, &mapper, Some(3), |_| Ok(())).unwrap_err().to_string();

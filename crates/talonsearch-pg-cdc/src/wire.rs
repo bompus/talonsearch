@@ -734,11 +734,12 @@ fn fetch_row(
         let layout = reader.layout(&m.table, cols, false)?;
         let cell = |i: usize| row.get(i).and_then(|v| v.as_deref()).map(Cow::Borrowed);
         if !reader.is_excluded(&layout, cell) {
-            out = Some(reader.read_doc(&layout, cell)?);
+            // After the last row, so that the connection stays usable.
+            out = Some(reader.read_doc(&layout, cell));
         }
         Ok(())
     })?;
-    Ok(out)
+    out.transpose()
 }
 
 /// Waits until queries see every commit that is in the server's log now. Call before reading a table

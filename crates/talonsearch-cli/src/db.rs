@@ -16,7 +16,7 @@ use std::thread;
 use std::time::Duration;
 use talonsearch_cdc_common::followed::{inner_query, Dialect, FollowedTable, Gate};
 use talonsearch_cdc_common::{
-    write_atomic_file, Column, RowLayout, RowPredicate, RowReader, TableMapping,
+    write_atomic_file, Column, RowLayout, RowPredicate, RowReader, SkippedRows, TableMapping,
 };
 use talonsearch_core::keyed::KeyedSet;
 use talonsearch_core::mapping::xxh64;
@@ -25,7 +25,9 @@ use talonsearch_core::{
     WriterHealth, WriterHealthState,
 };
 use talonsearch_mysql_cdc::wire::{self as mysql, MysqlReplConfig, SslMode};
-use talonsearch_mysql_cdc::{MysqlCdcProcessor, BINLOG_BEGAN_AGAIN, READ_AGAIN, SCHEMA_DRIFT};
+use talonsearch_mysql_cdc::{
+    MysqlCdcProcessor, BINLOG_BEGAN_AGAIN, READ_AGAIN, ROW_IMAGE, SCHEMA_DRIFT,
+};
 use talonsearch_pg_cdc::pgoutput::{format_lsn, parse_lsn};
 use talonsearch_pg_cdc::wire::{self as pg, PgReplConfig, ServerIdentity};
 use talonsearch_pg_cdc::{CdcProcessor, READ_AGAIN as PG_READ_AGAIN, START_OVER};
@@ -76,18 +78,6 @@ pub(crate) struct TableColumn {
 
 pub(crate) fn quote_literal(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
-}
-
-/// The same for MySQL and MariaDB, where what a backslash means depends on the server's settings.
-pub(crate) fn quote_mysql_literal(s: &str) -> String {
-    if !s.contains('\\') {
-        return quote_literal(s);
-    }
-    let mut out = "_utf8mb4 x'".to_owned();
-    for b in s.bytes() {
-        let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{b:02x}"));
-    }
-    out + "'"
 }
 
 impl Database {
@@ -269,7 +259,7 @@ impl Database {
     pub(crate) fn literal(&self, s: &str) -> String {
         match self {
             Self::Pg(_) => quote_literal(s),
-            Self::Mysql(_) => quote_mysql_literal(s),
+            Self::Mysql(_) => mysql::quote_mysql_literal(s),
         }
     }
 
@@ -319,7 +309,33 @@ impl Database {
         &self,
         src: &Source,
         mapper: &Arc<DocMapper>,
+        limit: Option<usize>,
+        on_doc: impl FnMut(DocInput) -> io::Result<()>,
+    ) -> io::Result<()> {
+        self.read_rows(src, mapper, limit, None, on_doc)
+    }
+
+    /// Reads the documents of the whole source. A row that cannot become one is left out and counted, unless
+    /// that is every row.
+    pub(crate) fn read_all(
+        &self,
+        src: &Source,
+        mapper: &Arc<DocMapper>,
+        skipped: &SkippedRows,
+        on_doc: impl FnMut(DocInput) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let now = SkippedRows::default();
+        self.read_rows(src, mapper, None, Some(&now), on_doc)?;
+        skipped.set(now.count());
+        Ok(())
+    }
+
+    fn read_rows(
+        &self,
+        src: &Source,
+        mapper: &Arc<DocMapper>,
         mut limit: Option<usize>,
+        skipped: Option<&SkippedRows>,
         on_doc: impl FnMut(DocInput) -> io::Result<()>,
     ) -> io::Result<()> {
         let reader =
@@ -411,6 +427,7 @@ impl Database {
             ignore_case,
             has_unique_ids,
             limit,
+            skipped,
             |on_row| self.query(&sql, on_row),
             on_doc,
         )
@@ -468,9 +485,10 @@ pub(crate) fn sync_index(
     allow_empty: bool,
     data_dir: &Path,
     index_name: &str,
+    skipped: &SkippedRows,
 ) -> io::Result<SyncReport> {
     let rows_id = db.rows_id(src);
-    let read = |on_doc: &mut OnDoc<'_>| db.read_docs(src, eng.mapper(), None, on_doc);
+    let read = |on_doc: &mut OnDoc<'_>| db.read_all(src, eng.mapper(), skipped, on_doc);
     let before_commit = || {
         if src.where_.is_some() {
             mark_where_filtered_file(data_dir, index_name, &rows_id)?;
@@ -557,6 +575,8 @@ pub(crate) struct LiveIndex {
     pub stream_stale: Arc<AtomicBool>,
     /// Set while a followed-query comparison has failed and not yet recovered.
     pub comparison_stale: Arc<AtomicBool>,
+    /// Counts the rows that the index leaves out.
+    pub skipped: SkippedRows,
 }
 
 impl LiveIndex {
@@ -652,12 +672,14 @@ impl LiveIndex {
     }
 }
 
+#[expect(clippy::too_many_arguments, reason = "what to read and what to do with it")]
 fn collect_matching_docs(
     reader: &RowReader,
     label: &str,
     ignore_case: bool,
     has_unique_ids: bool,
     limit: Option<usize>,
+    skipped: Option<&SkippedRows>,
     run_query: impl FnOnce(&mut dyn FnMut(&[Column], Row) -> io::Result<()>) -> io::Result<()>,
     mut on_doc: impl FnMut(DocInput) -> io::Result<()>,
 ) -> io::Result<()> {
@@ -667,6 +689,7 @@ fn collect_matching_docs(
     let mut layout: Option<RowLayout> = None;
     let mut ids: KeyedSet<u64> = KeyedSet::default();
     let mut included = 0usize;
+    let mut first_skipped: Option<String> = None;
     let mut enough = false;
     let mut on_row = |cols: &[Column], row: Row| -> io::Result<()> {
         let layout = match &layout {
@@ -677,7 +700,16 @@ fn collect_matching_docs(
         if reader.is_excluded(layout, cell) {
             return Ok(());
         }
-        let doc = reader.read_doc(layout, cell)?;
+        let doc = match (reader.read_doc(layout, cell), skipped) {
+            (Ok(doc), _) => doc,
+            (Err(e), None) => return Err(e),
+            (Err(e), Some(skipped)) => {
+                let why = first_skipped.is_none().then(|| e.to_string());
+                skipped.skip(label, e)?;
+                first_skipped = first_skipped.take().or(why);
+                return Ok(());
+            }
+        };
         if !has_unique_ids && !ids.insert(doc.id) {
             let id = talonsearch_core::DocRef::for_log(doc.id, &doc.key);
             return Err(fail(format!(
@@ -695,9 +727,15 @@ fn collect_matching_docs(
     };
     let res = run_query(&mut on_row);
     if enough {
-        Ok(())
-    } else {
-        res
+        return Ok(());
+    }
+    res?;
+    match first_skipped {
+        // That is a mistake in the settings, and no reason to empty the index.
+        Some(why) if included == 0 => {
+            Err(fail(format!("{label}: no row can become a document; the first: {why}")))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -753,6 +791,7 @@ fn table_entry(db: &Database, l: &LiveIndex) -> io::Result<(TableMapping, Arc<Ta
         table,
         soft_delete_col: l.source.soft_delete.clone(),
         row_predicate: l.source.where_.clone(),
+        skipped: l.skipped.clone(),
     };
     Ok((m, Arc::clone(l.engine()?)))
 }
@@ -1335,15 +1374,16 @@ fn fill(
     write_atomic_file(&state, UNFINISHED)?;
     l.publish_filling();
     // An index that has held its whole table also follows it to empty.
-    let r = sync_index(db, &l.source, l.engine()?, has_copy(l), data_dir, &l.name)
+    let r = sync_index(db, &l.source, l.engine()?, has_copy(l), data_dir, &l.name, &l.skipped)
         .map_err(|e| io::Error::new(e.kind(), format!("index `{}`: {e}", l.name)))?;
     talonsearch_core::log!(
-        "talonsearch: `{}` filled from {}: {} written, {} unchanged, {} deleted",
+        "talonsearch: `{}` filled from {}: {} written, {} unchanged, {} deleted, {} left out",
         l.name,
         l.source.describe(),
         r.written,
         r.unchanged,
-        r.deleted
+        r.deleted,
+        l.skipped.count()
     );
     save_position(data_dir, group, l, oid, where_sig)?;
     let _ = clear_comparison_stale_file(data_dir, &l.name);
@@ -1985,6 +2025,8 @@ fn follow(
                     "the server began its binlog again"
                 } else if drifted {
                     "the columns of one have changed"
+                } else if text.contains(ROW_IMAGE) {
+                    "a change came without some of its columns; set binlog_row_image=FULL for every session that writes"
                 } else if text.contains(READ_AGAIN) {
                     "one was dropped or replaced, or had a partition changed"
                 } else {
@@ -2153,8 +2195,8 @@ mod tests {
 
     #[test]
     fn a_backslash_cannot_end_a_text_of_mysql() {
-        assert_eq!(quote_mysql_literal("it's"), "'it''s'");
-        assert_eq!(quote_mysql_literal("a\\"), "_utf8mb4 x'615c'");
+        assert_eq!(mysql::quote_mysql_literal("it's"), "'it''s'");
+        assert_eq!(mysql::quote_mysql_literal("a\\"), "_utf8mb4 x'615c'");
         assert_eq!(quote_literal("a\\"), "'a\\'");
     }
 
@@ -2201,6 +2243,7 @@ mod tests {
             stale: Arc::new(AtomicBool::new(false)),
             stream_stale: Arc::new(AtomicBool::new(false)),
             comparison_stale: Arc::new(AtomicBool::new(false)),
+            skipped: SkippedRows::default(),
         };
 
         // Simulate cursor from an old primary (binlog file 80) before failover invalidates it.
@@ -2390,6 +2433,7 @@ mod tests {
             false,
             true,
             Some(2),
+            None,
             |on_row| {
                 for r in &sample_rows {
                     on_row(&cols, r.clone())?;
@@ -2417,6 +2461,7 @@ mod tests {
             false,
             true,
             Some(3),
+            None,
             |on_row| {
                 for r in &bad_rows {
                     on_row(&cols, r.clone())?;
@@ -2428,6 +2473,33 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("column `price` must be a number"), "{err}");
+
+        // A read of the whole source leaves that row out, and fails when there is no other.
+        let skipped = SkippedRows::default();
+        let read = |rows: &[Row]| {
+            let mut docs = Vec::new();
+            collect_matching_docs(
+                &reader,
+                "table products",
+                false,
+                true,
+                None,
+                Some(&skipped),
+                |on_row| rows.iter().try_for_each(|r| on_row(&cols, r.clone())),
+                |d| {
+                    docs.push(d.id);
+                    Ok(())
+                },
+            )
+            .map(|()| docs)
+        };
+        let [.., bad] = bad_rows.clone();
+        let good = row("5", "Live", "20", "active");
+        assert_eq!(read(&[bad.clone(), good]).unwrap(), [5]);
+        assert_eq!(skipped.count(), 1);
+        let err = read(&[bad]).unwrap_err().to_string();
+        assert!(err.contains("no row can become a document") && err.contains("`price`"), "{err}");
+        assert_eq!(read(&[]).unwrap(), [0u64; 0]);
     }
 
     #[test]
@@ -2464,6 +2536,7 @@ mod tests {
             stale: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             stream_stale: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             comparison_stale: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            skipped: SkippedRows::default(),
         };
 
         let group = "pg:127.0.0.1:5432/shop";
@@ -2912,6 +2985,7 @@ mod tests {
                 stale: Arc::new(AtomicBool::new(false)),
                 stream_stale: Arc::new(AtomicBool::new(false)),
                 comparison_stale: Arc::new(AtomicBool::new(false)),
+                skipped: SkippedRows::default(),
             }
         };
 
@@ -3019,6 +3093,7 @@ mod tests {
             stale: Arc::new(AtomicBool::new(false)),
             stream_stale: Arc::new(AtomicBool::new(false)),
             comparison_stale: Arc::new(AtomicBool::new(false)),
+            skipped: SkippedRows::default(),
         };
         assert!(!was_previously_synced_filtered(&dir, group, &typo));
         let never_synced_plan =
@@ -3163,6 +3238,7 @@ mod tests {
                     table: "items".into(),
                     soft_delete_col: None,
                     row_predicate: None,
+                    ..TableMapping::default()
                 },
                 Arc::clone(populated.engine().unwrap()),
             ),
@@ -3172,6 +3248,7 @@ mod tests {
                     table: "Items".into(),
                     soft_delete_col: None,
                     row_predicate: None,
+                    ..TableMapping::default()
                 },
                 Arc::clone(sibling.engine().unwrap()),
             ),
@@ -3229,6 +3306,7 @@ mod tests {
             stale: Arc::new(AtomicBool::new(false)),
             stream_stale: Arc::new(AtomicBool::new(false)),
             comparison_stale: Arc::new(AtomicBool::new(false)),
+            skipped: SkippedRows::default(),
         };
         assert!(
             !was_previously_synced_filtered(&dir, group, &rej_live),
@@ -3261,6 +3339,7 @@ mod tests {
             stale: Arc::new(AtomicBool::new(false)),
             stream_stale: Arc::new(AtomicBool::new(false)),
             comparison_stale: Arc::new(AtomicBool::new(false)),
+            skipped: SkippedRows::default(),
         };
         empty_ok_eng.mark_complete(&empty_ok_live.rows_id).unwrap();
         save_position(&dir, group, &empty_ok_live, None, None).unwrap();
@@ -3289,6 +3368,7 @@ mod tests {
             stale: Arc::new(AtomicBool::new(false)),
             stream_stale: Arc::new(AtomicBool::new(false)),
             comparison_stale: Arc::new(AtomicBool::new(false)),
+            skipped: SkippedRows::default(),
         };
         sib_ok_eng.mark_complete(&sib_ok_live.rows_id).unwrap();
         save_position(&dir, group, &sib_ok_live, None, None).unwrap();

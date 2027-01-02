@@ -72,7 +72,7 @@ paths:
       summary: Server health and index readiness
       description: |
         Returns the server version, git SHA, sorted loaded index names, and optional lists of
-        indexes that are `stale` (lagging their database source), `upgrading` (rebuilding from an
+        indexes that are `stale` (lagging their database source) or leave rows out (`skipped_rows`), `upgrading` (rebuilding from an
         earlier on-disk format), or `outdated` (waiting for a writer upgrade or failed to rebuild).
       tags: [Service]
       responses:
@@ -1665,6 +1665,12 @@ components:
           items:
             type: string
           description: Database-managed indexes that may lag their source (omitted when empty).
+        skipped_rows:
+          type: object
+          additionalProperties:
+            type: integer
+            minimum: 1
+          description: How many rows of its source each database-managed index leaves out, because they cannot become documents, since the source was last read whole (omitted when empty).
         upgrading:
           type: array
           items:

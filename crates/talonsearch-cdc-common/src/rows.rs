@@ -9,6 +9,7 @@ use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use talonsearch_core::{changed_number, with_all_digits, DocInput, DocMapper, DocRef, FieldKind};
 
@@ -522,6 +523,8 @@ pub struct TableMapping {
     /// Optional structured `source.where` predicate. Rows failing it are excluded on initial copy
     /// and deleted if a live update transitions them out of the matching subset.
     pub row_predicate: Option<RowPredicate>,
+    /// Counts the rows that the index leaves out.
+    pub skipped: SkippedRows,
 }
 
 /// How a column's text form becomes JSON.
@@ -624,6 +627,59 @@ pub struct Column {
 
 fn invalid(msg: String) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg)
+}
+
+/// Says that one row cannot become a document. Nothing is wrong with the others.
+#[derive(Debug)]
+struct BadRow(String);
+
+impl fmt::Display for BadRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for BadRow {}
+
+fn bad_row(msg: String) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, BadRow(msg))
+}
+
+/// Counts the rows that an index leaves out since its source was last read whole.
+#[derive(Debug, Clone, Default)]
+pub struct SkippedRows(Arc<AtomicU64>);
+
+impl SkippedRows {
+    /// How many skipped rows of one count the log names. After that, each time the count doubles.
+    const NAMED: u64 = 10;
+
+    /// Counts the row that `e` is about. Any other error is given back.
+    pub fn skip(&self, label: &str, e: io::Error) -> io::Result<()> {
+        if e.get_ref().and_then(|e| e.downcast_ref::<BadRow>()).is_none() {
+            return Err(e);
+        }
+        let n = self.0.fetch_add(1, Ordering::Relaxed) + 1;
+        if n <= Self::NAMED || n.is_power_of_two() {
+            talonsearch_core::log!(
+                "talonsearch: {label}: {e}, so the index leaves this row out ({n} left out)"
+            );
+        }
+        Ok(())
+    }
+
+    pub fn count(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    /// Takes the count of a new read of the whole source.
+    pub fn set(&self, n: u64) {
+        self.0.store(n, Ordering::Relaxed);
+    }
+
+    /// The count itself, for the status of a server.
+    pub fn counter(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.0)
+    }
 }
 
 /// Reads documents from rows of one table or query.
@@ -945,18 +1001,18 @@ impl RowReader {
         cell: impl Fn(usize) -> Option<Cow<'a, str>>,
     ) -> io::Result<DocRef> {
         let name = self.mapper.id_name();
-        let value = cell(layout.id).ok_or_else(|| invalid(format!("row has no `{name}`")))?;
+        let value = cell(layout.id).ok_or_else(|| bad_row(format!("row has no `{name}`")))?;
         self.mapper
             .parse_ref(&Value::String(value.into_owned()))
-            .map_err(|_| invalid(format!("column `{name}` must be a valid ID")))
+            .map_err(|_| bad_row(format!("column `{name}` must be a valid ID")))
     }
 
     // The mapper explains errors to the sender with the value. Database errors go to the log.
     fn row_error(&self, row: &Map<String, Value>, previous: Option<u64>, why: &str) -> io::Error {
         let id = self.mapper.id_name();
         let number = match row.get(id) {
-            None if previous.is_none() => return invalid(format!("row has no `{id}`")),
-            Some(Value::Null) => return invalid(format!("row has no `{id}`")),
+            None if previous.is_none() => return bad_row(format!("row has no `{id}`")),
+            Some(Value::Null) => return bad_row(format!("row has no `{id}`")),
             _ if self.mapper.has_string_ids() => None,
             Some(value) => self.mapper.parse_ref(value).ok().map(|r| r.id),
             None => previous,
@@ -972,7 +1028,7 @@ impl RowReader {
             } else {
                 "cannot convert the database columns to a document"
             };
-            return invalid(format!("{prefix}{problem}"));
+            return bad_row(format!("{prefix}{problem}"));
         };
         let expected = match self.mapper.kind_of(name) {
             Some(FieldKind::Date) => "a date",
@@ -981,7 +1037,7 @@ impl RowReader {
             None if self.mapper.has_filter(name) => "a whole number from 0 to 4294967295",
             Some(FieldKind::Text) | None => "text",
         };
-        invalid(format!("{prefix}column `{name}` must be {expected}"))
+        bad_row(format!("{prefix}column `{name}` must be {expected}"))
     }
 
     fn row_map<'a>(

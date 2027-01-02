@@ -834,5 +834,59 @@ export function databaseSuite(
       },
       60_000,
     );
+
+    test("leaves out a row that cannot be indexed, and says so", async () => {
+      db.exec("CREATE TABLE deals (id int PRIMARY KEY, title varchar(100), sold varchar(40))");
+      db.exec("INSERT INTO deals VALUES (1, 'Lamp', '2026-01-02'), (2, 'Lamp', 'soon')");
+      const source = { url: "$DATABASE_URL" };
+      const fields = { title: "title", sold: "date" };
+      const dir = project(`deals-${label}`, {
+        ...{ http: "none", http_unix: "s.sock" },
+        indexes: {
+          live: { fields, source: { ...source, table: "deals" } },
+          timed: { fields, source: { ...source, query: "SELECT * FROM deals", every: "1s" } },
+        },
+      });
+      expect(run(dir, ["sync", "live"], { DATABASE_URL: db.url }).json.indexes).toEqual([
+        { index: "live", written: 1, unchanged: 0, deleted: 0, skipped_rows: 1 },
+      ]);
+      const client = new TalonHttpClient({ unix: path.join(dir, "s.sock") });
+      let p = startProgram("talonsearch", ["serve"], dir, db.url);
+      const shows = async (ids: number[], skipped?: number): Promise<void> => {
+        const want = JSON.stringify([ids, ids, skipped && { live: skipped, timed: skipped }]);
+        let got = "";
+        await until(
+          () => `${got} is not ${want}: ${p.log()}`,
+          async () => {
+            const of = async (name: string) =>
+              (await client.search(name, "lamp")).hits.map((h) => h.id).toSorted();
+            const { skipped_rows } = await client.health();
+            got = JSON.stringify([await of("live"), await of("timed"), skipped_rows]);
+            return got === want;
+          },
+        );
+      };
+      try {
+        await p.says("READY");
+        await shows([1], 1);
+        db.exec("UPDATE deals SET sold = '2026-01-03' WHERE id = 2");
+        db.exec("INSERT INTO deals VALUES (3, 'Lamp', '2026-01-04')");
+        await until(p.log, async () => (await client.search("live", "lamp")).total_hits === 3);
+        // Its document goes, as it shows what the row had before.
+        db.exec("UPDATE deals SET sold = 'never' WHERE id = 1");
+        await until(p.log, async () => (await client.search("live", "lamp")).total_hits === 2);
+        expect(p.log()).toContain("row 1: column `sold` must be a date");
+        await p.stop();
+        p = startProgram("talonsearch", ["serve"], dir, db.url);
+        await p.says("READY");
+        db.exec("INSERT INTO deals VALUES (4, 'Lamp', '2026-01-05')");
+        await until(p.log, async () => (await client.search("live", "lamp")).total_hits === 3);
+        db.exec("DELETE FROM deals WHERE id = 1");
+        db.exec("INSERT INTO deals VALUES (5, 'Lamp', '2026-01-05')");
+        await until(p.log, async () => (await client.search("live", "lamp")).total_hits === 4);
+      } finally {
+        await p.stop();
+      }
+    }, 60_000);
   });
 }

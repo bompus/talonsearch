@@ -2,7 +2,7 @@
 //! documents it belongs to, and these are read again with the query. So the database joins the rows, and
 //! the order of the changes does not matter.
 
-use crate::{Column, RowLayout, RowReader};
+use crate::{Column, RowLayout, RowReader, SkippedRows};
 use serde_json::Value;
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -90,6 +90,8 @@ pub struct FollowedQuery {
     pub compare_every: Duration,
     /// When to compare for the first time.
     pub compare_in: Duration,
+    /// Counts the rows that the index leaves out.
+    pub skipped: SkippedRows,
 }
 
 impl fmt::Debug for FollowedQuery {
@@ -358,7 +360,11 @@ impl Followed {
                 None => layout.insert(self.reader.layout("query", columns, ignore_case)?),
             };
             let cell = |i: usize| row.get(i).and_then(|v| v.as_deref()).map(Cow::Borrowed);
-            let doc = self.reader.read_doc(layout, cell)?;
+            // One that is left out counts as gone below.
+            let doc = match self.reader.read_doc(layout, cell) {
+                Ok(doc) => doc,
+                Err(e) => return self.of.skipped.skip("query", e),
+            };
             if let Some(other) = found.insert(doc.id, doc) {
                 twice.insert(other.id, other.key);
             }
@@ -607,6 +613,7 @@ mod tests {
             tables: vec![meta],
             compare: Arc::new(|_| Ok(true)),
             compare_every: compare_in,
+            skipped: SkippedRows::default(),
             compare_in,
         });
         let columns = ["meta_id".to_owned(), "POST_ID".to_owned()];
@@ -725,6 +732,7 @@ mod tests {
             }),
             compare_every: Duration::from_secs(3600),
             compare_in: Duration::ZERO,
+            skipped: SkippedRows::default(),
         });
         let column = targets.followed_columns("s.posts", &["id".to_owned()], true);
         let titles = HashMap::from([(1, "one"), (2, "two")]);
@@ -832,6 +840,7 @@ mod tests {
                 compare: Arc::new(|_| Ok(true)),
                 compare_every: Duration::from_secs(3600),
                 compare_in: Duration::from_secs(3600),
+                skipped: SkippedRows::default(),
             });
             let column = targets.followed_columns("s.posts", &["id".to_owned()], true);
             // The database no longer has 2, and never had 9.

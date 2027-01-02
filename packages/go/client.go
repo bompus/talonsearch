@@ -579,6 +579,8 @@ type HealthResponse struct {
 	Indexes []string `json:"indexes"`
 	// Stale names indexes that may be behind the database they follow.
 	Stale []string `json:"stale,omitempty"`
+	// SkippedRows has, by index, how many rows of its database cannot be documents and are left out.
+	SkippedRows map[string]uint64 `json:"skipped_rows,omitempty"`
 	// Upgrading names indexes of an earlier version that are being built again.
 	Upgrading []string `json:"upgrading,omitempty"`
 	// Outdated names those that this server does not build again, as it only reads, or could not.

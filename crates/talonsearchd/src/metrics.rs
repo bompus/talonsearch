@@ -230,6 +230,16 @@ pub(crate) fn prometheus(reg: &IndexRegistry) -> String {
         .collect();
     let help = "1 while an index filled from a database may be behind it.";
     family("talonsearch_index_stale", "gauge", help, &stale);
+    let skipped: Vec<_> = reg
+        .managed
+        .iter()
+        .map(|m| {
+            let rows = m.skipped_rows.load(Ordering::Relaxed);
+            (format!("{{index=\"{}\"}}", m.name), rows as f64)
+        })
+        .collect();
+    let help = "Rows an index leaves out because they cannot become documents.";
+    family("talonsearch_index_skipped_rows", "gauge", help, &skipped);
 
     let jobs: Vec<_> = indexes
         .iter()

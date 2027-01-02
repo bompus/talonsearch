@@ -100,6 +100,15 @@ When the columns of a followed MySQL or MariaDB table change, `serve` notices a 
 
 `serve` refuses HTTP writes to an index that has a `source` by default, because the database would overwrite them. For a timed source (`every`, or `query` without `follow`), set `"allow_writes": true` on the source to accept real-time HTTP document writes (`POST`/`PATCH`/`DELETE /documents`) alongside periodic full reconciliation; concurrent HTTP writes are preserved across an in-progress timer sync. While the database is unreachable, `serve` keeps answering from its last copy, retries at least every 30 seconds, and lists the index under `stale` in `GET /health`. It exits only when waiting cannot help, such as a missing table, or when an index has never held its whole table, which `serve` or `talonsearch sync` must have read once; run it under a supervisor that restarts it. Until an index has once held everything its source has, searches of it over HTTP get `503` with the code `index_filling`; that also goes for the time after the config names another table, query, database, login or server address. A timed source that fails partway changes nothing and tries again. One that comes without rows empties an index that has once held all of it; only `talonsearch sync` asks for `--allow-empty` then. (An index's first fill, and a round that changes more than 512 MB of documents, write as they read.) Database sessions that read a source are read-only.
 
+### Rows that cannot be indexed
+
+A row can have a value that its field does not take, such as a date that is none or a filter text over 4,096 bytes. The index leaves out that row and keeps the others. If it had an earlier version of the row, that goes too, so no search shows outdated text. Once the row is put right in the database, it is found again.
+
+- **The log** names the table, the column and the row's ID if that is a number. A text ID is not shown, because it can be an email address. After ten rows, it gives only a growing count now and then.
+- **`GET /health`** has the number of these rows by index, such as `"skipped_rows": {"products": 2}`, and `GET /metrics` has `talonsearch_index_skipped_rows`. It counts from the last time the whole source was read. `talonsearch sync` prints `skipped_rows` too.
+- **When no row at all can be indexed**, that is a mistake in the configuration, and reading the source fails.
+- **`talonsearch check`** reads a few rows and stops at one that cannot be indexed.
+
 ## Following without a server
 
 With `"http": "none"` and no `http_unix`, `talonsearch serve` listens nowhere and only keeps the indexes equal to their sources. Use it when your program opens them itself, read-only ([below](#opening-an-index-from-the-file-in-your-process)).
