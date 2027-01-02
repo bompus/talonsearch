@@ -51,6 +51,29 @@ describe.skipIf(!PG_BIN)("PostgreSQL, rare cases", () => {
       .map((d) => d["title"])
       .toSorted();
 
+  test("where compares no column with many values, also one of a type of the database's own", () => {
+    db.exec(`CREATE TYPE seen_by AS ENUM ('public', 'internal');
+      CREATE DOMAIN seen_list AS seen_by[];
+      CREATE TABLE seen (id int PRIMARY KEY, title text, own seen_by[], listed seen_list,
+        objects jsonb[], words text[], one seen_by);
+      INSERT INTO seen VALUES (1, 'Kept', '{internal}', '{internal}', '{}', '{internal}', 'public'),
+        (2, 'Left out', NULL, NULL, NULL, NULL, 'internal')`);
+    const sync = (where: object) => {
+      const source = { url: "$DATABASE_URL", table: "seen", where };
+      const dir = project("gaps-seen", { indexes: { seen: { source } } });
+      const env = { DATABASE_URL: db.url };
+      return { dir, ...run(dir, ["sync"], env), check: run(dir, ["check"], env) };
+    };
+    for (const column of ["own", "listed", "objects", "words"]) {
+      const refused = sync({ [column]: { not: "internal" } });
+      const why = `\`where.${column}\` only supports \`exists\` on JSON and array columns`;
+      expect([refused.code, refused.err]).toEqual([1, expect.stringContaining(why)]);
+      expect(JSON.stringify(refused.check.json)).toContain("only supports `exists`");
+    }
+    const { code, dir } = sync({ own: { exists: true }, one: { not: "internal" } });
+    expect([code, titles(dir, "seen")]).toEqual([0, ["Kept"]]);
+  }, 60_000);
+
   test("a partitioned table is followed as a whole", async () => {
     db.exec(`CREATE TABLE parts (id int PRIMARY KEY, title text) PARTITION BY RANGE (id);
       CREATE TABLE parts_1 PARTITION OF parts FOR VALUES FROM (0) TO (100);

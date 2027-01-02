@@ -350,6 +350,9 @@ impl Database {
             _ => false,
         };
         if src.where_.is_some() {
+            if let Some(problem) = self.pg_array_where_column(src)? {
+                return Err(fail(problem));
+            }
             if has_unique_ids {
                 // Enforce single-column document-ID uniqueness consistently across `check`, polled
                 // `every` syncs, manual `sync`, and live `serve` fills.

@@ -891,6 +891,33 @@ impl Database {
         Ok(where_id_uniqueness_problem_for_table(&label, id_col, true, has_unique, false))
     }
 
+    /// Why `where` cannot compare the value of a PostgreSQL column: it holds many, as an array of any type
+    /// does, one of the database's own types or a domain too. `pg_kind` knows only the built-in types.
+    pub(crate) fn pg_array_where_column(&self, src: &Source) -> io::Result<Option<String>> {
+        let (Self::Pg(_), Some(pred), Some(name)) = (self, &src.where_, &src.table) else {
+            return Ok(None);
+        };
+        let columns: Vec<String> = pred.value_columns().map(db::quote_literal).collect();
+        if columns.is_empty() {
+            return Ok(None);
+        }
+        let (schema, table) = self.table_parts(name)?;
+        // A domain has the category of its type.
+        let found = self.rows(&format!(
+            "SELECT a.attname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+             JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped \
+             JOIN pg_type t ON t.oid = a.atttypid \
+             WHERE n.nspname = {} AND c.relname = {} AND a.attname IN ({}) AND t.typcategory = 'A' \
+             ORDER BY a.attnum LIMIT 1",
+            db::quote_literal(&schema),
+            db::quote_literal(&table),
+            columns.join(", ")
+        ))?;
+        Ok(found.first().and_then(|row| row.first()?.as_deref()).map(|column| {
+            format!("{schema}.{table}: `where.{column}` only supports `exists` on JSON and array columns")
+        }))
+    }
+
     /// Reads column names and kinds for a table or view from catalog metadata, so empty tables
     /// still validate required fields, ID types, and `source.where` predicates.
     pub(crate) fn table_columns(&self, schema: &str, table: &str) -> io::Result<Vec<Column>> {
