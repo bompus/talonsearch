@@ -346,7 +346,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("talon_gives_up_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let slow = SlowLog::new(None, false);
-        let reg = IndexRegistry::open(dir.clone(), false, false, Vec::new(), None, slow).unwrap();
+        let reg = IndexRegistry::open(dir.clone(), false, false, Vec::new(), None, slow);
+        let mut reg = reg.unwrap();
+        // A machine that stands still for a moment must not end the searches.
+        reg.search_timeout_ms = 60_000;
         let reg = Arc::new(reg);
         let docs = reg.create_or_build("a", IndexSchema::default(), None, 1).unwrap();
         // More than the buffers of a connection hold.
@@ -371,7 +374,15 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(1));
             }
             std::thread::sleep(Duration::from_millis(100));
-            assert_eq!(under_way(), 8, "they wait for their clients");
+            if under_way() != 8 {
+                let got = clients.iter().map(|mut client| {
+                    client.set_nonblocking(true).unwrap();
+                    let mut head = [0; 300];
+                    let n = client.read(&mut head).unwrap_or(0);
+                    String::from_utf8_lossy(&head[..n]).into_owned()
+                });
+                panic!("not all of them wait for their clients: {:#?}", got.collect::<Vec<_>>());
+            }
             let gave_up = Instant::now();
             drop(clients);
             while under_way() > 0 && gave_up.elapsed() < Duration::from_secs(20) {
