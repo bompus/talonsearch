@@ -1485,18 +1485,20 @@ impl<'a> HtmlCursor<'a> {
 fn find_tag_end_in(bytes: &[u8], from: usize, trust_quotes: &mut bool) -> Option<usize> {
     let mut i = from;
     let mut before = 0u8;
-    let mut saw_unclosed = false;
+    // Whether tags were passed inside quotes. Each of them would be read as far as this one, so quotes
+    // mean nothing from then on.
+    let mut passed_a_tag = false;
     while let Some(&b) = bytes.get(i) {
         match b {
             b'>' => return Some(i + 1),
             b'<' => break,
             b'"' | b'\'' if before == b'=' && *trust_quotes => {
-                if let Some(len) = memchr::memchr(b, &bytes[i + 1..]) {
-                    i += 1 + len;
-                } else {
-                    saw_unclosed = true;
+                let Some(len) = memchr::memchr(b, &bytes[i + 1..]) else {
+                    passed_a_tag = true;
                     break;
-                }
+                };
+                passed_a_tag |= memchr::memchr(b'<', &bytes[i + 1..i + 1 + len]).is_some();
+                i += 1 + len;
             }
             _ => {}
         }
@@ -1505,7 +1507,7 @@ fn find_tag_end_in(bytes: &[u8], from: usize, trust_quotes: &mut bool) -> Option
         }
         i += 1;
     }
-    if saw_unclosed {
+    if passed_a_tag {
         *trust_quotes = false;
         return find_tag_end_in(bytes, from, trust_quotes);
     }
@@ -2808,9 +2810,18 @@ impl PendingMdTag {
         }
     }
 
-    fn feed(&mut self, slice: &[u8]) -> PendingStep {
+    /// Takes in more of the tag. Once a tag that does not end has passed another inside its quotes,
+    /// `trust_quotes` is false and no tag goes past the next `<`, as each would be read to the same place.
+    fn feed(&mut self, slice: &[u8], trust_quotes: &mut bool) -> PendingStep {
+        let mut passed_a_tag = false;
         for (idx, &b) in slice.iter().enumerate() {
             if let AttrScanState::QuotedVal(q) = self.state {
+                if b == b'<' {
+                    if !*trust_quotes {
+                        return PendingStep::Invalid;
+                    }
+                    passed_a_tag = true;
+                }
                 if b == q {
                     self.finish_attr(true);
                     self.state = AttrScanState::Space;
@@ -2820,6 +2831,7 @@ impl PendingMdTag {
                 continue;
             }
             if b == b'<' {
+                *trust_quotes &= !passed_a_tag;
                 return PendingStep::Invalid;
             }
             if b == b'>' {
@@ -3563,7 +3575,7 @@ impl MdHtmlFilter {
                     self.push_visible(&pending.raw_prefix, block_html, &mut out);
                 }
             } else {
-                match pending.feed(bytes) {
+                match pending.feed(bytes, &mut true) {
                     PendingStep::Closed(close_idx) => {
                         pending.push_raw_prefix(&line[..=close_idx], true);
                         if !self.apply_tag_meta(&pending, block_html, &mut out)
@@ -3772,7 +3784,7 @@ impl MdHtmlFilter {
                 if sep_ok && is_valid_md_tag_name_raw(&bytes[name_start..name_end]) {
                     let name = TagName::from_raw(&line[name_start..name_end]);
                     let mut pending = PendingMdTag::new(name, is_end);
-                    match pending.feed(&bytes[name_end..]) {
+                    match pending.feed(&bytes[name_end..], &mut trust_quotes) {
                         PendingStep::Closed(off) => {
                             let tag_end = name_end + off + 1;
                             if self.apply_tag_meta(&pending, block_html, &mut out) {
@@ -4547,7 +4559,7 @@ fn parse_html_block_start(rest: &str, allow_type7: bool) -> Option<HtmlBlockKind
     if allow_type7 && is_valid_md_tag_name_raw(raw_name) {
         let name = TagName::from_raw(&trimmed[name_start..name_end]);
         let mut probe = PendingMdTag::new(name, is_end);
-        if let PendingStep::Closed(off) = probe.feed(after) {
+        if let PendingStep::Closed(off) = probe.feed(after, &mut true) {
             if is_md_html_tag_meta(probe.name.as_bytes(), probe.is_end, probe.has_attrs)
                 && trimmed[name_end + off + 1..].trim().is_empty()
             {
@@ -10295,6 +10307,18 @@ Visible
             "100k unclosed Markdown CDATA took {:?}",
             started_md.elapsed()
         );
+    }
+
+    #[test]
+    fn repeated_tags_in_quotes_of_a_tag_without_an_end_are_linear() {
+        let html = format!("<main><p>Visible</p><a{}", "=\"<a\"".repeat(100_000));
+        let started = Instant::now();
+        let docs = extract_html(&html, "/quotes.html", "quotes", true);
+        assert!(docs[0].body.contains("Visible"));
+        let md = format!("Visible <a{}<", " x=\"<a \"".repeat(100_000));
+        let docs = extract_markdown(&md, "/quotes", "quotes", true);
+        assert!(docs[0].body.contains("Visible"));
+        assert!(started.elapsed() < Duration::from_secs(4), "took {:?}", started.elapsed());
     }
 
     #[test]
