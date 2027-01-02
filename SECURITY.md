@@ -7,6 +7,7 @@ TalonSearch indexes and searches documents you explicitly feed to it and stores 
 - The Docker image is the exception: there the server listens on every address of the container, because `docker run -p` could not reach loopback. Other containers on the same network can read, change and delete every index, and with `--network host` so can the network of the machine. Publish the port as `-p 127.0.0.1:7700:7700`, and give the container a network that only your app shares ([details](docs/install.md#the-server-in-docker)).
 - `talonsearch` takes the address of a database, with its password, from `talonsearch.json` or from the environment variable that the file names, and never logs passwords or row payloads. To help locate a row, a validation error can include its numeric ID. Text IDs and invalid IDs stay out of the log.
 - `state.shm`, `l0.wal`, and the `talonsearch-sqlite` loadable extension assume trusted local processes sharing the data directory (one writer process + zero or more read-only reader processes).
+- Open an index folder, a `.tsb` bundle or a backup only when you trust who made it. Checksums find damage, but anyone can make a file with the right ones, and such a file can stop the program or use up its memory.
 
 ## Reporting a vulnerability
 
