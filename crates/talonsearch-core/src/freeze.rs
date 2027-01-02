@@ -248,12 +248,14 @@ fn try_freeze(
         _ => None,
     };
     let priv_src = root.join("private");
-    let has_companion = fs::symlink_metadata(&priv_src).is_ok_and(|m| m.is_dir())
-        && priv_src.join("manifest.json").exists();
+    let has_companion = || {
+        fs::symlink_metadata(&priv_src).is_ok_and(|m| m.is_dir())
+            && priv_src.join("manifest.json").exists()
+    };
     // With both states known before anything is copied, writes can go on during the copies. Without a writer
     // there are none, and the private index can have saved writes that were never published.
     let pair = match before {
-        Some(primary) if has_companion && length.is_some() && EngineCore::has_writer(root)? => {
+        Some(primary) if length.is_some() && has_companion() && EngineCore::has_writer(root)? => {
             let Some(pair) = pair_of(root, &priv_src, primary)? else { return Ok(None) };
             Some(pair)
         }
@@ -350,7 +352,8 @@ fn try_freeze(
         if read_manifest(root)? != read {
             return Ok(None);
         }
-    } else if has_companion {
+    // Asked anew: a writer can have built it again during the copies, and have closed the index since.
+    } else if has_companion() {
         // The stamp must cover exactly the primary version being frozen; the frozen
         // copy carries that stamp, with companion evidence established from the frozen
         // contents when the source stamp is a legacy one without any.
@@ -991,6 +994,8 @@ mod tests {
     }
 
     /// One that is built again begins with the same numbers, but with a shorter log.
+    /// Windows does not rename a folder while a reader has files of it open.
+    #[cfg(unix)]
     #[test]
     fn a_private_index_that_was_replaced_during_the_copy_is_a_change() {
         let dir = std::env::temp_dir().join(format!("talon_freeze_swap_{}", std::process::id()));
