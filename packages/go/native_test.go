@@ -365,6 +365,23 @@ func TestOpenFromConfig(t *testing.T) {
 	}
 }
 
+func TestOpenReadOnlyFromConfigNullFields(t *testing.T) {
+	config := filepath.Join(t.TempDir(), "talonsearch.json")
+	if err := os.WriteFile(config, []byte(`{"data_dir": "data", "indexes": {"shops": {"fields": null}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writer, err := OpenFromConfig("shops", config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	r, err := OpenReadOnlyFromConfig("shops", config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Close()
+}
+
 func TestOpenReadOnlyFromConfigPrivateField(t *testing.T) {
 	dir := t.TempDir()
 	config := filepath.Join(dir, "talonsearch.json")

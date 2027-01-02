@@ -98,6 +98,9 @@ func (f Fields) MarshalJSON() ([]byte, error) {
 
 // UnmarshalJSON reads an object and keeps the order of its names.
 func (f *Fields) UnmarshalJSON(b []byte) error {
+	if string(b) == "null" {
+		return nil
+	}
 	dec := json.NewDecoder(bytes.NewReader(b))
 	if start, err := dec.Token(); err != nil || start != json.Delim('{') {
 		return fmt.Errorf("fields must be an object, got %s", b)

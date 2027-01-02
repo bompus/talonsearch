@@ -93,7 +93,7 @@ func parseReadOnlyCustomerConfig(schemaRaw json.RawMessage) (bool, string, error
 		return false, "", fmt.Errorf("`require_customer_filter` must be a boolean, got %s", string(trimmed))
 	}
 	var cfgFields Fields
-	if rawFields, hasFields := rawMap["fields"]; hasFields && !bytes.Equal(bytes.TrimSpace(rawFields), []byte("null")) {
+	if rawFields, hasFields := rawMap["fields"]; hasFields {
 		if err := json.Unmarshal(rawFields, &cfgFields); err != nil {
 			return false, "", err
 		}
