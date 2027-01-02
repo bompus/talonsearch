@@ -829,11 +829,7 @@ fn parse_labels(column_type: &str) -> Option<Vec<String>> {
                 i += 1;
                 break;
             }
-            if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                val.push(bytes[i + 1] as char);
-                i += 2;
-                continue;
-            }
+            i += usize::from(bytes[i] == b'\\' && i + 1 < bytes.len());
             let ch = inner[i..].chars().next().unwrap();
             val.push(ch);
             i += ch.len_utf8();
@@ -1318,6 +1314,17 @@ mod tests {
     use talonsearch_core::parser::parse_query;
     use talonsearch_core::schema::IndexSchema;
     use talonsearch_core::TalonEngine;
+
+    #[test]
+    fn labels_of_an_enum_are_read_as_they_are_written() {
+        for (written, labels) in [
+            ("enum('a','b c')", vec!["a", "b c"]),
+            (r"set('it''s','x\\y','\é')", vec!["it's", r"x\y", "é"]),
+        ] {
+            assert_eq!(parse_labels(written).unwrap(), labels, "{written}");
+        }
+        assert_eq!(parse_labels("int(11)"), None);
+    }
 
     #[test]
     fn a_length_past_the_end_of_an_answer_is_an_error() {
