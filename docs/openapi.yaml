@@ -1543,8 +1543,8 @@ components:
             $ref: "#/components/schemas/ErrorResponse"
     Conflict:
       description: |
-        The name is taken or still in use. Codes: `index_exists`, `alias_conflict`, `is_alias`,
-        `index_has_aliases`.
+        The name is taken or still in use. Codes: `index_exists`, `alias_exists`,
+        `alias_conflict`, `is_alias`, `index_has_aliases`.
       content:
         application/json:
           schema:

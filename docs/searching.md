@@ -332,7 +332,7 @@ A search for `running` also finds `run` and `runs`, and normally they count the 
 - **In one search:** a search of such an index uses the setting unless it says `typed_words_first: false`. Then its order and scores are those of an index without the setting.
 - **`true` needs the setting.** An index without it does not know which form a document has, so the search is refused. Make the index again with `"typed_words_first": true` in its schema.
 - **With [`allow_typos`](#allowing-typing-mistakes):** each works with and without the other.
-- **[All IDs](#all-matching-ids-for-your-database)** have no order, so they do not take it.
+- **[All IDs](#all-matching-ids-for-your-database)** take it only with `include_scores: true`, because without scores they have no order.
 
 ## Did you mean
 
@@ -418,8 +418,8 @@ const page = await sql`
 - **One index at a time.** For [several indexes](#searching-several-indexes) call it once for each, as their IDs are of different tables.
 - **The same documents** as a search finds with the same text and options, all from one state of the index, also while others write.
 - **Options:** `filter`, `exclude_terms`, `weights`, `allow_typos`, `strict_syntax`, `default_operator`, `prefix_last_term`, `include_private`, `include_scores`, `typed_words_first` (with `include_scores`), `search_timeout_ms` and `limit`. Any other option of a search is refused, because it would change nothing.
-- **All of them, unless you set a `limit`.** `total_hits` always says how many documents match, so with fewer `ids` than that you do not have all. An answer that breaks off on the way is an error.
-- **Not ranked.** Numbers come in rising order, which databases look up fastest. Text IDs come in no order that means anything. For the best matches first, use `search`.
+- **All of them, unless you set a `limit`.** With `include_scores: true`, a search that matches more than 1,000,000 documents needs one. `total_hits` always says how many documents match, so with fewer `ids` than that you do not have all. An answer that breaks off on the way is an error.
+- **Not ranked.** Numbers come in rising order, which databases look up fastest. Text IDs come in no order that means anything. For the best matches first, set `include_scores: true`: the answer then has a `scores` list beside `ids`, in the same order.
 - **What you get:** a `Float64Array` in TypeScript, an `array` in Python, a list of `int` in PHP and `[]uint64` in Go. Text IDs are lists of texts.
 - **In the database,** pass them as one value, not as a long `IN (...)`: `id = ANY($1)` in PostgreSQL, `id IN (SELECT value FROM json_each(?))` in SQLite.
 - **Memory:** your program holds 8 bytes for each number, and more for PHP and for texts. The server holds one bit for each document of the index and sends the IDs in pieces.
