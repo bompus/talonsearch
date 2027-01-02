@@ -5,8 +5,8 @@ use crate::checked::{
 };
 use crate::clock::Ticks;
 use crate::codec::{
-    pack_bm25f_tf, pack_bm25f_tf_3_norms, unpack_part, zstd_decompress_into, ListEncoder, B_BODY,
-    B_CODE, B_TITLE,
+    pack_bm25f_tf, pack_bm25f_tf_3_norms, text_of, unpack_part, zstd_decompress_into, ListEncoder,
+    B_BODY, B_CODE, B_TITLE,
 };
 use crate::dict::{build_dicts, SortedSpelling, TermDict, TermMeta};
 use crate::doc::{deserialize_null_default, DocInput, FilterSpec};
@@ -3395,11 +3395,6 @@ pub(crate) fn sums_of_blocks(index_dir: &Path) -> io::Result<Vec<u32>> {
         Ok(crc32fast::hash(summed(block)))
     };
     (0..index.count).into_par_iter().with_min_len(256).map(sum).collect()
-}
-
-/// `String::from_utf8_lossy` looks at one byte after the other, and `from_utf8` at many.
-fn text_of(bytes: &[u8]) -> Cow<'_, str> {
-    std::str::from_utf8(bytes).map_or_else(|_| String::from_utf8_lossy(bytes), Cow::Borrowed)
 }
 
 /// Writes where each block of `docstore.bin` is, and the names that the blocks leave out.

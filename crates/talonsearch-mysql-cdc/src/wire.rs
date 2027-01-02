@@ -24,6 +24,7 @@ use talonsearch_cdc_common::{
     connect_tcp, default_cdc_threads, is_connection_error, parse_db_url, Column, ColumnKind,
 };
 pub use talonsearch_cdc_common::{ParsedDbUrl as ParsedMysqlUrl, SslMode};
+use talonsearch_core::codec::text_of;
 use zeroize::{Zeroize as _, ZeroizeOnDrop};
 
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
@@ -780,7 +781,7 @@ fn parse_text_row(pkt: &[u8], is_bit: &[bool]) -> io::Result<Vec<Option<String>>
             out.push(Some(if *is_bit {
                 raw.iter().fold(0u64, |v, b| (v << 8) | u64::from(*b)).to_string()
             } else {
-                String::from_utf8_lossy(raw).into_owned()
+                text_of(raw).into_owned()
             }));
             pos += len;
         }

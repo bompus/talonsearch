@@ -3,6 +3,7 @@
 //! Reference: PostgreSQL Logical Streaming Replication Protocol (`pgoutput` format).
 
 use std::fmt;
+use talonsearch_core::codec::text_of;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DecodeError(pub String);
@@ -136,7 +137,7 @@ impl<'a> Cursor<'a> {
         if self.pos >= self.buf.len() {
             return Err(DecodeError("unterminated cstr".into()));
         }
-        let s = String::from_utf8_lossy(&self.buf[start..self.pos]).into_owned();
+        let s = text_of(&self.buf[start..self.pos]).into_owned();
         self.pos += 1;
         Ok(s)
     }
@@ -154,8 +155,7 @@ impl<'a> Cursor<'a> {
                     if self.pos + len > self.buf.len() {
                         return Err(DecodeError("tuple text value truncated".into()));
                     }
-                    let s =
-                        String::from_utf8_lossy(&self.buf[self.pos..self.pos + len]).into_owned();
+                    let s = text_of(&self.buf[self.pos..self.pos + len]).into_owned();
                     self.pos += len;
                     vals.push(TupleValue::Text(s));
                 }

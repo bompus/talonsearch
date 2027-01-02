@@ -3,6 +3,7 @@
 
 use serde_json::{json, Map, Value};
 use talonsearch_core::changed_number;
+use talonsearch_core::codec::text_of;
 
 /// Renders seconds since 1970 as `YYYY-MM-DD HH:MM:SS` in UTC.
 pub(crate) fn utc_datetime(secs: u32) -> String {
@@ -125,7 +126,7 @@ fn json_value(kind: u8, b: &[u8], depth: usize, budget: &mut usize) -> Option<Va
         0x0C => {
             let (len, at) = var_len(b, 0)?;
             *budget = budget.checked_sub(len)?;
-            json!(String::from_utf8_lossy(b.get(at..at + len)?))
+            json!(text_of(b.get(at..at + len)?))
         }
         // Opaque: a MySQL column type, then its bytes. Decimals are the common case.
         0x0F => {
@@ -184,7 +185,7 @@ fn json_container(kind: u8, b: &[u8], depth: usize, budget: &mut usize) -> Optio
     for i in 0..count {
         let at = keys_at + i * (w + 2);
         let (off, len) = (le(b, at, w)? as usize, le(b, at + w, 2)? as usize);
-        let key = String::from_utf8_lossy(b.get(off..off + len)?).into_owned();
+        let key = text_of(b.get(off..off + len)?).into_owned();
         *budget = budget.checked_sub(len)?;
         out.insert(key, value(i, budget)?);
     }

@@ -21,6 +21,7 @@ use talonsearch_cdc_common::{
     parse_db_url, Column, RowReader,
 };
 pub use talonsearch_cdc_common::{ParsedDbUrl as ParsedPgUrl, SslMode};
+use talonsearch_core::codec::text_of;
 use talonsearch_core::doc::DocInput;
 use zeroize::{Zeroize as _, ZeroizeOnDrop};
 
@@ -339,7 +340,7 @@ fn parse_data_row(payload: &[u8]) -> Option<Vec<Option<String>>> {
             if c + n > payload.len() {
                 return None;
             }
-            cols.push(Some(String::from_utf8_lossy(&payload[c..c + n]).into_owned()));
+            cols.push(Some(text_of(&payload[c..c + n]).into_owned()));
             c += n;
         }
     }

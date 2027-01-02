@@ -7,6 +7,7 @@ use crate::dict::TermMeta;
 use crate::packing::{BitPacker, BitPacker4x};
 use crate::query::profile::count_position_block;
 use crate::schema::IndexSchema;
+use std::borrow::Cow;
 use std::ops::Range;
 
 pub const BLOCK_LEN: usize = BitPacker4x::BLOCK_LEN; // 128
@@ -229,6 +230,11 @@ const fn build_tf_lut() -> [f32; 256] {
         i += 1;
     }
     lut
+}
+
+/// `String::from_utf8_lossy` looks at one byte after the other, and `from_utf8` at many.
+pub fn text_of(bytes: &[u8]) -> Cow<'_, str> {
+    std::str::from_utf8(bytes).map_or_else(|_| String::from_utf8_lossy(bytes), Cow::Borrowed)
 }
 
 #[inline]

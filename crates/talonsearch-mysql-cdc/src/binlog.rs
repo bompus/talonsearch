@@ -14,6 +14,7 @@ use crate::ddl::{closing, comment_len};
 use crate::values::{binary_json, decimal, fraction, utc_datetime};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::fmt::{self, Write as _};
+use talonsearch_core::codec::text_of;
 
 pub const EVENT_HEADER_LEN: usize = 19;
 
@@ -105,7 +106,7 @@ impl RowValue {
             Self::Uint(v) => Some(std::borrow::Cow::Owned(v.to_string())),
             Self::Float(v) => Some(std::borrow::Cow::Owned(v.to_string())),
             Self::Text(s) => Some(std::borrow::Cow::Borrowed(s.as_str())),
-            Self::Bytes(b) => Some(String::from_utf8_lossy(b)),
+            Self::Bytes(b) => Some(text_of(b)),
         }
     }
 }
@@ -1154,7 +1155,7 @@ fn decode_field_value(
             let len =
                 if meta < 256 { usize::from(r.read_u8()?) } else { usize::from(r.read_u16_le()?) };
             let bytes = r.read_bytes(len)?;
-            Ok(RowValue::Text(String::from_utf8_lossy(bytes).into_owned()))
+            Ok(RowValue::Text(text_of(bytes).into_owned()))
         }
         MYSQL_TYPE_STRING => {
             // In TABLE_MAP metadata (big-endian u16): real_type = hi byte, max_len = lo byte
@@ -1183,7 +1184,7 @@ fn decode_field_value(
                         usize::from(r.read_u16_le()?)
                     };
                     let bytes = r.read_bytes(len)?;
-                    Ok(RowValue::Text(String::from_utf8_lossy(bytes).into_owned()))
+                    Ok(RowValue::Text(text_of(bytes).into_owned()))
                 }
             }
         }
@@ -1228,7 +1229,7 @@ fn decode_field_value(
                 || col_type == MYSQL_TYPE_MEDIUM_BLOB
                 || col_type == MYSQL_TYPE_LONG_BLOB
             {
-                Ok(RowValue::Text(String::from_utf8_lossy(bytes).into_owned()))
+                Ok(RowValue::Text(text_of(bytes).into_owned()))
             } else if col_type == MYSQL_TYPE_JSON {
                 binary_json(bytes)
                     .map(|v| RowValue::Text(v.to_string()))
