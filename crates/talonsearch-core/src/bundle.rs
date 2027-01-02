@@ -885,8 +885,13 @@ mod tests {
         let out = dir.join("out");
         fs::create_dir(&out).unwrap();
         let file = out.join("site.tsb");
-        crate::maintenance::tests::fail_sync_after(0);
-        let error = eng.write_bundle_file(&file).unwrap_err();
+        // All is written, so that only the sync of the folder is left to fail.
+        let error = super::write_new_bundle_file(&file, None, |writer| {
+            let stats = eng.write_bundle(writer);
+            crate::maintenance::tests::fail_sync_after(0);
+            stats
+        })
+        .unwrap_err();
         crate::maintenance::tests::clear_sync_failures();
         assert_eq!(error.to_string(), "injected");
         assert_eq!(fs::read_dir(&out).unwrap().count(), 0);
