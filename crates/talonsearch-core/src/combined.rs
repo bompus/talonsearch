@@ -121,8 +121,20 @@ fn add_up(query: &QueryKind, depth: usize, in_none: bool, size: &mut Size) -> Re
                     .sum();
                 size.words += words;
                 size.phrase_words += words;
-                let start = terms.first().filter(|_| *open_start).map_or(0, |t| cut_end(t));
-                let end = terms.last().filter(|_| *open_end).map_or(0, |t| cut_end(t));
+                let first = terms.first().filter(|_| *open_start);
+                let last = terms.last().filter(|_| *open_end);
+                let start = first.map_or(0, |t| match split_cut_start_marks(t) {
+                    (marks, ..) if cut_start_needs_expand(t) => cut_end(marks),
+                    _ if is_cjk_compound(t) => cjk_open_phrase_parts(t, true, false),
+                    _ => cut_end(t),
+                });
+                let end = last.map_or(0, |t| {
+                    if is_cjk_compound(t) {
+                        cjk_open_phrase_parts(t, false, true)
+                    } else {
+                        cut_end(t)
+                    }
+                });
                 size.parts += (start + end).max(1);
                 return Ok(());
             }

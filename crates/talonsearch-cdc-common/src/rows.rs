@@ -806,6 +806,11 @@ impl RowReader {
         self.wanted.iter().map(|(name, _, _)| name.as_str()).chain(self.soft_delete_col.as_deref())
     }
 
+    /// The column that marks deleted rows, if any.
+    pub fn soft_delete_column(&self) -> Option<&str> {
+        self.soft_delete_col.as_deref()
+    }
+
     /// Configured `source.where` predicate, if any.
     pub const fn row_predicate(&self) -> Option<&RowPredicate> {
         self.row_predicate.as_ref()
@@ -907,6 +912,12 @@ impl RowReader {
             invalid(format!("{label} has no column `{name}` (it has {})", names.join(", ")))
         };
         let id = self.mapper.id_name();
+        // `where` compares the whole text, so it must not stand for several values in the index.
+        let is_compared = |i: usize| {
+            self.row_predicate
+                .as_ref()
+                .is_some_and(|pred| pred.value_columns().any(|name| find(name) == Some(i)))
+        };
         let mut cols = Vec::with_capacity(self.wanted.len());
         let mut missing_filter = false;
         for (name, required, kind) in &self.wanted {
@@ -915,7 +926,9 @@ impl RowReader {
                     let kind = match have[i].kind {
                         // An ID keeps its exact text, which deletes and updates arrive with.
                         _ if name == id => ColumnKind::Text,
-                        ColumnKind::Text if kind.is_some() => ColumnKind::TextOrList,
+                        ColumnKind::Text if kind.is_some() && !is_compared(i) => {
+                            ColumnKind::TextOrList
+                        }
                         // MySQL has `tinyint(1)` for yes and no, and for small numbers.
                         ColumnKind::Bool if *kind == Some(FieldKind::Number) => ColumnKind::Number,
                         kind => kind,
@@ -1133,6 +1146,25 @@ mod tests {
             let cell = |i| Some(Cow::from(["1", text][i]));
             reader.read_doc(&layout, cell).unwrap();
         }
+    }
+
+    #[test]
+    fn a_text_that_where_compares_is_one_value() {
+        let schema =
+            serde_json::from_value(json!({"fields":{"shop":"filter","tags":"filter"}})).unwrap();
+        let pred =
+            RowPredicate::from_json(&json!({"SHOP": {"not": "b"}, "tags": {"exists": true}}));
+        let mapper = Arc::new(DocMapper::new(&schema));
+        let reader = RowReader::for_index_with_where(&mapper, None, Some(pred.unwrap()));
+        let columns =
+            [("id", ColumnKind::Number), ("shop", ColumnKind::Text), ("tags", ColumnKind::Text)]
+                .map(|(name, kind)| Column { name: name.into(), kind });
+        let layout = reader.layout("t", &columns, true).unwrap();
+        let list = r#"["a","b"]"#;
+        let cell = |i| Some(Cow::from(["1", list, list][i]));
+        assert!(!reader.is_excluded(&layout, cell));
+        let row = RowReader::row_map(&layout, cell, |_| false);
+        assert_eq!((&row["shop"], &row["tags"]), (&json!(list), &json!(["a", "b"])));
     }
 
     #[test]

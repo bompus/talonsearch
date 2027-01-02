@@ -1637,6 +1637,12 @@ fn follow(
         if !problems.is_empty() {
             return Err(fail(format!("index `{}`: {}", l.name, problems.join("; "))));
         }
+        for what in db.can_miss(&l.source, mapper, &first.publication)? {
+            talonsearch_core::log!(
+                "talonsearch: index `{}` can miss changes, which `talonsearch sync` finds: {what}",
+                l.name
+            );
+        }
     }
     published.require_right()?;
     let slot = db.slot(&first.source);

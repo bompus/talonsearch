@@ -887,11 +887,7 @@ impl Database {
         {
             return Ok(where_id_uniqueness_problem_for_table(&label, id_col, false, false, true));
         }
-        let sql = match self {
-            Self::Pg(_) => pg_where_id_uniqueness_sql(&schema, &table, id_col),
-            Self::Mysql(_) => mysql_where_id_uniqueness_sql(&schema, &table, id_col),
-        };
-        let has_unique = !self.rows(&sql)?.is_empty();
+        let has_unique = self.has_unique_id(&schema, &table, id_col)?;
         Ok(where_id_uniqueness_problem_for_table(&label, id_col, true, has_unique, false))
     }
 
@@ -960,9 +956,8 @@ impl Database {
         mapper: &DocMapper,
     ) -> io::Result<Vec<String>> {
         let Self::Mysql(_) = self else { return Ok(Vec::new()) };
-        let (Some(table_name), Some(pred)) = (&src.table, &src.where_) else {
-            return Ok(Vec::new());
-        };
+        let Some(table_name) = &src.table else { return Ok(Vec::new()) };
+        let Some(pred) = &src.where_ else { return self.virtual_soft_delete(src, table_name) };
         let all_cols: Vec<&str> = pred.columns().collect();
         let mut mapped_cols: Vec<String> =
             mapper.source_columns().into_iter().map(|(name, _)| name).collect();
@@ -984,6 +979,46 @@ impl Database {
             &mapped_cols,
             &self.rows(&sql)?,
         );
+        problems.extend(self.silent_foreign_keys(
+            &schema,
+            &table,
+            mapper,
+            &all_cols,
+            &mapped_cols,
+        )?);
+        Ok(problems)
+    }
+
+    /// Without its value in the binlog, a row that was marked as deleted would stay in the index.
+    fn virtual_soft_delete(&self, src: &Source, table_name: &str) -> io::Result<Vec<String>> {
+        let Some(column) = &src.soft_delete else { return Ok(Vec::new()) };
+        let (schema, table) = self.table_parts(table_name)?;
+        let rows = self.rows(&format!(
+            "SELECT EXTRA FROM INFORMATION_SCHEMA.COLUMNS \
+             WHERE TABLE_SCHEMA = {} AND TABLE_NAME = {} AND COLUMN_NAME = {}",
+            self.literal(&schema),
+            self.literal(&table),
+            self.literal(column)
+        ))?;
+        let mut extras = rows.iter().flatten().flatten();
+        if !extras.any(|extra| talonsearch_mysql_cdc::is_virtual_generated_extra(extra)) {
+            return Ok(Vec::new());
+        }
+        let label = format!("{schema}.{table}");
+        let e =
+            talonsearch_mysql_cdc::unsupported_where_virtual_generated_error(&label, column, false);
+        Ok(vec![e.to_string()])
+    }
+
+    /// The foreign keys by which MariaDB, or MySQL before 9.6, can change rows without a word in the binlog.
+    fn silent_foreign_keys(
+        &self,
+        schema: &str,
+        table: &str,
+        mapper: &DocMapper,
+        where_cols: &[&str],
+        mapped_cols: &[String],
+    ) -> io::Result<Vec<String>> {
         let fk_sql = format!(
             "SELECT kcu.COLUMN_NAME, rc.CONSTRAINT_NAME, rc.DELETE_RULE, rc.UPDATE_RULE \
              FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE kcu \
@@ -995,29 +1030,67 @@ impl Database {
                AND kcu.REFERENCED_TABLE_NAME IS NOT NULL \
                AND (UPPER(rc.DELETE_RULE) IN ('SET NULL', 'CASCADE', 'SET DEFAULT') \
                  OR UPPER(rc.UPDATE_RULE) IN ('SET NULL', 'CASCADE', 'SET DEFAULT'))",
-            self.literal(&schema),
-            self.literal(&table)
+            self.literal(schema),
+            self.literal(table)
         );
         let fk_rows = self.rows(&fk_sql)?;
-        if !fk_rows.is_empty() {
-            let server_version = self
-                .rows("SELECT VERSION()")?
-                .into_iter()
-                .flatten()
-                .flatten()
-                .next()
-                .unwrap_or_default();
-            let mapped_refs: Vec<&str> = mapped_cols.iter().map(String::as_str).collect();
-            problems.extend(mysql_where_fk_problems_from_rows(
-                &label,
-                mapper.id_name(),
-                &all_cols,
-                &mapped_refs,
-                &server_version,
-                &fk_rows,
+        if fk_rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let server_version = self
+            .rows("SELECT VERSION()")?
+            .into_iter()
+            .flatten()
+            .flatten()
+            .next()
+            .unwrap_or_default();
+        let mapped_refs: Vec<&str> = mapped_cols.iter().map(String::as_str).collect();
+        Ok(mysql_where_fk_problems_from_rows(
+            &format!("{schema}.{table}"),
+            mapper.id_name(),
+            where_cols,
+            &mapped_refs,
+            &server_version,
+            &fk_rows,
+        ))
+    }
+
+    /// Changes of a live table without `where` that the index can miss, or take for those of another row.
+    /// Many tables never have such a change, so this is no reason to refuse them.
+    pub(crate) fn can_miss(
+        &self,
+        src: &Source,
+        mapper: &DocMapper,
+        publication: &str,
+    ) -> io::Result<Vec<String>> {
+        let (Some(table_name), None) = (&src.table, &src.where_) else { return Ok(Vec::new()) };
+        let (schema, table) = self.table_parts(table_name)?;
+        let id = mapper.id_name();
+        let mut out = Vec::new();
+        if matches!(self, Self::Mysql(_)) {
+            let mapped = mapper.source_columns().into_iter().map(|(name, _)| name);
+            let mapped: Vec<String> = mapped.chain(src.soft_delete.clone()).collect();
+            out.extend(self.silent_foreign_keys(&schema, &table, mapper, &[], &mapped)?);
+            if !self.mysql_table_exists(&schema, &table)? {
+                return Ok(out);
+            }
+        }
+        let (label, column) = (format!("{schema}.{table}"), id.to_owned());
+        if src.soft_delete.is_some() && !self.has_unique_id(&schema, &table, id)? {
+            out.push(format!(
+                "{label}: no PRIMARY KEY or UNIQUE index has `{id}` alone, so a deleted row with the ID of another one takes that out of the index too"
             ));
         }
-        Ok(problems)
+        out.extend(self.without_identity(&FollowedTable { schema, table, column }, publication)?);
+        Ok(out)
+    }
+
+    fn has_unique_id(&self, schema: &str, table: &str, id_col: &str) -> io::Result<bool> {
+        let sql = match self {
+            Self::Pg(_) => pg_where_id_uniqueness_sql(schema, table, id_col),
+            Self::Mysql(_) => mysql_where_id_uniqueness_sql(schema, table, id_col),
+        };
+        Ok(!self.rows(&sql)?.is_empty())
     }
 
     /// Fails when a plain `table` source cannot be followed live, reporting all missing server

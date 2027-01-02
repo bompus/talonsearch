@@ -2,7 +2,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import fs from "node:fs";
 import path from "node:path";
-import { freePort, project, tmpDir, until } from "./cli.ts";
+import { freePort, project, run, tmpDir, until } from "./cli.ts";
 import { documents, openLink, start, type Program } from "./link.ts";
 import { MARIADB_DIR, startMariaDb, type MariaDb } from "./mariadb.ts";
 
@@ -178,9 +178,9 @@ describe.skipIf(!MARIADB_DIR)("MariaDB, rare cases", () => {
     const other = await startMariaDb(path.join(tmpDir, "gaps-other"), otherPort, 2);
     const front = await freePort();
     // The address leads to the other server for a moment, after the first one has said that it
-    // has the table, and who it is. That takes three connections.
+    // has the table, and who it is. That takes so many connections.
     let connections = 0;
-    const link = await openLink(front, () => (++connections <= 4 ? port : otherPort));
+    const link = await openLink(front, () => (++connections <= 6 ? port : otherPort));
     const dir = served("placed", []);
     const url = db.url.replace(`:${port}`, `:${front}`);
     let p: ReturnType<typeof start> | undefined;
@@ -407,6 +407,43 @@ describe.skipIf(!MARIADB_DIR)("MariaDB, rare cases", () => {
     await again.says("following changes");
     expect(Object.keys(documents(path.join(data, "quiet")))).toHaveLength(10);
     await again.stop();
+  }, 30_000);
+
+  test("changes that the binlog may not have are named, or refused", async () => {
+    db.exec("CREATE TABLE shops (id int PRIMARY KEY)");
+    db.exec(`CREATE TABLE cascades (id int, lang int, title text, gone int,
+      virtually int AS (gone) VIRTUAL, shop int, PRIMARY KEY (id, lang),
+      CONSTRAINT of_shop FOREIGN KEY (shop) REFERENCES shops (id) ON DELETE CASCADE)`);
+    const dir = (column: string): string =>
+      project(`gaps-cascades-${column}`, {
+        http: "none",
+        http_unix: "s.sock",
+        indexes: {
+          cascades: {
+            fields: { title: "title" },
+            source: { url: "$DATABASE_URL", table: "cascades", soft_delete: column },
+          },
+        },
+      });
+    const env = { DATABASE_URL: db.url };
+    const { hints, problems } = run(dir("gone"), ["check"], env).json.indexes[0].follow;
+    expect(problems).toEqual([]);
+    expect(hints.join("\n")).toMatch(/`of_shop`[^]*`id` alone/);
+    const p = start("talonsearch", ["serve"], dir("gone"), db.url);
+    try {
+      await p.says("following changes");
+      expect(p.log()).toContain("`of_shop`");
+    } finally {
+      await p.stop();
+    }
+    const why = "`virtually` is a MySQL VIRTUAL GENERATED column";
+    expect(run(dir("virtually"), ["check"], env).json.indexes[0].error).toContain(why);
+    const refused = start("talonsearch", ["serve"], dir("virtually"), db.url);
+    try {
+      await refused.says(why);
+    } finally {
+      await refused.stop();
+    }
   }, 30_000);
 
   test("a program killed again and again while rows change ends with the right ones", async () => {

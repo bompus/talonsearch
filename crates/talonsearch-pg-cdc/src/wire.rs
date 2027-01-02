@@ -319,7 +319,17 @@ fn parse_error_response(payload: &[u8]) -> (String, String) {
     (code, message)
 }
 
-fn parse_data_row(payload: &[u8]) -> Option<Vec<Option<String>>> {
+/// A row that is left out would look like one that was deleted.
+fn data_row(payload: &[u8]) -> io::Result<PgRow> {
+    parse_data_row(payload).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the server sent a row with fewer columns than it says",
+        )
+    })
+}
+
+fn parse_data_row(payload: &[u8]) -> Option<PgRow> {
     if payload.len() < 2 {
         return None;
     }
@@ -357,9 +367,7 @@ fn wait_for_query_rows(stream: &mut PgStream) -> io::Result<PgQueryResult> {
         let (tag, payload) = read_pg_frame(stream)?;
         match tag {
             b'D' => {
-                if let Some(r) = parse_data_row(&payload) {
-                    rows.push(r);
-                }
+                rows.push(data_row(&payload)?);
             }
             b'E' => err = Some(parse_error_response(&payload)),
             b'Z' => return Ok((rows, err)),
@@ -683,9 +691,7 @@ fn read_rows(
         match tag {
             b'T' => cols = parse_row_description(&payload),
             b'D' => {
-                if let Some(row) = parse_data_row(&payload) {
-                    on_row(&cols, row)?;
-                }
+                on_row(&cols, data_row(&payload)?)?;
             }
             b'E' => {
                 let (code, msg) = parse_error_response(&payload);
@@ -1595,7 +1601,7 @@ mod tests {
     use std::path::Path;
 
     /// A server that answers so many questions and then says nothing more, with its connections still open.
-    fn silent_after(answers: usize) -> PgReplConfig {
+    fn silent_after(answers: usize, row: &'static [u8]) -> PgReplConfig {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         std::thread::spawn(move || {
@@ -1617,7 +1623,7 @@ mod tests {
                     client.read_exact(&mut text).unwrap();
                     left -= 1;
                     if text.starts_with(b"SELECT") {
-                        client.write_all(b"D\0\0\0\x0e\0\x01\0\0\0\x040/1F").unwrap();
+                        client.write_all(row).unwrap();
                     }
                     client.write_all(ready).unwrap();
                 }
@@ -1643,7 +1649,7 @@ mod tests {
     fn a_server_that_says_nothing_more_is_not_waited_for() {
         // It has answered the start of a session, and in the second round one question more.
         for answered in [0, 1] {
-            let cfg = silent_after(1 + answered);
+            let cfg = silent_after(1 + answered, b"D\0\0\0\x0e\0\x01\0\0\0\x040/1F");
             let ask = || log_end_within(&cfg, Duration::from_millis(200));
             for _ in 0..answered {
                 assert_eq!(ask().unwrap(), 0x1F);
@@ -1653,6 +1659,15 @@ mod tests {
             assert!(is_retryable_stream_error(&e), "{e}");
             assert!(started.elapsed() < Duration::from_secs(5));
         }
+    }
+
+    #[test]
+    fn a_row_with_too_few_columns_is_not_left_out() {
+        let cfg = silent_after(9, b"D\0\0\0\x0e\0\x02\0\0\0\x040/1F");
+        let e = log_end_within(&cfg, Duration::from_secs(5)).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
+        let e = query_rows(&cfg, "SELECT 1", true, |_, _| Ok(())).unwrap_err();
+        assert_eq!(e.kind(), io::ErrorKind::InvalidData, "{e}");
     }
 
     /// Connects to a server without TLS that asks for the password as plain text, and gives the error and what
@@ -1681,7 +1696,7 @@ mod tests {
         });
         let host = on.to_string();
         let password = Some("secret".to_owned());
-        let mut cfg = silent_after(0);
+        let mut cfg = silent_after(0, b"");
         cfg.host = host;
         cfg.port = port;
         cfg.password = password;

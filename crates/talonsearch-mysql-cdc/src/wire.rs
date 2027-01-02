@@ -1001,131 +1001,132 @@ fn introspect_table_columns(
             quote_mysql_literal(&schema),
             quote_mysql_literal(&table)
         );
-        if let Ok((_, rows)) = conn.query_text(&sql) {
-            if !rows.is_empty() {
-                let mut cols = Vec::with_capacity(rows.len());
-                let mut types = Vec::with_capacity(rows.len());
-                let mut unsigned = Vec::with_capacity(rows.len());
-                let mut labels = Vec::with_capacity(rows.len());
-                let mut charsets = Vec::new();
-                let mut virtual_cols = Vec::new();
-                let label = format!("{schema}.{table}");
-                if processor.needs_revalidation(&label) {
-                    return Err(read_again(&format!(
-                        "{label} was recreated and must be revalidated"
-                    )));
+        let (_, rows) = conn.query_text(&sql)?;
+        if !rows.is_empty() {
+            let mut cols = Vec::with_capacity(rows.len());
+            let mut types = Vec::with_capacity(rows.len());
+            let mut unsigned = Vec::with_capacity(rows.len());
+            let mut labels = Vec::with_capacity(rows.len());
+            let mut charsets = Vec::new();
+            let mut virtual_cols = Vec::new();
+            let label = format!("{schema}.{table}");
+            if processor.needs_revalidation(&label) {
+                return Err(read_again(&format!("{label} was recreated and must be revalidated")));
+            }
+            let reader = processor.targets.table(&label).map(|(reader, _)| reader.clone());
+            for r in rows {
+                let cname = r.first().and_then(Clone::clone).unwrap_or_default();
+                let raw_type = r.get(1).and_then(|o| o.as_deref()).unwrap_or("");
+                let ctype_low = raw_type.to_ascii_lowercase();
+                let extra = r.get(3).and_then(|o| o.as_deref()).unwrap_or("");
+                let is_virtual = is_virtual_generated_extra(extra);
+                if is_virtual {
+                    virtual_cols.push(cname.clone());
                 }
-                let reader = processor.targets.table(&label).map(|(reader, _)| reader.clone());
-                for r in rows {
-                    let cname = r.first().and_then(Clone::clone).unwrap_or_default();
-                    let raw_type = r.get(1).and_then(|o| o.as_deref()).unwrap_or("");
-                    let ctype_low = raw_type.to_ascii_lowercase();
-                    let extra = r.get(3).and_then(|o| o.as_deref()).unwrap_or("");
-                    let is_virtual = is_virtual_generated_extra(extra);
-                    if is_virtual {
-                        virtual_cols.push(cname.clone());
+                let id = reader.as_ref().filter(|r| r.id_name().eq_ignore_ascii_case(&cname));
+                if let Some(reader) = id {
+                    if reader.row_predicate().is_some() {
+                        let cs = r.get(2).and_then(|o| o.as_deref());
+                        if let Some(reason) = unsupported_where_id_column(raw_type, cs) {
+                            return Err(unsupported_where_id_column_error(
+                                &label, &cname, raw_type, reason,
+                            ));
+                        }
                     }
-                    let id = reader.as_ref().filter(|r| r.id_name().eq_ignore_ascii_case(&cname));
-                    if let Some(reader) = id {
-                        if reader.row_predicate().is_some() {
-                            let cs = r.get(2).and_then(|o| o.as_deref());
-                            if let Some(reason) = unsupported_where_id_column(raw_type, cs) {
-                                return Err(unsupported_where_id_column_error(
+                    if ctype_low.starts_with("binary") {
+                        // The binlog leaves zero bytes at the end out, and a query does not.
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!(
+                                "{label}: the ID column {cname} is {raw_type}, whose values differ between a copy and a change; use a column of another type, such as varbinary or varchar"
+                            ),
+                        ));
+                    }
+                    reader.check_id(&label, mysql_kind_by_name(raw_type))?;
+                }
+                let marks_deleted = reader.as_ref().and_then(|r| r.soft_delete_column());
+                if is_virtual && marks_deleted.is_some_and(|c| c.eq_ignore_ascii_case(&cname)) {
+                    return Err(unsupported_where_virtual_generated_error(&label, &cname, false));
+                }
+                if let Some(reader) = reader.as_ref() {
+                    if let Some(pred) = reader.row_predicate() {
+                        if is_unsupported_binlog_where_type(raw_type) {
+                            return Err(unsupported_where_binlog_type_error(
+                                &label, &cname, raw_type,
+                            ));
+                        }
+                        if is_virtual {
+                            if pred.columns().any(|c| c.eq_ignore_ascii_case(&cname)) {
+                                return Err(unsupported_where_virtual_generated_error(
+                                    &label, &cname, true,
+                                ));
+                            }
+                            if reader.mapped_columns().any(|c| c.eq_ignore_ascii_case(&cname)) {
+                                return Err(unsupported_where_virtual_generated_error(
+                                    &label, &cname, false,
+                                ));
+                            }
+                        }
+                        if pred.value_columns().any(|c| c.eq_ignore_ascii_case(&cname)) {
+                            if let Some(reason) = unsupported_where_column_type(raw_type) {
+                                return Err(unsupported_where_column_type_error(
                                     &label, &cname, raw_type, reason,
                                 ));
                             }
-                        }
-                        if ctype_low.starts_with("binary") {
-                            // The binlog leaves zero bytes at the end out, and a query does not.
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidInput,
-                                format!(
-                                    "{label}: the ID column {cname} is {raw_type}, whose values differ between a copy and a change; use a column of another type, such as varbinary or varchar"
-                                ),
-                            ));
-                        }
-                        reader.check_id(&label, mysql_kind_by_name(raw_type))?;
-                    }
-                    if let Some(reader) = reader.as_ref() {
-                        if let Some(pred) = reader.row_predicate() {
-                            if is_unsupported_binlog_where_type(raw_type) {
-                                return Err(unsupported_where_binlog_type_error(
-                                    &label, &cname, raw_type,
-                                ));
-                            }
-                            if is_virtual {
-                                if pred.columns().any(|c| c.eq_ignore_ascii_case(&cname)) {
-                                    return Err(unsupported_where_virtual_generated_error(
-                                        &label, &cname, true,
+                            if let Some(charset) = r.get(2).and_then(|o| o.as_deref()) {
+                                if !is_supported_where_charset(charset) {
+                                    return Err(unsupported_where_charset_error(
+                                        &label, &cname, charset,
                                     ));
-                                }
-                                if reader.mapped_columns().any(|c| c.eq_ignore_ascii_case(&cname)) {
-                                    return Err(unsupported_where_virtual_generated_error(
-                                        &label, &cname, false,
-                                    ));
-                                }
-                            }
-                            if pred.value_columns().any(|c| c.eq_ignore_ascii_case(&cname)) {
-                                if let Some(reason) = unsupported_where_column_type(raw_type) {
-                                    return Err(unsupported_where_column_type_error(
-                                        &label, &cname, raw_type, reason,
-                                    ));
-                                }
-                                if let Some(charset) = r.get(2).and_then(|o| o.as_deref()) {
-                                    if !is_supported_where_charset(charset) {
-                                        return Err(unsupported_where_charset_error(
-                                            &label, &cname, charset,
-                                        ));
-                                    }
                                 }
                             }
                         }
                     }
-                    if let Some(charset) = r.get(2).cloned().flatten() {
-                        charsets.push((cname.to_lowercase(), charset));
-                    }
-                    cols.push(cname);
-                    unsigned.push(ctype_low.contains("unsigned"));
-                    labels.push(parse_labels(raw_type));
-                    types.push(raw_type.to_owned());
                 }
-                processor.set_table_metadata(&schema, &table, cols, types, unsigned, labels);
-                processor.set_charsets(&label, charsets);
-                processor.set_virtual_columns(&label, virtual_cols);
-                if let Some(reader) = reader.as_ref() {
-                    if let Some(pred) = reader.row_predicate() {
-                        let fk_sql = format!(
-                            "SELECT kcu.COLUMN_NAME, rc.CONSTRAINT_NAME, rc.DELETE_RULE, rc.UPDATE_RULE \
-                             FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE kcu \
-                             JOIN INFORMATION_SCHEMA.REFERENTIAL_CONSTRAINTS rc \
-                               ON rc.CONSTRAINT_SCHEMA = kcu.CONSTRAINT_SCHEMA \
-                              AND rc.CONSTRAINT_NAME = kcu.CONSTRAINT_NAME \
-                              AND rc.TABLE_NAME = kcu.TABLE_NAME \
-                             WHERE kcu.TABLE_SCHEMA = {} AND kcu.TABLE_NAME = {} \
-                               AND kcu.REFERENCED_TABLE_NAME IS NOT NULL",
+                if let Some(charset) = r.get(2).cloned().flatten() {
+                    charsets.push((cname.to_lowercase(), charset));
+                }
+                cols.push(cname);
+                unsigned.push(ctype_low.contains("unsigned"));
+                labels.push(parse_labels(raw_type));
+                types.push(raw_type.to_owned());
+            }
+            processor.set_table_metadata(&schema, &table, cols, types, unsigned, labels);
+            processor.set_charsets(&label, charsets);
+            processor.set_virtual_columns(&label, virtual_cols);
+            if let Some(reader) = reader.as_ref() {
+                if let Some(pred) = reader.row_predicate() {
+                    let fk_sql = format!(
+                        "SELECT kcu.COLUMN_NAME, rc.CONSTRAINT_NAME, rc.DELETE_RULE, rc.UPDATE_RULE \
+                         FROM INFORMATION_SCHEMA.KEY_COLUMN_USAGE kcu \
+                         JOIN INFORMATION_SCHEMA.REFERENTIAL_CONSTRAINTS rc \
+                           ON rc.CONSTRAINT_SCHEMA = kcu.CONSTRAINT_SCHEMA \
+                          AND rc.CONSTRAINT_NAME = kcu.CONSTRAINT_NAME \
+                          AND rc.TABLE_NAME = kcu.TABLE_NAME \
+                         WHERE kcu.TABLE_SCHEMA = {} AND kcu.TABLE_NAME = {} \
+                           AND kcu.REFERENCED_TABLE_NAME IS NOT NULL",
  quote_mysql_literal(&schema), quote_mysql_literal(&table)
-                        );
-                        let (_, fk_rows) = conn.query_text(&fk_sql)?;
-                        let where_cols: Vec<&str> = pred.columns().collect();
-                        let mapped_cols: Vec<&str> = reader.mapped_columns().collect();
-                        let problems = mysql_where_fk_problems(
-                            &label,
-                            reader.id_name(),
-                            &where_cols,
-                            &mapped_cols,
-                            &conn.server_version,
-                            fk_rows.iter().map(|r| {
-                                (
-                                    r.first().and_then(|o| o.as_deref()).unwrap_or(""),
-                                    r.get(1).and_then(|o| o.as_deref()).unwrap_or("foreign key"),
-                                    r.get(2).and_then(|o| o.as_deref()).unwrap_or(""),
-                                    r.get(3).and_then(|o| o.as_deref()).unwrap_or(""),
-                                )
-                            }),
-                        );
-                        if let Some(problem) = problems.into_iter().next() {
-                            return Err(io::Error::new(io::ErrorKind::InvalidInput, problem));
-                        }
+                    );
+                    let (_, fk_rows) = conn.query_text(&fk_sql)?;
+                    let where_cols: Vec<&str> = pred.columns().collect();
+                    let mapped_cols: Vec<&str> = reader.mapped_columns().collect();
+                    let problems = mysql_where_fk_problems(
+                        &label,
+                        reader.id_name(),
+                        &where_cols,
+                        &mapped_cols,
+                        &conn.server_version,
+                        fk_rows.iter().map(|r| {
+                            (
+                                r.first().and_then(|o| o.as_deref()).unwrap_or(""),
+                                r.get(1).and_then(|o| o.as_deref()).unwrap_or("foreign key"),
+                                r.get(2).and_then(|o| o.as_deref()).unwrap_or(""),
+                                r.get(3).and_then(|o| o.as_deref()).unwrap_or(""),
+                            )
+                        }),
+                    );
+                    if let Some(problem) = problems.into_iter().next() {
+                        return Err(io::Error::new(io::ErrorKind::InvalidInput, problem));
                     }
                 }
             }

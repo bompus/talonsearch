@@ -458,7 +458,12 @@ fn cmd_check(cfg: &Config, names: &[String]) -> io::Result<()> {
                 published.problems.push("changes may be missing already, so run `talonsearch sync` after that and before `talonsearch serve`".to_owned());
             }
             if src.follow.is_none() {
-                return db.check_live_table(src, &mapper, &published).map(|()| Value::Null);
+                db.check_live_table(src, &mapper, &published)?;
+                let hints = db.can_miss(src, &mapper, db.publication(src))?;
+                return Ok(match &hints[..] {
+                    [] => Value::Null,
+                    _ => json!({ "problems": [], "hints": hints }),
+                });
             }
             let some: Vec<DocRef> =
                 sample.iter().map(|d| DocRef { id: d.id, key: d.key.clone() }).collect();

@@ -1681,14 +1681,17 @@ fn a_word_in_two_places_is_corrected_whichever_comes_first() {
 fn a_limit_is_the_same_for_a_search_as_text_and_as_json() {
     let (dir, engine) = engine_with("combined_limits", &[], true);
     // Each as text and as JSON, and whether many of them fit.
-    for (text, word, open_start, open_end, most) in [
-        ("\"?*\"", "?", false, true, 32),
-        ("\"*??*\"", "??", true, true, 32),
-        ("\"*?\"", "?", true, false, 4),
-        ("\"*?mily\"", "?mily", true, false, 32),
+    for (text, word, open_start, open_end, most, first) in [
+        ("\"?*\"", "?", false, true, 32, 0x430),
+        ("\"*??*\"", "??", true, true, 32, 0x430),
+        ("\"*?\"", "?", true, false, 4, 0x430),
+        ("\"*?mily\"", "?mily", true, false, 32, 0x430),
+        // The cut end is one letter of Chinese after a word.
+        ("\"mily?*\"", "mily?", false, true, 4, 0x6c34),
+        ("\"*?mily\"", "?mily", true, false, 4, 0x6c34),
     ] {
         for count in [most, most + 1] {
-            let letter = |i: usize| char::from_u32(0x430 + i as u32).unwrap().to_string();
+            let letter = |i: usize| char::from_u32(first + i as u32).unwrap().to_string();
             let texts: Vec<String> = (0..count).map(|i| text.replace('?', &letter(i))).collect();
             // In two fields, or the parts of words are one list with a limit of its own.
             let texts: Vec<String> = (0..)
