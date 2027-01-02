@@ -258,6 +258,7 @@ impl Clock {
 
 /// Remaining active-work budget shared across ranking and lazy streaming batches without charging
 /// time spent waiting on the consumer between reads.
+#[derive(Clone)]
 pub(crate) struct ActiveBudget {
     remaining: Option<Duration>,
     ms: u64,
@@ -530,6 +531,8 @@ pub(crate) enum Stopped {
     Groups(usize),
     /// A `group_by` search retained more distinct text key bytes than the working-memory limit allows.
     GroupKeys(usize),
+    /// A search for IDs with scores found more than so many, and asked for more.
+    Scores(usize),
     /// The answer has more than so many bytes.
     Large(usize),
 }
@@ -539,6 +542,9 @@ pub(crate) enum Stopped {
 pub(crate) const MOST_WORDS: usize = if cfg!(test) { 20_000 } else { 2_000_000 };
 /// The matched candidate documents a `group_by` search may materialize and collapse in memory.
 pub(crate) const MOST_GROUP_CANDIDATES: usize = if cfg!(test) { 20_000 } else { 250_000 };
+/// The IDs that one search can have with scores. Ranking them takes 32 bytes each, and 12 to 20 are kept until
+/// the last one is read. Without scores, each takes a bit.
+pub(crate) const MOST_SCORES: usize = if cfg!(test) { 20_000 } else { 1_000_000 };
 /// Maximum total bytes of distinct text keys retained by a `group_by` collapser.
 pub(crate) const MAX_GROUP_KEY_BYTES: usize =
     if cfg!(test) { 256 * 1024 } else { 16 * 1024 * 1024 };
@@ -569,6 +575,10 @@ impl fmt::Display for Stopped {
                 f,
                 "invalid search: `group_by` matched more than {most} documents; add a `filter` or narrower query terms"
             ),
+            Self::Scores(most) => write!(
+                f,
+                "invalid search: more than {most} IDs with scores; ask for at most so many with `limit`, add a `filter`, or leave out `include_scores`"
+            ),
             Self::GroupKeys(most_bytes) => {
                 if *most_bytes >= (1 << 20) {
                     write!(
@@ -594,7 +604,7 @@ impl From<Stopped> for io::Error {
     fn from(why: Stopped) -> Self {
         let kind = match why {
             Stopped::Time(_) => ErrorKind::TimedOut,
-            Stopped::Words(_) | Stopped::Groups(_) | Stopped::GroupKeys(_) => {
+            Stopped::Words(_) | Stopped::Groups(_) | Stopped::GroupKeys(_) | Stopped::Scores(_) => {
                 ErrorKind::InvalidInput
             }
             Stopped::Large(_) => ErrorKind::FileTooLarge,
@@ -674,8 +684,12 @@ impl GroupBudget {
     }
 }
 
-/// Whether a search was ended because its patterns stand for too many words or `group_by` matched
-/// more candidate documents or distinct key bytes than the working-memory limit allows.
+/// Whether a search was ended because its patterns stand for too many words, `group_by` matched more
+/// candidate documents or distinct key bytes than the working-memory limit allows, or too many IDs should
+/// have scores.
 pub fn is_search_too_large(e: &io::Error) -> bool {
-    matches!(stopped(e), Some(Stopped::Words(_) | Stopped::Groups(_) | Stopped::GroupKeys(_)))
+    matches!(
+        stopped(e),
+        Some(Stopped::Words(_) | Stopped::Groups(_) | Stopped::GroupKeys(_) | Stopped::Scores(_))
+    )
 }

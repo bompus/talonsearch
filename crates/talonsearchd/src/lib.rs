@@ -1933,12 +1933,12 @@ fn generate_http_sync_token() -> std::io::Result<String> {
     Ok(out)
 }
 
-/// Admitted sync batch carrying the resolved canonical engine, core sync ID, and its [`InFlight`]
-/// guard from pre-body announcement through dispatch so deleting the former alias target waits.
+/// A batch of an open sync, with the index that the sync began in, also after an alias points elsewhere. It
+/// does not keep that index from being deleted while its body arrives, which can take half an hour.
 struct AdmittedBatch {
     physical: String,
     core_sync_id: String,
-    eng: InFlight,
+    eng: Arc<Served>,
     _arriving: ArrivingBatch,
 }
 
@@ -3742,8 +3742,7 @@ fn serve_one_http_request(
     ServeOutcome::Close
 }
 
-/// Announces the batch that a request brings to an open sync, holding an [`InFlight`] guard on the
-/// resolved physical engine until dispatch finishes so a concurrent alias swap + delete waits.
+/// Announces the batch that a request brings to an open sync, which cannot be committed until it is there.
 fn arriving_batch(reg: &IndexRegistry, method: &str, path: &str) -> Option<AdmittedBatch> {
     // Reads the path as `dispatch_http` does.
     let mut parts = path.trim_start_matches('/').split('/');
@@ -3759,7 +3758,6 @@ fn arriving_batch(reg: &IndexRegistry, method: &str, path: &str) -> Option<Admit
     if reg.is_managed(&pin.physical) {
         return None;
     }
-    let eng = InFlight::try_enter(eng)?;
     // The answer says why there is no such sync.
     let arriving = eng.sync_expect(&pin.core_sync_id).ok()?;
     Some(AdmittedBatch {
@@ -4239,8 +4237,13 @@ fn dispatch_http_with_admitted(
     let owned_eng: Option<(String, InFlight)>;
     let resolved_sync_id: Option<String>;
     let (idx_name, eng): (&str, &Served) = if let Some(batch) = admitted {
+        let Some(guard) = InFlight::try_enter(Arc::clone(&batch.eng)) else {
+            return reg.write_missing(json_buf, &batch.physical, "");
+        };
         resolved_sync_id = Some(batch.core_sync_id.clone());
-        (batch.physical.as_str(), &batch.eng)
+        owned_eng = Some((batch.physical.clone(), guard));
+        let (name, guard) = owned_eng.as_ref().unwrap();
+        (name.as_str(), guard)
     } else {
         reg.refresh_read_only_live(&[raw_idx_name]);
         let (target_name, guard, sync_id) = loop {
@@ -7898,7 +7901,7 @@ mod tests {
     }
 
     #[test]
-    fn announced_sync_batch_drains_before_delete_after_alias_swap() {
+    fn a_delete_does_not_wait_for_a_batch_that_still_arrives() {
         let dir =
             std::env::temp_dir().join(format!("talon_alias_sync_drain_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -7924,23 +7927,12 @@ mod tests {
 
         // Announce batch while `live -> v1` (body upload still in progress).
         let admitted = arriving_batch(&reg, "POST", &batch_path).expect("batch should be admitted");
-        // Repoint `live -> v2` and start `DELETE /indexes/v1` while the announced batch is paused.
+        // Repoint `live -> v2` and start `DELETE /indexes/v1` while its body still arrives.
         assert_eq!(http_call(&reg, "PUT", "/aliases/live", "", br#"{"index":"v2"}"#).0, "200");
-        let (del_tx, del_rx) = std::sync::mpsc::channel();
-        let reg_d = Arc::clone(&reg);
-        let del_handle = thread::spawn(move || {
-            let res = http_call(&reg_d, "DELETE", "/indexes/v1", "", b"");
-            let _ = del_tx.send(());
-            res
-        });
+        // Waiting would hold up every other change of an index or alias, for as long as the client likes.
+        assert_eq!(http_call(&reg, "DELETE", "/indexes/v1", "", b"").0, "200");
 
-        // Deletion must wait until the admitted sync batch finishes.
-        assert!(
-            del_rx.recv_timeout(Duration::from_millis(50)).is_err(),
-            "delete finished before announced sync batch drained"
-        );
-
-        // Dispatch the announced batch: it writes to `v1` and leaves `v2` untouched.
+        // The batch finds its index gone, and leaves `v2` untouched.
         let (mut out, plain) = (Vec::new(), (false, ids::Accepted::default()));
         let (st, _) = dispatch_http_with_admitted(
             "POST",
@@ -7953,12 +7945,8 @@ mod tests {
             &mut out,
             &mut None,
         );
-        assert_eq!(&st[..3], "200", "{}", String::from_utf8_lossy(&out));
+        assert_eq!(&st[..3], "404", "{}", String::from_utf8_lossy(&out));
         drop(admitted);
-
-        // Now `DELETE /indexes/v1` finishes cleanly, and `v2` never received doc 7.
-        let (del_st, _) = del_handle.join().unwrap();
-        assert_eq!(del_st, "200");
         assert_eq!(http_call(&reg, "GET", "/indexes/v2/stats", "", b"").1["documents"], 0);
         drop(reg);
         let _ = fs::remove_dir_all(&dir);

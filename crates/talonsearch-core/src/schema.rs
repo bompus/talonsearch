@@ -145,6 +145,7 @@ impl IndexSchema {
                 self.language
             ));
         }
+        self.synonyms.check()?;
         if self.require_customer_filter && self.fields.customer().is_none() {
             return Err(
                 "`require_customer_filter` requires a `customer` field in `fields`".to_owned()

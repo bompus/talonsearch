@@ -10,6 +10,8 @@ use std::sync::{Arc, LazyLock};
 // Equal settings have equal tables, even when they were opened separately.
 static WORDS: LazyLock<KeyedState> = LazyLock::new(KeyedState::default);
 
+/// Words that one word can stand for, in all of its groups together.
+pub(crate) const MAX_SYNONYMS: usize = 1_024;
 /// Up to so many words, comparing each with all is faster than a set.
 const FEW: usize = 32;
 
@@ -137,6 +139,22 @@ impl From<Synonyms> for Vec<Vec<String>> {
 impl Synonyms {
     pub fn is_empty(&self) -> bool {
         self.table.is_none()
+    }
+
+    /// A search makes a list of the synonyms of each of its words.
+    pub(crate) fn check(&self) -> Result<(), String> {
+        let Some(t) = self.table.as_deref() else { return Ok(()) };
+        let len = |n: usize| t.groups[n + 1] - t.groups[n];
+        for of_word in t.lookup.chunk_by(|a, b| a.0 == b.0) {
+            if of_word.iter().map(|&(_, n)| len(n)).sum::<usize>() > MAX_SYNONYMS {
+                let n = of_word[0].1;
+                return Err(format!(
+                    "`synonyms` gives a word more than {MAX_SYNONYMS} others; the first one in group {} has them",
+                    n + 1
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// The groups as they are in the settings.
@@ -287,8 +305,9 @@ impl<'a> Places<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{each_once, Places, Synonyms};
+    use super::{each_once, Places, Synonyms, MAX_SYNONYMS};
     use crate::analyzer::{lowercase, Analyzer};
+    use crate::schema::IndexSchema;
     use crate::StemmerMode;
     use std::time::Instant;
 
@@ -354,5 +373,25 @@ mod tests {
         assert!(twice.iter().zip(0..).all(|(w, n)| places.find(w) == Some(n % stems.len())));
         assert_eq!((places.find("x"), Places::of(&twice[..2]).find("w0k")), (None, Some(1)));
         assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn a_word_has_so_many_synonyms() {
+        let words = |n: usize, of: &str| -> Vec<String> {
+            (1..n).map(|i| format!("{of}{i}")).chain(["Mug".to_owned()]).collect()
+        };
+        let check = |groups| {
+            let schema = IndexSchema { synonyms: Synonyms::from(groups), ..Default::default() };
+            schema.validate()
+        };
+        assert_eq!(check(vec![words(MAX_SYNONYMS, "a"), vec!["cup".into(), "can".into()]]), Ok(()));
+        let half = MAX_SYNONYMS / 2;
+        assert_eq!(check(vec![words(half, "a"), words(half, "b")]), Ok(()));
+        for groups in [
+            vec![Vec::new(), words(MAX_SYNONYMS + 1, "a")],
+            vec![words(half, "a"), words(half + 1, "b")],
+        ] {
+            assert!(check(groups).unwrap_err().contains("`synonyms` gives a word more than 1024"));
+        }
     }
 }

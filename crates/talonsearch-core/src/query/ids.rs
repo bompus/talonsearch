@@ -11,7 +11,7 @@ use super::phrase::search_l1_phrase_scored;
 use super::plan::{Plan, Planner};
 use super::{documents, has_work_for_threads, near, Cutoff};
 use crate::analyzer::{lowercase, Analyzer};
-use crate::clock::{ActiveBudget, Clock, Ticks};
+use crate::clock::{ActiveBudget, Clock, Stopped, Ticks, MOST_SCORES};
 use crate::codec::DecodedPosBlock;
 use crate::combined::{needs_cjk_fuzzy_plan, prepare_request};
 use crate::doc::{FieldMask, FieldWeights, QueryKind, SearchRequest, SimilarWords, SortBy};
@@ -35,6 +35,8 @@ const BLOCK: usize = 4_096;
 const TEXTS: usize = 64;
 /// Ranked string IDs hydrated per batch when streaming scored text-ID results.
 const SCORED_TEXT_BATCH: usize = 256;
+/// JSON that a whole answer gets between two looks at the clock.
+const PIECE: usize = if cfg!(test) { 1 << 12 } else { 1 << 20 };
 /// With fewer matches than one in this many documents, sorting them is faster than going through all
 /// documents in the order of their IDs.
 const FEW: u64 = 64;
@@ -64,6 +66,8 @@ enum Ids {
         segments: Vec<(Arc<MmapSegment>, RoaringBitmap)>,
         /// The documents in memory, and the slots of those that match.
         memory: Option<(Arc<L0Memtable>, Vec<u32>)>,
+        /// For an answer that is read whole. Who reads it in pieces stops when it takes too long.
+        budget: ActiveBudget,
     },
     ScoredNumbers {
         ids: Vec<u64>,
@@ -112,7 +116,10 @@ impl MatchingIds {
         let schema = engine.schema();
         let texts = engine.mapper().has_string_ids();
         let snap = engine.snap.load_full();
-        let clock = &req.clock();
+        #[cfg(not(target_family = "wasm"))]
+        let started = std::time::Instant::now();
+        let whole_clock = req.clock();
+        let clock = &whole_clock;
         let (segments, dead, l0) = (snap.segments(), snap.tombstones(), &snap.l0);
         all_of(&snap, clock).check_filter(req)?;
         let part = [all_of(&snap, clock)];
@@ -153,15 +160,21 @@ impl MatchingIds {
         };
         let total = found.iter().map(|(_, docs)| docs.len()).sum::<u64>() + memory.len() as u64;
         let left = limit.map_or(total, |l| l.min(total));
+        #[cfg(not(target_family = "wasm"))]
+        let budget = whole_clock.into_active_budget(started);
+        #[cfg(target_family = "wasm")]
+        let budget = whole_clock.into_active_budget();
         let ids = match memory {
             // Counting alone keeps nothing.
-            InMemory::Texts(_) if left == 0 => Ids::Texts { segments: Vec::new(), memory: None },
+            InMemory::Texts(_) if left == 0 => {
+                Ids::Texts { segments: Vec::new(), memory: None, budget }
+            }
             InMemory::Numbers(_) if left == 0 => Ids::Numbers(Vec::new()),
             InMemory::Texts(slots) => {
                 // The last comes first, as they are taken from the end.
                 let segments = found.into_iter().rev().filter(|(_, docs)| !docs.is_empty());
                 let memory = (!slots.is_empty()).then(|| (Arc::clone(l0), slots));
-                Ids::Texts { segments: segments.collect(), memory }
+                Ids::Texts { segments: segments.collect(), memory, budget }
             }
             InMemory::Numbers(ids) => {
                 let mut sources = Vec::with_capacity(found.len() + 1);
@@ -202,7 +215,8 @@ impl MatchingIds {
             Some(0) => 1,
             Some(l) => usize::try_from(l).unwrap_or(usize::MAX).min(max_docs).max(1),
             None => max_docs.max(1),
-        };
+        }
+        .min(MOST_SCORES);
         let scored_req = SearchRequest {
             limit: eff_limit,
             offset: 0,
@@ -223,6 +237,9 @@ impl MatchingIds {
         let clock = scored_req.clock();
         let (mut ranked_hits, total, similar) =
             super::rank_scored_ids(segments, dead, l0, schema, &scored_req, eff_limit, &clock)?;
+        if limit.unwrap_or(u64::MAX).min(total) > MOST_SCORES as u64 {
+            return Err(Stopped::Scores(MOST_SCORES).into());
+        }
         if limit == Some(0) {
             ranked_hits.clear();
         }
@@ -402,7 +419,7 @@ impl MatchingIds {
 
     /// The next text IDs, up to `most` of them and not all. They stay the next ones until `pass_texts`.
     fn next_texts(&self, most: usize) -> io::Result<Vec<Option<String>>> {
-        let Ids::Texts { segments, memory } = &self.ids else { return Ok(Vec::new()) };
+        let Ids::Texts { segments, memory, .. } = &self.ids else { return Ok(Vec::new()) };
         let most = most.min(usize::try_from(self.left).unwrap_or(usize::MAX));
         if let Some((l0, slots)) = memory {
             // Before the others, as they need more memory for as long as they are not read.
@@ -432,7 +449,7 @@ impl MatchingIds {
 
     /// Goes past the first `count` of `next_texts`.
     fn pass_texts(&mut self, count: usize) {
-        let Ids::Texts { segments, memory } = &mut self.ids else { return };
+        let Ids::Texts { segments, memory, .. } = &mut self.ids else { return };
         if count == 0 {
             return;
         }
@@ -689,7 +706,20 @@ impl MatchingIds {
             return Ok(all);
         }
         let mut json = Vec::new();
-        while self.write_json(&mut json, usize::MAX)? {}
+        if let Ids::Texts { budget, .. } = &self.ids {
+            budget.clone().run(|clock| {
+                let ticks = Ticks::new(clock);
+                while {
+                    let most = json.len() + PIECE;
+                    self.write_json(&mut json, most)?
+                } {
+                    ticks.look();
+                }
+                Ok(())
+            })?;
+        } else {
+            while self.write_json(&mut json, usize::MAX)? {}
+        }
         Ok(pack_json(json))
     }
 }
@@ -1692,6 +1722,53 @@ mod tests {
             assert_eq!(rest, want[1..], "{how}");
         }
         drop(eng);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_whole_answer_with_text_ids_has_the_time_of_the_search() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let (dir, eng) = engine("whole_in_time", text_ids());
+        let find = |looks| {
+            let mut req = crate::parser::parse_query("*", 20);
+            let (deadline, counted) = crate::clock::Deadline::at_look(looks);
+            req.deadline = Some(deadline);
+            eng.search_ids(&req, None).map(|found| (found, counted))
+        };
+        let (found, counted) = find(u64::MAX).unwrap();
+        let until_found = counted.count.load(Relaxed);
+        let whole = found.into_packed().unwrap();
+        let looks = counted.count.load(Relaxed);
+        assert!(looks > until_found + 2, "{until_found} and {looks}");
+        for at in [until_found, looks - 1] {
+            let err = find(at).unwrap().0.into_packed().unwrap_err();
+            assert!(crate::is_search_timeout(&err), "{err}");
+        }
+        assert_eq!(find(looks).unwrap().0.into_packed().unwrap(), whole);
+        drop(eng);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn so_many_ids_can_have_scores() {
+        let dir = std::env::temp_dir().join(format!("talon_most_scores_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let eng = TalonEngine::open_or_create(&dir, IndexSchema::default()).unwrap();
+        let most = MOST_SCORES as u64;
+        let doc = |id| DocInput { id, title: "mug".into(), ..DocInput::default() };
+        eng.upsert_batch_live((1..=most).map(doc).collect()).unwrap();
+        let req = crate::parser::parse_query("mug", 20);
+        assert_eq!(eng.search_ids_scored(&req, None).unwrap().left(), most);
+        eng.flush_l0(1).unwrap();
+        eng.upsert_batch_live(vec![doc(most + 1)]).unwrap();
+        for limit in [None, Some(most + 1)] {
+            let err = eng.search_ids_scored(&req, limit).unwrap_err();
+            assert!(crate::is_search_too_large(&err), "{err}");
+        }
+        let found = eng.search_ids_scored(&req, Some(most)).unwrap();
+        assert_eq!((found.left(), found.total()), (most, most + 1));
+        assert_eq!(eng.search_ids(&req, None).unwrap().left(), most + 1);
+        drop((found, eng));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

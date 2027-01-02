@@ -39,8 +39,8 @@ pub fn take_rights(new: &Path, old: &Path) -> io::Result<()> {
 mod unix {
     use std::fs;
     use std::io;
-    use std::os::unix::fs::{chown, lchown, MetadataExt, PermissionsExt};
-    use std::path::Path;
+    use std::os::unix::fs::{fchown, lchown, MetadataExt, OpenOptionsExt, PermissionsExt};
+    use std::path::{Path, PathBuf};
 
     /// With this bit, what is made in a folder gets the group of the folder.
     const PASSES_ITS_GROUP_ON: u32 = 0o2000;
@@ -50,41 +50,51 @@ mod unix {
         pub(super) static NO_CHOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
-    fn take_group(new: &Path, old: &fs::Metadata) -> io::Result<()> {
-        if fs::metadata(new)?.gid() == old.gid() {
+    /// The new folder itself. Another user can own the folder around it, and could put a link to something else
+    /// in its place before its rights are changed.
+    fn open_dir(new: &Path) -> io::Result<fs::File> {
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(new)
+    }
+
+    fn take_group(new: &fs::File, old: &fs::Metadata) -> io::Result<()> {
+        if new.metadata()?.gid() == old.gid() {
             return Ok(());
         }
         #[cfg(test)]
         if NO_CHOWN.get() {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        chown(new, None, Some(old.gid()))
+        fchown(new, None, Some(old.gid()))
     }
 
     /// Lets what is made in the new folder have the group that it would have in the old one.
     pub(super) fn prepare_group(new: &Path, old: &Path) -> io::Result<()> {
         let old = fs::metadata(old)?;
-        take_group(new, &old)?;
+        let new = open_dir(new)?;
+        take_group(&new, &old)?;
         let passed_on = old.permissions().mode() & PASSES_ITS_GROUP_ON;
-        fs::set_permissions(new, fs::Permissions::from_mode(0o700 | passed_on))
+        new.set_permissions(fs::Permissions::from_mode(0o700 | passed_on))
     }
 
     /// Whether other users than those of the mode can enter the folder, or what is made in it gets other rights
     /// than elsewhere. On Linux both are lists, which a new folder can get from the one around it. A mode of
     /// 0700 keeps all of them out as well.
     #[cfg(target_os = "linux")]
-    fn has_access_list(dir: &Path) -> io::Result<bool> {
-        use std::os::unix::ffi::OsStrExt;
+    fn has_access_list(dir: &fs::File) -> io::Result<bool> {
+        use std::os::fd::AsRawFd;
         // Some file systems tell the mode as a list of its three parts, which lets nobody else in.
         const ONLY_THE_MODE: isize = 4 + 3 * 8;
-        let dir = std::ffi::CString::new(dir.as_os_str().as_bytes())?;
         for (kind, harmless) in
             [(c"system.posix_acl_access", ONLY_THE_MODE), (c"system.posix_acl_default", -1)]
         {
             #[expect(unsafe_code, reason = "the standard library cannot read an attribute")]
-            // SAFETY: both texts end with a zero. Without room for the attribute, its length is told.
+            // SAFETY: the folder is open and the text ends with a zero. Without room for the attribute, its
+            // length is told.
             let len =
-                unsafe { libc::getxattr(dir.as_ptr(), kind.as_ptr(), std::ptr::null_mut(), 0) };
+                unsafe { libc::fgetxattr(dir.as_raw_fd(), kind.as_ptr(), std::ptr::null_mut(), 0) };
             if len > harmless {
                 return Ok(true);
             }
@@ -95,6 +105,20 @@ mod unix {
             }
         }
         Ok(false)
+    }
+
+    /// A path to what is in the open folder, also when something else has its name now.
+    fn inside(dir: &fs::File, named: &Path) -> PathBuf {
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::fd::AsRawFd;
+            let fixed = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+            if fixed.is_dir() {
+                return fixed;
+            }
+        }
+        let _ = dir;
+        named.to_owned()
     }
 
     /// Gives the folder and all in it to the user and the group of `was`, which only the administrator can do.
@@ -108,15 +132,19 @@ mod unix {
     }
 
     /// Why nobody but this user may enter the new folder, if so.
-    fn why_closed(new: &Path, old: &Path, was: &fs::Metadata) -> Option<String> {
+    fn why_closed(new: &fs::File, old: &Path, was: &fs::Metadata) -> Option<String> {
         if old.is_symlink() {
             return Some(
                 "the old folder was a link, and those around its target may be closed".into(),
             );
         }
         #[cfg(target_os = "linux")]
-        for (dir, which) in [(old, "old"), (new, "new")] {
-            match has_access_list(dir) {
+        for (dir, which) in [(None, "old"), (Some(new), "new")] {
+            let has = match dir {
+                Some(dir) => has_access_list(dir),
+                None => fs::File::open(old).and_then(|old| has_access_list(&old)),
+            };
+            match has {
                 Ok(false) => {}
                 Ok(true) => return Some(format!("the {which} folder has an access list")),
                 Err(e) => {
@@ -139,8 +167,13 @@ mod unix {
         let was = fs::metadata(old)?;
         // Or the program that searches it, under a user of its own, could not enter it after a rebuild by the
         // administrator. Another user cannot give it away, and keeps it.
-        if fs::metadata(new)?.uid() == 0 && was.uid() != 0 {
-            give(new, &was)?;
+        let named = new;
+        let new = &open_dir(named)?;
+        if new.metadata()?.uid() == 0 && was.uid() != 0 {
+            for file in fs::read_dir(inside(new, named))? {
+                give(&file?.path(), &was)?;
+            }
+            fchown(new, Some(was.uid()), Some(was.gid()))?;
         }
         if let Some(why) = why_closed(new, old, &was) {
             crate::log!(
@@ -154,11 +187,11 @@ mod unix {
     }
 
     /// Not every file system can change a mode, and there is nothing to change when it is right.
-    fn set_mode(dir: &Path, mode: u32) -> io::Result<()> {
-        if fs::metadata(dir)?.permissions().mode() & 0o7777 == mode {
+    fn set_mode(dir: &fs::File, mode: u32) -> io::Result<()> {
+        if dir.metadata()?.permissions().mode() & 0o7777 == mode {
             return Ok(());
         }
-        fs::set_permissions(dir, fs::Permissions::from_mode(mode))
+        dir.set_permissions(fs::Permissions::from_mode(mode))
     }
 }
 
@@ -264,6 +297,24 @@ mod tests {
         create_dir_for(&new, &old).unwrap();
         take_rights(&new, &old).unwrap();
         assert_eq!(fs::metadata(&new).unwrap().mode() & 0o777, 0o700);
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The user of an index that the administrator rebuilds owns the folder around it.
+    #[test]
+    fn a_link_in_the_place_of_the_new_folder_changes_nothing() {
+        let root = std::env::temp_dir().join(format!("talon_new_link_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("other")).unwrap();
+        let (old, new) = (root.join("old"), root.join("new"));
+        fs::create_dir(&old).unwrap();
+        fs::set_permissions(&old, fs::Permissions::from_mode(0o777)).unwrap();
+        fs::set_permissions(root.join("other"), fs::Permissions::from_mode(0o700)).unwrap();
+        create_dir_for(&new, &old).unwrap();
+        fs::remove_dir(&new).unwrap();
+        std::os::unix::fs::symlink("other", &new).unwrap();
+        assert!(unix::prepare_group(&new, &old).is_err() && take_rights(&new, &old).is_err());
+        assert_eq!(fs::metadata(root.join("other")).unwrap().mode() & 0o777, 0o700);
         fs::remove_dir_all(&root).unwrap();
     }
 
