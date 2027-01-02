@@ -128,19 +128,20 @@ An empty source is refused unless you allow it. `filter` limits what may be dele
 | Word | The field is |
 | --- | --- |
 | `id`, `text_id` | what identifies a document: a whole number, or a text such as a UUID. Only needed when it is not called `id` or is a text |
-| `title`, `code`, `text` | searched, from what counts most (3) to least (2.5, 1). Snippets come from `text` |
+| `title`, `heading`, `code`, `text` | searched, from what counts most (3) to least (2.75, 2.5, 1). Snippets come from `text` |
 | `html` | searched without its tags. With `title` it is a title in HTML |
 | `customer` | the whole number (0 to 4294967295) that keeps customers apart |
 | `filter`, `number`, `date` | to filter, count and sort by: texts and yes/no, numbers, dates |
 | `keep` | only returned |
+| `private` | a text on its own, or `private html`: out of searches, suggestions and returned documents unless the caller sets `include_private: true` |
 
-- At most one of `title`, `code`, `text`, and one of `filter`, `number`, `date`. The ID can only be a `title` or `code` too, and `customer` stands alone: for more, send the value in a second field. Several fields can have the same word. Any field can have a list of values.
+- At most one of `title`, `heading`, `code`, `text`, and one of `filter`, `number`, `date`. The ID can only be a `title` or `code` too, and `customer` stands alone: for more, send the value in a second field. Several fields can have the same word. Any field can have a list of values.
 - Every field comes back as it was sent. Titles with marks and snippets have no tags left, and are escaped for HTML.
 - A field that is not in the list is refused. Without `fields`, documents have `id`, `title` and `body`.
 - Another weight: `"name": { "is": "title", "weight": 5 }`.
 - Filters: `{ "brand": "Acme" }`, `["Acme", "Bolt"]` for one of them, `{ "all": [...] }`, `{ "not": ... }`, `{ "exists": false }`, and for numbers and dates `{ "min": .., "max": .. }`. A date can be a year, a month, a day or a moment: `"2026-03"`. Texts compare exactly.
 - Put the filters that you use most first in the list: documents are stored in the order of the customer, the first `filter` and the first `number` or `date`.
-- CSV has no types: values come back as text. `fields` cannot change later; rebuild.
+- CSV has no types: values come back as text. `fields` of an index on disk cannot change later; rebuild. In the browser, `TalonBrowserIndex` indexes the documents it has kept by the new `fields`.
 
 ## Nothing Found?
 1. `search("*", { limit: 1, include_docs: true })`: are there documents, and does the word stand in a field you expect?
@@ -181,7 +182,7 @@ Structured `QueryKind` (`kind` is lowercase, NOT `type`):
 - `{ "kind": "combined", "all": [...], "any": [...], "none": [...], "prefer": [...], "highlight": false }`: queries of any kind together, also nested. `all`: each must match; `any`: one or more must; `none`: none may; `prefer`: only raises. Up to `32` parts (a phrase, a pattern or a list of words is one), `256` words in all phrases, `8` deep. `highlight` only on the outermost one
 
 `filter`: conditions by the names of your fields. The customer without a value (`undefined`, `null`, `NaN`, `""`) is an error; leave the name out to search every customer. Other filters that are `undefined` are left out. Unknown names are refused with `400`.
-`SimpleSearchOptions`: `{ limit?, offset?, filter?, exclude_terms?, weights?: { <field>: <number> }, facets?, sort?, after?, need_exact_total?, enable_proximity_boost?, highlight?, highlight_pre?, highlight_post?, highlight_escape_html?, snippet_chars?, include_docs?, explain?, profile?, allow_typos?, typed_words_first?, suggest_spelling?, strict_syntax?, search_timeout_ms? }`.
+`SimpleSearchOptions`: `{ limit?, offset?, filter?, exclude_terms?, weights?: { <field>: <number> }, facets?, sort?, after?, group_by?, default_operator?, prefix_last_term?, include_private?, need_exact_total?, enable_proximity_boost?, highlight?, highlight_pre?, highlight_post?, highlight_escape_html?, snippet_chars?, include_docs?, explain?, profile?, allow_typos?, typed_words_first?, suggest_spelling?, strict_syntax?, search_timeout_ms? }`.
 - `facets: ["brand", { field: "price", buckets: [10, 50] }, { field: "added", every: "month" }]` counts values, answered in `facets` by name: `values` (`{ value, count }`, the 10 most common, or `limit` up to 1,000) or `ranges`, `lowest`, `highest`, `without_value`. A count ignores the filter on its own field.
 - `sort: ["-price", "added", "id"]` orders by a `filter`, `number` or `date`, `-` for the largest first; without a value last. For pages beyond `offset`, end it with `"id"` and pass the `next` of the answer as `after`. Without `next` no page follows; the page after a full one can be empty.
 - `offset` skips the first `offset` ranked hits (clamped `0..10_000`; `limit` clamped `1..1000`).
@@ -195,7 +196,7 @@ Structured `QueryKind` (`kind` is lowercase, NOT `type`):
 - `strict_syntax: true` (with `q`, not in a structured request or a `talonsearch/handler` route) refuses a query with a sign that has no effect: an unknown `@field`, `title:mug`, an open quote or parenthesis, `*` in quotes anywhere but at both outer ends, `"foo~1 bar"`, a dangling `AND`, `OR` or `NOT`, a field right before an exclusion or `*`, `"paid leave" (-draft)`, `"mug"~3`, a second `*`, signs in excluded parentheses, `word~3`, `*a*`, and what is easy to misread: an excluded word right after `OR` or in a list with both `AND` and `OR`. Without it the signs are left out and the words searched. Set it whenever your code writes the query; the error names the piece, its place and what to write.
 - `complete(q, { limit?, filter?, search_timeout_ms? })` completes the last word while someone types (two letters or more) and returns whole searches, best first (5; at most 20). Only words, in that form, of documents that the filter allows. Same call in every client, in process and over HTTP; in a `talonsearch/handler` route add `complete=true` to `q`, and it answers `{ completions }`.
 - `searchIndexes(["y2025", "y2026"], q or structured query, options?)` and `completeIndexes(names, q, { limit?, filter? })` on the HTTP client search several indexes with the same settings as one; each hit has `index`. In process: `TalonNativeIndex.searchIndexes({ y2025: a, y2026: b }, q)`. Python: `search_indexes`; Go: `SearchIndexes`, `SearchIndexesNative`. Never take the names from a visitor.
-- `searchIds(q or structured query, { filter?, exclude_terms?, weights?, allow_typos?, strict_syntax?, limit?, search_timeout_ms? })` (`search_ids` in Python, `SearchIDs` in Go) returns `{ ids, total_hits, similar_words? }` with the IDs of ALL matching documents, for a database that filters, sorts and pages them itself: `WHERE id = ANY($1)`. Not ranked: numbers rise (`Float64Array` in TypeScript, spread it for a database driver), text IDs have no order. All are there unless you set `limit`. `talonsearch/handler` does not offer it.
+- `searchIds(q or structured query, { filter?, exclude_terms?, weights?, allow_typos?, strict_syntax?, default_operator?, prefix_last_term?, include_private?, include_scores?, typed_words_first?, limit?, search_timeout_ms? })` (`search_ids` in Python, `SearchIDs` in Go) returns `{ ids, total_hits, similar_words? }` with the IDs of ALL matching documents, for a database that filters, sorts and pages them itself: `WHERE id = ANY($1)`. Not ranked: numbers rise (`Float64Array` in TypeScript, spread it for a database driver), text IDs have no order. All are there unless you set `limit`. `include_scores: true` gives the best first, with their `scores` beside `ids`, of up to 1,000,000. `talonsearch/handler` does not offer it.
 - Unknown options and filter names are errors.
 
 ## `talonsearch.json` + `talonsearch` CLI
@@ -221,7 +222,7 @@ Errors are `{"ok":false,"code":"<machine_code>","error":"<message>"}`.
 
 ## Databases + SQLite
 - `talonsearch serve` with a `source` follows PostgreSQL (`wal_level = logical`, a role with `REPLICATION`) and MySQL/MariaDB (`binlog_format = ROW`, `binlog_row_image = FULL`, `REPLICATION SLAVE, REPLICATION CLIENT, SELECT`).
-- Documents joined from several tables (WordPress, WooCommerce, products with variants): make a view with one row for each ID and name it, `"table": "site_search"`. It is read every minute, or as `every` says, and needs nothing but a login that can read. For changes within a second, add `"follow": {"posts": "id", "comments": "post_id"}`: one column for each table, with the ID of the document. Everything is then compared every 15 minutes, which finds the rest. `follow` needs the database's change stream; `talonsearch check` lists what is missing. A `query` works like a view. Leave out what visitors may not see. [Full examples](docs/several-tables.md).
+- Documents joined from several tables (WordPress, WooCommerce, products with variants): make a view with one row for each ID and name it, `"table": "site_search"`. It is read every minute, or as `every` says, and needs nothing but a login that can read. For changes within a second, add `"follow": {"posts": "id", "comments": "post_id"}`: one column for each table, with the ID of the document. Everything is then compared every 15 minutes, which finds the rest. `follow` needs the database's change stream; `talonsearch check` lists what is missing. A `query` works like a view, and is read every 15 minutes. Leave out what visitors may not see. [Full examples](docs/several-tables.md).
 - SQLite extension `libtalonsearch_sqlite`: `CREATE VIRTUAL TABLE docs USING talonsearch(path='./idx', fields='{"name": "title", "price": "number"}', mode='rw|ro_live')`; its columns are the fields. Then `WHERE docs MATCH '...' AND price < 20` with `score`, `snippet` and `highlighted_title`.
 
 ## Full Docs

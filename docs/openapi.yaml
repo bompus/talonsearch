@@ -1542,7 +1542,9 @@ components:
           schema:
             $ref: "#/components/schemas/ErrorResponse"
     Conflict:
-      description: Index already exists (`index_exists`).
+      description: |
+        The name is taken or still in use. Codes: `index_exists`, `alias_conflict`, `is_alias`,
+        `index_has_aliases`.
       content:
         application/json:
           schema:
@@ -1564,7 +1566,8 @@ components:
     InternalError:
       description: |
         Server or storage error. Codes: `index_damaged`, `create_failed`, `write_failed`,
-        `delete_failed`, `sync_failed`, `persist_failed`, `flush_failed`, `compact_failed`.
+        `delete_failed`, `sync_failed`, `persist_failed`, `flush_failed`, `compact_failed`,
+        `alias_persist_failed`.
       content:
         application/json:
           schema:
@@ -1572,7 +1575,8 @@ components:
     ServiceUnavailable:
       description: |
         Index or server temporarily unavailable, or search timed out. Codes: `server_busy`,
-        `index_upgrading`, `index_outdated`, `index_filling`, `index_busy`, `search_timeout`.
+        `index_upgrading`, `index_outdated`, `index_filling`, `index_busy`,
+        `index_unavailable`, `search_timeout`.
       content:
         application/json:
           schema:
