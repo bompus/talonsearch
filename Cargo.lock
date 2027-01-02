@@ -467,7 +467,7 @@ dependencies = [
 
 [[package]]
 name = "talonsearch-cdc-common"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "rustls",
  "serde",
@@ -479,7 +479,7 @@ dependencies = [
 
 [[package]]
 name = "talonsearch-cli"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "bun_malloc",
  "memchr",
@@ -497,7 +497,7 @@ dependencies = [
 
 [[package]]
 name = "talonsearch-core"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "arc-swap",
  "bitpacking",
@@ -521,7 +521,7 @@ dependencies = [
 
 [[package]]
 name = "talonsearch-ffi"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "bun_malloc",
  "parking_lot",
@@ -531,7 +531,7 @@ dependencies = [
 
 [[package]]
 name = "talonsearch-mysql-cdc"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "crc32fast",
  "ring",
@@ -546,7 +546,7 @@ dependencies = [
 
 [[package]]
 name = "talonsearch-pg-cdc"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "ring",
  "rustc-hash",
@@ -559,7 +559,7 @@ dependencies = [
 
 [[package]]
 name = "talonsearch-sqlite"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "serde_json",
  "talonsearch-core",
@@ -567,7 +567,7 @@ dependencies = [
 
 [[package]]
 name = "talonsearch-wasm"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "rustc-hash",
  "serde_json",
@@ -576,7 +576,7 @@ dependencies = [
 
 [[package]]
 name = "talonsearchd"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "arc-swap",
  "bun_malloc",

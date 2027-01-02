@@ -9,7 +9,7 @@ Zero-dependency PHP 8.1+ client for [TalonSearch](https://github.com/bompus/talo
 
 ```bash
 composer config repositories.talonsearch vcs https://github.com/bompus/talonsearch
-composer require talonsearch/talonsearch:^0.1
+composer require talonsearch/talonsearch:^0.2
 ```
 
 `TalonNativeIndex` also needs `libtalonsearch_ffi` from the matching [GitHub Release archive](https://github.com/bompus/talonsearch/releases); `TalonHttpClient` does not. See [Install](https://docs.bompus.com/talonsearch/install/).

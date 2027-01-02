@@ -8,7 +8,7 @@ Zero-dependency Go 1.22+ client with two transports:
 ## Install
 
 ```bash
-go get github.com/bompus/talonsearch/packages/go@v0.1.1
+go get github.com/bompus/talonsearch/packages/go@v0.2.0
 ```
 
 In-process search (`TalonNativeIndex`) needs cgo and `libtalonsearch_ffi` from the matching [GitHub Release archive](https://github.com/bompus/talonsearch/releases); the HTTP client needs neither. See [Install](https://docs.bompus.com/talonsearch/install/).

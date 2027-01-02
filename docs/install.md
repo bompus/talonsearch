@@ -78,7 +78,7 @@ Needs PHP 8.1 or later, with `ext-ffi` to search inside your app or `ext-curl` t
 
 ```bash
 composer config repositories.talonsearch vcs https://github.com/bompus/talonsearch
-composer require talonsearch/talonsearch:^0.1
+composer require talonsearch/talonsearch:^0.2
 ```
 
 For `TalonNativeIndex`, place `libtalonsearch_ffi` from the matching [GitHub Release archive](https://github.com/bompus/talonsearch/releases) (or a source build) in `~/.local/lib` or `/usr/local/lib`. PHP allows FFI on the command line. For a web server, set `ffi.enable=true` in `php.ini`.
@@ -88,13 +88,13 @@ For `TalonNativeIndex`, place `libtalonsearch_ffi` from the matching [GitHub Rel
 Needs Go 1.22 or later. Searching inside your app also needs cgo (a C compiler) and `libtalonsearch_ffi` from the matching [GitHub Release archive](https://github.com/bompus/talonsearch/releases); the HTTP client needs neither.
 
 ```bash
-go get github.com/bompus/talonsearch/packages/go@v0.1.1
+go get github.com/bompus/talonsearch/packages/go@v0.2.0
 ```
 
 ### Rust
 
 ```bash
-cargo add --git https://github.com/bompus/talonsearch --tag v0.1.1 talonsearch-core
+cargo add --git https://github.com/bompus/talonsearch --tag v0.2.0 talonsearch-core
 ```
 
 ```rust
@@ -129,7 +129,7 @@ cp packages/android/build/outputs/aar/talonsearch-release.aar ~/MyApp/app/libs/
 ```kotlin
 // app/build.gradle.kts
 dependencies {
-    implementation(files("libs/talonsearch-android-v0.1.1.aar")) // or talonsearch-release.aar when built from source
+    implementation(files("libs/talonsearch-android-v0.2.0.aar")) // or talonsearch-release.aar when built from source
 }
 ```
 
@@ -153,7 +153,7 @@ To build the image locally from your own release build instead (use `linux-arm64
 ```bash
 cd ~/talonsearch
 bash scripts/make-archive.sh target/release linux-x64 target/image
-docker build --build-arg VERSION=0.1.1 -t talonsearch --build-context health=docker -f docker/Dockerfile target/image
+docker build --build-arg VERSION=0.2.0 -t talonsearch --build-context health=docker -f docker/Dockerfile target/image
 ```
 
 The indexes are in the volume `talonsearch`.

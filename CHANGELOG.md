@@ -2,7 +2,7 @@
 
 What changed for users between releases of TalonSearch.
 
-## Unreleased
+## 0.2.0 - 2027-01-02
 
 The first release that you can install. If you built the code of the tag `v0.1.0` yourself, run `talonsearch upgrade`, or start the server: both build an older index again from its own texts. One that ever had both the ID 0 and the ID 18446744073709551615 has to be filled again from your own data, as `v0.1.0` could mix those two up.
 
@@ -49,7 +49,7 @@ The first release that you can install. If you built the code of the tag `v0.1.0
 
 - **In your process:** libraries for TypeScript (Bun and Node.js), Python, PHP and Go, without other dependencies. Other processes can read an index while one writes to it, and see whether its writer is up to date.
 - **In SQLite:** an extension with `CREATE VIRTUAL TABLE ... USING talonsearch(...)`, where each field in its list is a column to read, write, compare and sort by.
-- **In the browser:** `talonsearch/browser` runs the engine in a web page without a server, and the browser keeps the documents for the next visit. A page downloads 504 KiB for English documents, or 622 KiB for 28 languages and, with `cjk: true`, for searches inside Chinese, Japanese and Korean text.
+- **In the browser:** `talonsearch/browser` runs the engine in a web page without a server, and the browser keeps the documents for the next visit. A page downloads 508 KiB for English documents, or 625 KiB for 28 languages and, with `cjk: true`, for searches inside Chinese, Japanese and Korean text.
 - **Ready-made files for the browser:** `talonsearch bundle` writes an index to one `.tsb` file, and `openBundle` searches it in a web page without building it again.
 - **For static sites:** `talonsearch index-site` makes an index of a folder of HTML and Markdown.
 - **On a web page with a server:** `talonsearch/handler` makes a search route, with an `authorize` function that adds each visitor's filters. A visitor cannot change the marks of a highlight or turn its escaping off unless you allow it.

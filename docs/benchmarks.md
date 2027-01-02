@@ -227,73 +227,73 @@ In this run, a common word takes 0.001 ms in process, a Boolean OR 0.011 ms, a p
 
 ## Since v0.1.0: before and after
 
-Measured on 2026-12-31 on the same machine, both sides built with `bun run build:native` and timed with `bun run bench:quick` at 50,000 documents (Protocol v2, seed `20261220`): v0.1.0 is tag `b1421774b530`; "current" is `main` at `cf3bd5e47ba6` plus the new-feature rows in [bench/run.ts](../bench/run.ts). Times are medians, one search at a time; at this size most changes are inside run-to-run noise, so read the instruction counts under the table as the precise signal. The twelve-engine charts above are the separate 2026-12-22 to 2026-12-29 run and are not re-measured here; `bun run bench:charts` regenerates them unchanged.
+Measured on 2027-01-01 on the same machine, both sides built with `bun run build:native` and timed with `bun run bench:quick` at 50,000 documents (Protocol v2, seed `20261220`). The two versions took turns, 15 runs each. Times are the median of the runs, one search at a time; at this size most changes are inside run-to-run noise, so read the instruction counts under the table as the precise signal. The twelve-engine charts above are the separate 2026-12-22 to 2026-12-29 run and are not re-measured here; `bun run bench:charts` regenerates them unchanged.
 
-Build time went from 0.075 s to 0.071 s, and the index on disk from 8.84 MiB to 9.80 MiB (+10.9% at 50,000 documents).
+Build time stayed at 0.072 s, and the index on disk went from 8.84 MiB to 8.65 MiB (-2.1% at 50,000 documents).
 
-| Search (median, in process)    | v0.1.0 ↓ (ms) | Current ↓ (ms) | Change |
-| ------------------------------ | ------------: | -------------: | -----: |
-| Common word                    |         0.001 |          0.001 |  -8.3% |
-| Word forms                     |         0.002 |          0.002 |  -5.6% |
-| Either word                    |         0.011 |          0.011 |  -0.9% |
-| Phrase                         |         0.015 |          0.015 |  -1.4% |
-| Part of a word                 |         0.002 |          0.002 |  +0.0% |
-| Rare word                      |         0.001 |          0.001 |  +0.0% |
-| Filtered, mean of 20 customers |         0.003 |          0.003 |  -6.9% |
-| Filtered, slowest customer     |         0.004 |          0.004 |  -5.3% |
-| With a typo                    |         0.003 |          0.003 |  +4.0% |
-| With snippets                  |         0.037 |          0.038 |  +0.3% |
-| Status filter, mean            |         0.003 |          0.003 |  +0.0% |
-| Status and year, mean          |         0.003 |          0.003 |  -7.4% |
-| Year filter, mean              |         0.008 |          0.008 |  -1.3% |
+| Search (median, in process)    | v0.1.0 ↓ (ms) | v0.2.0 ↓ (ms) | Change |
+| ------------------------------ | ------------: | ------------: | -----: |
+| Common word                    |         0.001 |         0.001 |  -8.3% |
+| Word forms                     |         0.002 |         0.002 |  -5.6% |
+| Either word                    |         0.011 |         0.011 |  +1.8% |
+| Phrase                         |         0.015 |         0.015 |  -0.7% |
+| Part of a word                 |         0.002 |         0.002 |  +0.0% |
+| Rare word                      |         0.001 |         0.001 |  +0.0% |
+| Filtered, mean of 20 customers |         0.003 |         0.003 |  -6.9% |
+| Filtered, slowest customer     |         0.004 |         0.004 |  +5.4% |
+| With a typo                    |         0.002 |         0.003 |  +8.3% |
+| With snippets                  |         0.037 |         0.037 |  +1.1% |
+| Status filter, mean            |         0.003 |         0.003 |  +0.0% |
+| Status and year, mean          |         0.003 |         0.003 |  -7.4% |
+| Year filter, mean              |         0.008 |         0.008 |  -2.6% |
 
-Processor instructions per search (`bun bench/count.ts` against the v0.1.0 library, 100,000 documents; least of 300 runs per row, one core). Every row is within the harness limit of +0.5%.
+Processor instructions per search (`bun bench/count.ts` against the v0.1.0 library, 100,000 documents; least of 300 runs per row, one core). The smaller index costs some searches up to 1.8% more instructions, as the packed document numbers and word positions have to be unpacked. Searches by year and merges need 13% to 16% fewer.
 
-| Search                |         v0.1.0 |        Current |  Change |
-| --------------------- | -------------: | -------------: | ------: |
-| One word              |        138,200 |        131,600 |  -4.78% |
-| One rare word         |         57,594 |         57,353 |  -0.42% |
-| Two words             |        366,647 |        364,386 |  -0.62% |
-| Either of two words   |        528,781 |        525,215 |  -0.67% |
-| Phrase                |        727,756 |        715,276 |  -1.71% |
-| Part of a word        |        200,493 |        200,895 |  +0.20% |
-| Typo                  |        250,322 |        250,632 |  +0.12% |
-| Newest first          |        621,444 |        622,452 |  +0.16% |
-| With documents        |        485,665 |        480,153 |  -1.13% |
-| With highlights       |        940,431 |        939,346 |  -0.12% |
-| Customer filter       |        129,887 |        129,561 |  -0.25% |
-| Customer filter, most |        140,688 |        140,511 |  -0.13% |
-| Status                |         67,671 |         67,755 |  +0.12% |
-| Status, most          |         71,671 |         71,756 |  +0.12% |
-| Status and year       |         64,181 |         64,246 |  +0.10% |
-| Status and year, most |         73,786 |         73,851 |  +0.09% |
-| Year                  |         85,091 |         71,728 | -15.70% |
-| Year, most            |         97,058 |         83,714 | -13.75% |
-| Write                 |    709,194,835 |    703,960,567 |  -0.74% |
-| Merge                 | 11,517,544,041 | 10,135,376,924 | -12.00% |
+| Search                |         v0.1.0 |        v0.2.0 |  Change |
+| --------------------- | -------------: | ------------: | ------: |
+| One word              |        138,158 |       133,699 |  -3.23% |
+| One rare word         |         57,592 |        58,332 |  +1.28% |
+| Two words             |        366,644 |       373,200 |  +1.79% |
+| Either of two words   |        528,824 |       534,824 |  +1.13% |
+| Phrase                |        727,709 |       722,041 |  -0.78% |
+| Part of a word        |        200,478 |       202,382 |  +0.95% |
+| Typo                  |        250,336 |       251,582 |  +0.50% |
+| Newest first          |        621,561 |       617,323 |  -0.68% |
+| With documents        |        485,999 |       482,956 |  -0.63% |
+| With highlights       |        940,349 |       953,851 |  +1.44% |
+| Customer filter       |        129,888 |       130,414 |  +0.40% |
+| Customer filter, most |        140,697 |       141,366 |  +0.48% |
+| Status                |         67,671 |        68,033 |  +0.53% |
+| Status, most          |         71,671 |        72,034 |  +0.51% |
+| Status and year       |         64,181 |        64,529 |  +0.54% |
+| Status and year, most |         73,786 |        74,135 |  +0.47% |
+| Year                  |         85,090 |        72,012 | -15.37% |
+| Year, most            |         97,056 |        84,004 | -13.45% |
+| Write                 |    709,222,302 |   709,335,529 |  +0.02% |
+| Merge                 | 11,518,081,262 | 9,635,658,353 | -16.34% |
 
 Most memory in one process, in MiB (same harness; the gate fails above +5% and 4 MiB).
 
-| Work         | v0.1.0 | Current | Change |
-| ------------ | -----: | ------: | -----: |
-| Import       |  153.1 |   156.4 | +2.18% |
-| Own fields   |  129.7 |   129.4 | -0.16% |
-| One ID       |   80.9 |    81.3 | +0.51% |
-| One ID, own  |   63.5 |    65.4 | +3.04% |
-| Searches     |   58.8 |    60.0 | +1.98% |
-| Merge of all |  120.1 |   123.8 | +3.14% |
+| Work         | v0.1.0 | v0.2.0 | Change |
+| ------------ | -----: | -----: | -----: |
+| Import       |  152.6 |  156.1 | +2.29% |
+| Own fields   |  128.5 |  129.1 | +0.49% |
+| One ID       |   79.7 |   81.1 | +1.66% |
+| One ID, own  |   62.8 |   64.0 | +1.88% |
+| Searches     |   58.9 |   59.9 | +1.82% |
+| Merge of all |  120.5 |  120.8 | +0.22% |
 
 Features that v0.1.0 did not have have no row there; their current times at 50,000 documents are (CJK rows at 20,000 documents of CJK text, from the small index in [bench/run.ts](../bench/run.ts)):
 
-| Feature                            | Current ↓ (ms) | v0.1.0 |
-| ---------------------------------- | -------------: | ------ |
-| Grouped results (`group_by`)       |           0.85 | —      |
-| Filter: `any` branches             |          0.028 | —      |
-| Filter: nested `all`               |          0.003 | —      |
-| Filter by document ID              |          0.081 | —      |
-| Matching IDs with scores           |           0.61 | —      |
-| CJK sub-term (`検索`)              |          0.001 | —      |
-| CJK inside a compound (`京タワー`) |           0.13 | —      |
+| Feature                            | v0.2.0 ↓ (ms) | v0.1.0 |
+| ---------------------------------- | ------------: | ------ |
+| Grouped results (`group_by`)       |          0.87 | —      |
+| Filter: `any` branches             |         0.028 | —      |
+| Filter: nested `all`               |         0.003 | —      |
+| Filter by document ID              |         0.097 | —      |
+| Matching IDs with scores           |          0.64 | —      |
+| CJK sub-term (`検索`)              |         0.001 | —      |
+| CJK inside a compound (`京タワー`) |          0.14 | —      |
 
 The pre-built `.tsb` browser bundle is timed in [the browser comparison](comparison.md#in-the-browser-measured). `talonsearch index-site` has no row here: the harness has no Markdown-site corpus, and `pulldown-cmark` is not a dependency of this repository, so no like-for-like run exists yet.
 

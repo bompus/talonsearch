@@ -20,6 +20,6 @@ body:
     id: environment
     attributes:
       label: Version and environment
-      placeholder: e.g. TalonSearch 0.1.0, Rust 1.100, Bun 1.5, Linux x86_64
+      placeholder: e.g. TalonSearch 0.2.0, Rust 1.100, Bun 1.5, Linux x86_64
     validations:
       required: true

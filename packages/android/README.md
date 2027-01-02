@@ -11,5 +11,5 @@ notes.upsert(mapOf("id" to 1, "name" to "Packing list", "text" to "Tent and mug"
 val found = notes.search("mugs") { filter = mapOf("folder" to "Trips") }
 ```
 
-- [Install it](https://docs.bompus.com/talonsearch/install/#kotlin-on-android): download `talonsearch-android-v0.1.1.aar` from [GitHub Releases](https://github.com/bompus/talonsearch/releases) or build it from source.
+- [Install it](https://docs.bompus.com/talonsearch/install/#kotlin-on-android): download `talonsearch-android-v0.2.0.aar` from [GitHub Releases](https://github.com/bompus/talonsearch/releases) or build it from source.
 - [TalonSearch in an Android app](https://docs.bompus.com/talonsearch/android/): threads, errors, and what happens when Android ends the app.

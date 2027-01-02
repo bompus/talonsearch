@@ -1,6 +1,6 @@
 {
   "name": "talonsearch",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Zero-dependency TypeScript client for TalonSearch supporting universal HTTP/UDS fetch, Web/Node search handlers, and native embedded/live-reader bindings for Bun and Node.js",
   "keywords": [
     "bm25",
@@ -61,11 +61,11 @@
     "prepack": "npm run build"
   },
   "optionalDependencies": {
-    "@bompus/talonsearch-darwin-arm64": "0.1.1",
-    "@bompus/talonsearch-darwin-x64": "0.1.1",
-    "@bompus/talonsearch-linux-arm64": "0.1.1",
-    "@bompus/talonsearch-linux-x64": "0.1.1",
-    "@bompus/talonsearch-win32-x64": "0.1.1"
+    "@bompus/talonsearch-darwin-arm64": "0.2.0",
+    "@bompus/talonsearch-darwin-x64": "0.2.0",
+    "@bompus/talonsearch-linux-arm64": "0.2.0",
+    "@bompus/talonsearch-linux-x64": "0.2.0",
+    "@bompus/talonsearch-win32-x64": "0.2.0"
   },
   "engines": {
     "bun": ">=1.4.4",

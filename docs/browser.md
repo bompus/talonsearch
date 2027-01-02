@@ -172,10 +172,10 @@ The package has four engines and loads the smallest one that can do the work. Th
 
 | You call                       | Language                             | File                         | Download (KiB, Brotli) |
 | ------------------------------ | ------------------------------------ | ---------------------------- | ---------------------: |
-| `openOrCreate` / `createEmpty` | English, `"none"` or none            | `talonsearch-en.wasm`        |                    504 |
-| `openOrCreate` / `createEmpty` | Any other, or with `cjk: true`       | `talonsearch.wasm`           |                    622 |
-| `openBundle`                   | English or `"none"`, no CJK words    | `talonsearch-bundle-en.wasm` |                    557 |
-| `openBundle`                   | Any other, CJK words, or `cjk: true` | `talonsearch-bundle.wasm`    |                    674 |
+| `openOrCreate` / `createEmpty` | English, `"none"` or none            | `talonsearch-en.wasm`        |                    508 |
+| `openOrCreate` / `createEmpty` | Any other, or with `cjk: true`       | `talonsearch.wasm`           |                    625 |
+| `openBundle`                   | English or `"none"`, no CJK words    | `talonsearch-bundle-en.wasm` |                    560 |
+| `openBundle`                   | Any other, CJK words, or `cjk: true` | `talonsearch-bundle.wasm`    |                    677 |
 
 So the question is only where the index is made:
 
@@ -228,7 +228,7 @@ How long a page needs at the next visit until all kept documents can be found, a
 |    50,000 |         0.46 |        0.58 |       0.47 |            198 |           230 |          230 |
 |   100,000 |         0.86 |        1.07 |       0.94 |            331 |           361 |          382 |
 
-- **Download:** 504 to 674 KiB with Brotli, and 643 to 878 KiB with gzip, for [the engine that the page needs](#which-engine-a-page-downloads). It compiles in under 10 ms (3.2 ms in Chromium on a fast desktop computer).
+- **Download:** 508 to 677 KiB with Brotli, and 648 to 883 KiB with gzip, for [the engine that the page needs](#which-engine-a-page-downloads). It compiles in under 10 ms (3.2 ms in Chromium on a fast desktop computer).
 - **Searches** take under 1 ms each at all these sizes, with the way to the worker and back.
 - **The first visit** takes about as long as the next ones, and the download of your documents on top.
 - **More documents:** 500,000 worked in one run, but the next visit took about 5 s and 1 GB of memory. So we suggest 100,000 at most.
@@ -238,12 +238,12 @@ The documents are those of [the benchmarks](benchmarks.md), about 640 bytes each
 
 ### Static sites: the package and the pre-built bundle, measured
 
-At 10,000 of the same documents in Chromium on 2026-12-31, medians as in [the comparison](comparison.md#in-the-browser-measured):
+At 10,000 of the same documents in Chromium on 2027-01-01, medians as in [the comparison](comparison.md#in-the-browser-measured):
 
 | Measure                        | Package | Pre-built bundle |
 | ------------------------------ | ------: | ---------------: |
-| Download total ↓ (KiB, Brotli) |     976 |             1942 |
-| Next-visit open ↓ (ms)         |     106 |               30 |
-| Memory ↓ (MiB)                 |   108.4 |             55.1 |
+| Download total ↓ (KiB, Brotli) |     727 |             1711 |
+| Next-visit open ↓ (ms)         |     106 |               25 |
+| Memory ↓ (MiB)                 |   103.3 |             50.3 |
 
-The bundle downloads more — the `.tsb` is 1162 KiB against 196 KiB of documents, on 781 KiB of runtime for the package and 780 KiB for the bundle — and never re-indexes in the page. Its searches take 0.02 to 0.04 ms across six query kinds, against 0.03 to 0.10 ms for the package. The full five-engine table, with ranges and match counts, is in [the comparison](comparison.md#in-the-browser-measured); [bench/results/browser-compare.json](../bench/results/browser-compare.json) has every run, and `bun bench/browser/run.ts --engines talonsearch,talonsearch-bundle,minisearch,orama,sqlite --browsers chromium --docs 10000 --rounds 3` (after the builds in its header) does the same.
+The bundle downloads more — the `.tsb` is 1128 KiB against 196 KiB of documents, on 531 KiB of runtime for the package and 583 KiB for the bundle — and never re-indexes in the page. Its searches take 0.02 to 0.05 ms across six query kinds, against 0.03 to 0.10 ms for the package. The full five-engine table, with ranges and match counts, is in [the comparison](comparison.md#in-the-browser-measured); [bench/results/browser-compare.json](../bench/results/browser-compare.json) has every run, and `bun bench/browser/run.ts --engines talonsearch,talonsearch-bundle,minisearch,orama,sqlite --browsers chromium --docs 10000 --rounds 3` (after the builds in its header) does the same.
