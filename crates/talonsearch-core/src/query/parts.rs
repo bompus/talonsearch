@@ -316,6 +316,7 @@ impl<'a> Marker<'a> {
             };
             let lists: Vec<_> = self.numbers[part].iter().map(|&n| &places[n]).collect();
             let Some((first, others)) = lists.split_first() else { continue };
+            self.ticks.tick(1 + first.len() as u32);
             for &(at, _, start, end) in first.iter().take_while(|p| p.0 < upto) {
                 if start < free[part] {
                     continue;
