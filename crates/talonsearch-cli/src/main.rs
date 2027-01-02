@@ -1435,6 +1435,10 @@ fn search_args<'a>(
     })?;
     // A live reader works whether or not a server has the index open.
     let eng = TalonEngine::open_read_only_live(&dir)?;
+    // A field that became private stays searchable until the index is built again.
+    if idx.schema.fields.has_private() && idx.schema.fields != eng.schema().fields {
+        cfg.refuse_changed_settings(idx, eng.schema())?;
+    }
     if idx.schema.require_customer_filter {
         if !eng.schema().require_customer_filter {
             return Err(fail(format!(

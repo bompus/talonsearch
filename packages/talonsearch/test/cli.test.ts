@@ -1240,6 +1240,23 @@ describe("rebuild", () => {
     expect(run(dir, ["import", "a", "a.jsonl", "--rebuild"]).err).toContain("only works with");
   });
 
+  test("search and ids refuse an index from before a field was private", () => {
+    const config = (notes: string) => ({
+      indexes: { shops: { fields: { name: "title", notes } } },
+    });
+    const dir = project("private_cli", config("text"));
+    const docs = path.join(dir, "shops.jsonl");
+    fs.writeFileSync(docs, '{"id":1,"name":"enamel mug","notes":"stolen"}\n');
+    expect(run(dir, ["import", "shops", "shops.jsonl"]).code).toBe(0);
+    expect(run(dir, ["ids", "shops", "stolen"]).code).toBe(0);
+    fs.writeFileSync(path.join(dir, "talonsearch.json"), JSON.stringify(config("private")));
+    for (const command of ["search", "ids"]) {
+      const r = run(dir, [command, "shops", "stolen"]);
+      expect(r.code).not.toBe(0);
+      expect(r.err).toContain("was built with a different setting `fields`");
+    }
+  });
+
   test("search and ids refuse a non-strict index when config sets require_customer_filter, then recover after rebuild", () => {
     const dir = project("strict_cli", {
       indexes: { shops: { fields: { name: "title", shop: "customer" } } },
