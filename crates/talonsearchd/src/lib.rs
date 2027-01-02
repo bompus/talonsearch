@@ -1938,7 +1938,8 @@ fn generate_http_sync_token() -> std::io::Result<String> {
 struct AdmittedBatch {
     physical: String,
     core_sync_id: String,
-    eng: Arc<Served>,
+    /// No hold on the files either, which Windows does not delete while one is open.
+    eng: Weak<Served>,
     _arriving: ArrivingBatch,
 }
 
@@ -3763,7 +3764,7 @@ fn arriving_batch(reg: &IndexRegistry, method: &str, path: &str) -> Option<Admit
     Some(AdmittedBatch {
         physical: pin.physical,
         core_sync_id: pin.core_sync_id,
-        eng,
+        eng: Arc::downgrade(&eng),
         _arriving: arriving,
     })
 }
@@ -4237,8 +4238,11 @@ fn dispatch_http_with_admitted(
     let owned_eng: Option<(String, InFlight)>;
     let resolved_sync_id: Option<String>;
     let (idx_name, eng): (&str, &Served) = if let Some(batch) = admitted {
-        let Some(guard) = InFlight::try_enter(Arc::clone(&batch.eng)) else {
-            return reg.write_missing(json_buf, &batch.physical, "");
+        let Some(guard) = batch.eng.upgrade().and_then(InFlight::try_enter) else {
+            // Another index can have its name by now.
+            let msg = format!("index '{}' not found", batch.physical);
+            write_json_err(json_buf, "index_not_found", &msg);
+            return ("404 Not Found", None);
         };
         resolved_sync_id = Some(batch.core_sync_id.clone());
         owned_eng = Some((batch.physical.clone(), guard));
@@ -7932,7 +7936,10 @@ mod tests {
         // Waiting would hold up every other change of an index or alias, for as long as the client likes.
         assert_eq!(http_call(&reg, "DELETE", "/indexes/v1", "", b"").0, "200");
 
-        // The batch finds its index gone, and leaves `v2` untouched.
+        assert!(admitted.eng.upgrade().is_none());
+        assert_eq!(http_call(&reg, "POST", "/indexes/v1", "", b"{}").0, "201");
+
+        // The batch finds its index gone, and leaves the others untouched.
         let (mut out, plain) = (Vec::new(), (false, ids::Accepted::default()));
         let (st, _) = dispatch_http_with_admitted(
             "POST",
@@ -7947,7 +7954,10 @@ mod tests {
         );
         assert_eq!(&st[..3], "404", "{}", String::from_utf8_lossy(&out));
         drop(admitted);
-        assert_eq!(http_call(&reg, "GET", "/indexes/v2/stats", "", b"").1["documents"], 0);
+        for name in ["v1", "v2"] {
+            let stats = http_call(&reg, "GET", &format!("/indexes/{name}/stats"), "", b"").1;
+            assert_eq!(stats["documents"], 0);
+        }
         drop(reg);
         let _ = fs::remove_dir_all(&dir);
     }

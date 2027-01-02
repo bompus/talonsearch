@@ -35,8 +35,6 @@ const BLOCK: usize = 4_096;
 const TEXTS: usize = 64;
 /// Ranked string IDs hydrated per batch when streaming scored text-ID results.
 const SCORED_TEXT_BATCH: usize = 256;
-/// JSON that a whole answer gets between two looks at the clock.
-const PIECE: usize = if cfg!(test) { 1 << 12 } else { 1 << 20 };
 /// With fewer matches than one in this many documents, sorting them is faster than going through all
 /// documents in the order of their IDs.
 const FEW: u64 = 64;
@@ -478,6 +476,15 @@ impl MatchingIds {
     /// Adds the next piece of `{"total_hits":3,"ids":[1,2,3]}` (plus `"scores":[...]` when scored)
     /// to `out`, which is then no longer than `most` bytes. Returns whether there is more.
     pub fn write_json(&mut self, out: &mut Vec<u8>, most: usize) -> io::Result<bool> {
+        self.write_json_in_time(out, most, None)
+    }
+
+    fn write_json_in_time(
+        &mut self,
+        out: &mut Vec<u8>,
+        most: usize,
+        ticks: Option<&Ticks<'_>>,
+    ) -> io::Result<bool> {
         if !std::mem::replace(&mut self.started, true) {
             out.extend(self.head_json());
             out.pop();
@@ -489,7 +496,7 @@ impl MatchingIds {
         // The end needs room, too.
         let most = most - 2;
         let has_more = if self.are_texts() {
-            self.write_texts(out, most)?
+            self.write_texts(out, most, ticks)?
         } else {
             self.write_numbers(out, most)
         };
@@ -631,8 +638,16 @@ impl MatchingIds {
         false
     }
 
-    fn write_texts(&mut self, out: &mut Vec<u8>, most: usize) -> io::Result<bool> {
+    fn write_texts(
+        &mut self,
+        out: &mut Vec<u8>,
+        most: usize,
+        ticks: Option<&Ticks<'_>>,
+    ) -> io::Result<bool> {
         while self.left > 0 {
+            if let Some(ticks) = ticks {
+                ticks.look();
+            }
             // About as many as fit, as those that do not are read again.
             let next = self.next_texts(most.saturating_sub(out.len()) / self.text_bytes + 1)?;
             let (before, mut written) = (out.len(), 0);
@@ -708,14 +723,7 @@ impl MatchingIds {
         let mut json = Vec::new();
         if let Ids::Texts { budget, .. } = &self.ids {
             budget.clone().run(|clock| {
-                let ticks = Ticks::new(clock);
-                while {
-                    let most = json.len() + PIECE;
-                    self.write_json(&mut json, most)?
-                } {
-                    ticks.look();
-                }
-                Ok(())
+                self.write_json_in_time(&mut json, usize::MAX, Some(&Ticks::new(clock)))
             })?;
         } else {
             while self.write_json(&mut json, usize::MAX)? {}
