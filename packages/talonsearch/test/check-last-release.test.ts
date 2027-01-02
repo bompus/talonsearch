@@ -57,6 +57,7 @@ function makeRepo(version = "0.2.0"): {
     path.join(ROOT, "scripts/check-last-release.ts"),
     path.join(dir, "scripts/check-last-release.ts"),
   );
+  fs.cpSync(path.join(ROOT, "bench/release-rows.ts"), path.join(dir, "bench/release-rows.ts"));
 
   const author = ["-c", "user.name=test", "-c", "user.email=test@example.com"];
   const git = (...args: string[]) => {
