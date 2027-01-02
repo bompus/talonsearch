@@ -21,7 +21,7 @@ use crate::sys::{
     SQLITE_INDEX_CONSTRAINT_ISNULL, SQLITE_INDEX_CONSTRAINT_LE, SQLITE_INDEX_CONSTRAINT_LIMIT,
     SQLITE_INDEX_CONSTRAINT_LT, SQLITE_INDEX_CONSTRAINT_MATCH, SQLITE_INDEX_CONSTRAINT_OFFSET,
     SQLITE_INDEX_SCAN_UNIQUE, SQLITE_INTEGER, SQLITE_NOMEM, SQLITE_NULL, SQLITE_OK,
-    SQLITE_READONLY, SQLITE_TEXT, SQLITE_UTF8,
+    SQLITE_OK_LOAD_PERMANENTLY, SQLITE_READONLY, SQLITE_TEXT, SQLITE_UTF8,
 };
 use serde_json::{json, Map, Number, Value};
 use std::collections::HashMap;
@@ -1777,7 +1777,13 @@ unsafe fn init_extension(
         set_err(a, pz_err_msg, "failed to register talonsearch_version() SQLite function");
         return rc2;
     }
-    SQLITE_OK
+    // Threads of the engine go on after the connection is closed, so its code has to stay. Older versions
+    // take this answer for an error.
+    if (a.libversion_number)() >= 3_014_000 {
+        SQLITE_OK_LOAD_PERMANENTLY
+    } else {
+        SQLITE_OK
+    }
 }
 
 /// Primary SQLite loadable extension entry point (`sqlite3_load_extension(..., "sqlite3_talonsearch_init")`).

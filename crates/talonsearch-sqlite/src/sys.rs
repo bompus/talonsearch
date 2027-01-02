@@ -17,6 +17,8 @@ pub type sqlite3_int64 = i64;
 pub type sqlite3_uint64 = u64;
 
 pub const SQLITE_OK: c_int = 0;
+/// As `SQLITE_OK`, and the library stays loaded. Since SQLite 3.14.
+pub const SQLITE_OK_LOAD_PERMANENTLY: c_int = 256;
 pub const SQLITE_ERROR: c_int = 1;
 pub const SQLITE_NOMEM: c_int = 7;
 pub const SQLITE_READONLY: c_int = 8;
