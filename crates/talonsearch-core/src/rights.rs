@@ -107,18 +107,19 @@ mod unix {
         Ok(false)
     }
 
-    /// A path to what is in the open folder, also when something else has its name now.
-    fn inside(dir: &fs::File, named: &Path) -> PathBuf {
+    /// A path to what is in the open folder, also when something else has its name now. macOS has none, and
+    /// Linux only with `/proc`.
+    fn inside(dir: &fs::File) -> Option<PathBuf> {
         #[cfg(target_os = "linux")]
         {
             use std::os::fd::AsRawFd;
             let fixed = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
             if fixed.is_dir() {
-                return fixed;
+                return Some(fixed);
             }
         }
         let _ = dir;
-        named.to_owned()
+        None
     }
 
     /// Gives the folder and all in it to the user and the group of `was`, which only the administrator can do.
@@ -167,13 +168,19 @@ mod unix {
         let was = fs::metadata(old)?;
         // Or the program that searches it, under a user of its own, could not enter it after a rebuild by the
         // administrator. Another user cannot give it away, and keeps it.
-        let named = new;
-        let new = &open_dir(named)?;
+        let new = &open_dir(new)?;
         if new.metadata()?.uid() == 0 && was.uid() != 0 {
-            for file in fs::read_dir(inside(new, named))? {
-                give(&file?.path(), &was)?;
+            if let Some(inside) = inside(new) {
+                for file in fs::read_dir(inside)? {
+                    give(&file?.path(), &was)?;
+                }
+                fchown(new, Some(was.uid()), Some(was.gid()))?;
+            } else {
+                crate::log!(
+                    "talonsearch: {} now belongs to the administrator. Give it back to its user by hand",
+                    old.display()
+                );
             }
-            fchown(new, Some(was.uid()), Some(was.gid()))?;
         }
         if let Some(why) = why_closed(new, old, &was) {
             crate::log!(

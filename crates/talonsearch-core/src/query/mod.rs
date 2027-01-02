@@ -56,7 +56,9 @@ use self::sorted::{Only, SortedHit};
 use self::typed::TypedWords;
 use crate::analyzer::{for_each_token_span, is_cjk_compound, lowercase, Analyzer};
 use crate::checked::whole;
-use crate::clock::{group_cap_error, Clock, GroupBudget, Ticks, LONG, MOST_GROUP_CANDIDATES};
+use crate::clock::{
+    group_cap_error, Clock, GroupBudget, Stopped, Ticks, LONG, MOST_GROUP_CANDIDATES, MOST_SCORES,
+};
 use crate::codec::{
     bm25f_score_from_qtf, from_whole_score, idf, pack_bm25f_tf, typed_gain, whole_score, TYPED,
 };
@@ -1021,7 +1023,7 @@ fn rank_scored_ids(
     l0: &L0Memtable,
     schema: &IndexSchema,
     req: &SearchRequest,
-    eff_limit: usize,
+    limit: Option<usize>,
     clock: &Clock,
 ) -> io::Result<(Vec<InternalHit>, u64, Vec<SimilarWords>)> {
     let part = Part::new(None, segments, tombstones, l0, clock);
@@ -1047,7 +1049,13 @@ fn rank_scored_ids(
         if segments.is_empty() && l0.is_empty() {
             return Ok((Vec::new(), 0, near.similar));
         }
-        let ranked = rank(part, exec_schema, also, None, (0, eff_limit), None, None);
+        let search = |most| rank(part, exec_schema, also, None, (0, most), None, None);
+        // Counts first, as ranking keeps the documents of each segment until the end.
+        let too_many = || search(0).total_hits > MOST_SCORES as u64;
+        if limit.is_none() && documents(segments, l0) > MOST_SCORES && too_many() {
+            return Err(Stopped::Scores(MOST_SCORES).into());
+        }
+        let ranked = search(limit.unwrap_or(MOST_SCORES));
         Ok((ranked.hits, ranked.total_hits, near.similar))
     })
 }

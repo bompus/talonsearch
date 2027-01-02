@@ -11,7 +11,7 @@ use super::phrase::search_l1_phrase_scored;
 use super::plan::{Plan, Planner};
 use super::{documents, has_work_for_threads, near, Cutoff};
 use crate::analyzer::{lowercase, Analyzer};
-use crate::clock::{ActiveBudget, Clock, Stopped, Ticks, MOST_SCORES};
+use crate::clock::{ActiveBudget, Clock, Ticks, MOST_SCORES};
 use crate::codec::DecodedPosBlock;
 use crate::combined::{needs_cjk_fuzzy_plan, prepare_request};
 use crate::doc::{FieldMask, FieldWeights, QueryKind, SearchRequest, SimilarWords, SortBy};
@@ -208,15 +208,11 @@ impl MatchingIds {
         let texts = engine.mapper().has_string_ids();
         let snap = engine.snap.load_full();
         let (segments, dead, l0) = (snap.segments(), snap.tombstones(), &snap.l0);
-        let max_docs = documents(segments, l0);
-        let eff_limit = match limit {
-            Some(0) => 1,
-            Some(l) => usize::try_from(l).unwrap_or(usize::MAX).min(max_docs).max(1),
-            None => max_docs.max(1),
-        }
-        .min(MOST_SCORES);
+        // One document is ranked for a limit of 0, which still gives the total.
+        let most =
+            limit.filter(|&most| most <= MOST_SCORES as u64).map(|most| most.max(1) as usize);
         let scored_req = SearchRequest {
-            limit: eff_limit,
+            limit: most.unwrap_or(MOST_SCORES),
             offset: 0,
             include_docs: false,
             need_exact_total: true,
@@ -234,10 +230,7 @@ impl MatchingIds {
         let started = std::time::Instant::now();
         let clock = scored_req.clock();
         let (mut ranked_hits, total, similar) =
-            super::rank_scored_ids(segments, dead, l0, schema, &scored_req, eff_limit, &clock)?;
-        if limit.unwrap_or(u64::MAX).min(total) > MOST_SCORES as u64 {
-            return Err(Stopped::Scores(MOST_SCORES).into());
-        }
+            super::rank_scored_ids(segments, dead, l0, schema, &scored_req, most, &clock)?;
         if limit == Some(0) {
             ranked_hits.clear();
         }
@@ -1767,6 +1760,13 @@ mod tests {
         eng.upsert_batch_live((1..=most).map(doc).collect()).unwrap();
         let req = crate::parser::parse_query("mug", 20);
         assert_eq!(eng.search_ids_scored(&req, None).unwrap().left(), most);
+        // One too many, and none of them is kept to find that out.
+        eng.upsert_batch_live(vec![doc(most + 1)]).unwrap();
+        crate::memtable::reset_l0_high_water();
+        assert!(eng.search_ids_scored(&req, None).is_err());
+        let (_, kept) = crate::memtable::l0_high_water();
+        assert!(kept <= 64, "{kept}");
+        eng.delete_batch_live(&[most + 1]).unwrap();
         eng.flush_l0(1).unwrap();
         eng.upsert_batch_live(vec![doc(most + 1)]).unwrap();
         for limit in [None, Some(most + 1)] {
@@ -1776,6 +1776,11 @@ mod tests {
         let found = eng.search_ids_scored(&req, Some(most)).unwrap();
         assert_eq!((found.left(), found.total()), (most, most + 1));
         assert_eq!(eng.search_ids(&req, None).unwrap().left(), most + 1);
+        // A replaced and a deleted document do not count.
+        eng.upsert_batch_live(vec![doc(1)]).unwrap();
+        eng.delete_batch_live(&[2]).unwrap();
+        let found = eng.search_ids_scored(&req, None).unwrap();
+        assert_eq!((found.left(), found.total()), (most, most));
         drop((found, eng));
         let _ = std::fs::remove_dir_all(&dir);
     }
