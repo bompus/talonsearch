@@ -82,7 +82,7 @@ fn add_up(query: &QueryKind, depth: usize, in_none: bool, size: &mut Size) -> Re
             }
         }
         // It is a pattern, as the text `"a*"` is `a*`.
-        if matches!(query, QueryKind::Phrase { terms, open_end: true, .. } if terms.len() == 1 && !is_cjk_compound(&terms[0]))
+        if matches!(query, QueryKind::Phrase { terms, open_start, open_end: true, .. } if terms.len() == 1 && phrase_term_expanded_len(&terms[0], *open_start) == 1)
         {
             size.words += 1;
             size.parts += 1;
@@ -1229,6 +1229,17 @@ mod tests {
 
     fn words(n: usize) -> Vec<String> {
         (0..n).map(|i| format!("w{i}")).collect()
+    }
+
+    #[test]
+    fn the_words_of_a_phrase_that_starts_with_a_mark_are_counted() {
+        for (words, is_ok) in [(3, true), (MAX_PHRASE_WORDS + 1, false)] {
+            let text = format!("\u{301}{}", "a ".repeat(words));
+            let request = read(json!({
+                "kind": "phrase", "terms": [text], "open_start": true, "open_end": true
+            }));
+            assert_eq!(request.check_size().is_ok(), is_ok, "{words} words");
+        }
     }
 
     #[test]
