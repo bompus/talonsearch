@@ -1567,6 +1567,15 @@ impl TalonEngine {
         shared_stamp: Arc<Mutex<Option<PrivateStamp>>>,
     ) -> std::io::Result<Self> {
         let priv_dir = root_dir.join("private");
+        if fs::symlink_metadata(&priv_dir).is_ok_and(|found| found.is_symlink()) {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidData,
+                format!(
+                    "'{}' is a link, and the private part of an index has to be in its own folder",
+                    priv_dir.display()
+                ),
+            ));
+        }
         if !writable {
             return Self::open_read_only_live(&priv_dir);
         }
@@ -6149,6 +6158,25 @@ mod tests {
             assert!(load(&wrong).is_err(), "byte {at}");
         }
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_private_part_that_is_a_link_is_refused() {
+        let root = std::env::temp_dir().join(format!("talon_private_link_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (dir, outside) = (root.join("index"), root.join("outside"));
+        fs::create_dir_all(&outside).unwrap();
+        let schema: IndexSchema =
+            serde_json::from_str(r#"{"fields":{"name":"title","notes":"private"}}"#).unwrap();
+        drop(TalonEngine::create_empty(&dir, schema).unwrap());
+        fs::remove_dir_all(dir.join("private")).unwrap();
+        std::os::unix::fs::symlink(&outside, dir.join("private")).unwrap();
+        for opened in [TalonEngine::open(&dir), TalonEngine::open_read_only_live(&dir)] {
+            assert!(opened.err().unwrap().to_string().contains("is a link"));
+        }
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+        fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
