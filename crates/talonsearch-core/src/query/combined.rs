@@ -1465,12 +1465,20 @@ pub(super) fn search_memory(
         }
         let Some(hi) = (table.docs.len() as u32).checked_sub(1) else { continue };
         let wanted = Wanted::new(table, &ticks, filter, exclude, FieldMask::All, None);
-        let (mut root, _) = open_plan(plan, &|_| true, &mut |part| open_in_memory(table, part));
+        let (mut root, docs) = open_plan(plan, &|_| true, &mut |part| open_in_memory(table, part));
+        let listed = wanted.listed(docs);
+        let from_on = |places: &[u32], from| places.partition_point(|&place| place < from);
         Reader::new(&ticks, Vec::new()).walk(
             &mut root,
             (0, hi),
-            Some,
-            |from, last| SlotSet::range(from & WINDOW_LAST, last & WINDOW_LAST),
+            |from| listed.map_or(Some(from), |all| all.get(from_on(all, from)).copied()),
+            |from, last| match listed {
+                Some(all) => {
+                    let here = &all[from_on(all, from)..from_on(all, last + 1)];
+                    window_of(here.iter().copied(), from & !WINDOW_LAST)
+                }
+                None => SlotSet::range(from & WINDOW_LAST, last & WINDOW_LAST),
+            },
             || 0.0,
             |place, sum| {
                 if !wanted.allows(place) {

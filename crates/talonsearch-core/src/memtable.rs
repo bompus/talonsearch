@@ -5,7 +5,7 @@ use crate::codec::{
     quantize_pseudo_tf, typed_gain, whole_score, B_BODY, B_CODE, B_HEADING, B_TITLE, TYPED,
     TYPED_GAIN,
 };
-use crate::doc::{DocInput, FacetCounts, FieldMask, FieldWeights, FilterSpec, SortBy};
+use crate::doc::{DocInput, FacetCounts, FieldMask, FieldWeights, FilterSpec, IdFilter, SortBy};
 use crate::fields::FieldList;
 use crate::infix::{HAS_ACCENTS, IN_HEADING, IN_TITLE_CODE};
 use crate::keyed::{hash_of, KeyedMap, KeyedSet, KeyedState};
@@ -24,6 +24,8 @@ use parking_lot::{Mutex, RwLock, RwLockReadGuard};
 use rayon::prelude::*;
 use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
+use std::cell::{Cell, OnceCell};
 use std::cmp::Ordering as Order;
 use std::fmt;
 use std::fs::File;
@@ -400,7 +402,7 @@ fn resolve_id_places(part: &L0Part<'_>, ids: &[u64], ticks: &Ticks<'_>) -> Vec<u
 }
 
 #[inline(never)]
-fn resolve_ids(part: &L0Part<'_>, idf: &crate::doc::IdFilter, ticks: &Ticks<'_>) -> ResolvedIds {
+fn resolve_ids(part: &L0Part<'_>, idf: &IdFilter, ticks: &Ticks<'_>) -> ResolvedIds {
     #[cfg(test)]
     ID_FILTER_RESOLVES.with(|c| c.set(c.get() + 1));
     if let Some(ref ids) = idf.ids {
@@ -442,17 +444,24 @@ fn resolve_ids(part: &L0Part<'_>, idf: &crate::doc::IdFilter, ticks: &Ticks<'_>)
     ResolvedIds::All
 }
 
+/// Looking up this many IDs of a filter takes less time than one search for the ID of a document in them.
+const FIRST_IDS: u64 = 32;
+/// Looking for one document in the list of a word takes less time than reading this many postings.
+const READ_POSTINGS: usize = 32;
+
 /// A filter as one table reads it.
 pub(crate) struct TableFilter<'a> {
     /// `None` when it allows every document.
     filter: Option<&'a FilterSpec>,
-    /// Whether it has built-in conditions beyond `tenant_id` (including `id_filter`).
+    /// Whether it has conditions beyond `tenant_id` and `id_filter`.
     has_more: bool,
-    /// Whether it has built-in conditions beyond `tenant_id` and `id_filter`.
+    /// Whether it has built-in ones among those.
     has_built_in: bool,
-    /// Pre-resolved `filter.id_filter` for this `L0Part`, populated lazily on first use so
-    /// searches with no matching posting candidates perform zero ID lookups.
-    ids: std::cell::OnceCell<Box<ResolvedIds>>,
+    /// The places of the documents in `filter.id_filter`. Looking them all up takes longer than a search
+    /// for a rare word, so `first_ids` answers for the first documents.
+    ids: OnceCell<Box<ResolvedIds>>,
+    /// How many documents `first_ids` may still answer for. `None` before the first.
+    first: Cell<Option<u32>>,
     own: Vec<(usize, Check)>,
     #[expect(
         clippy::box_collection,
@@ -471,7 +480,8 @@ impl<'a> TableFilter<'a> {
                 filter: None,
                 has_more: false,
                 has_built_in: false,
-                ids: std::cell::OnceCell::new(),
+                ids: OnceCell::new(),
+                first: Cell::new(None),
                 own: Vec::new(),
                 any: None,
                 steps: 1,
@@ -484,14 +494,15 @@ impl<'a> TableFilter<'a> {
         } else {
             None
         };
-        let has_more = !filter.has_only_customer_and_own_local();
         let has_built_in = !filter.has_only_customer_ids_and_own_local();
+        let has_more = has_built_in || !own.is_empty() || any.is_some();
         let steps = filter.steps();
         Self {
             filter: Some(filter),
             has_more,
             has_built_in,
-            ids: std::cell::OnceCell::new(),
+            ids: OnceCell::new(),
+            first: Cell::new(None),
             own,
             any,
             steps,
@@ -504,7 +515,24 @@ impl<'a> TableFilter<'a> {
     #[inline]
     pub(crate) fn included_places(&self, part: &L0Part<'_>) -> Option<&[u32]> {
         let idf = self.filter?.id_filter.as_deref()?;
-        self.ids.get_or_init(|| Box::new(resolve_ids(part, idf, self.ticks))).included_places()
+        self.resolved(part, idf).included_places()
+    }
+
+    #[inline]
+    fn resolved(&self, part: &L0Part<'_>, idf: &IdFilter) -> &ResolvedIds {
+        self.ids.get_or_init(|| Box::new(resolve_ids(part, idf, self.ticks)))
+    }
+
+    /// The postings in `list` of the documents whose IDs it lists, when those are so few that looking for
+    /// each takes less time than reading the whole list.
+    fn listed<'l>(&self, part: &L0Part<'_>, list: &'l [L0Posting]) -> Cow<'l, [L0Posting]> {
+        let ids = self.filter.and_then(|filter| filter.id_filter.as_deref()?.ids.as_ref());
+        let are_few = ids.is_some_and(|ids| ids.len() < list.len() / READ_POSTINGS);
+        let Some(places) = are_few.then(|| self.included_places(part)).flatten() else {
+            return Cow::Borrowed(list);
+        };
+        let find = |place| list.binary_search_by_key(place, |p| p.local_idx()).ok();
+        Cow::Owned(places.iter().filter_map(|place| Some(list[find(place)?])).collect())
     }
 
     /// Whether a top-level positive `ids` filter already resolved to zero live slots in this table.
@@ -518,10 +546,36 @@ impl<'a> TableFilter<'a> {
     pub(crate) fn allows(&self, part: &L0Part<'_>, place: u32) -> bool {
         self.filter.is_none_or(|filter| {
             // Most searches are for one customer, and this leaves out most documents of others.
-            let customer = part.docs[place as usize].doc.tenant_id;
-            filter.tenant_id.is_none_or(|wanted| wanted == customer)
-                && self.passes(filter, part, place)
+            filter.tenant_id.is_none_or(|wanted| wanted == part.customer_of[place as usize])
+                && filter.id_filter.as_deref().is_none_or(|idf| match self.ids.get() {
+                    Some(ids) => ids.allows(place),
+                    None => self.first_ids(idf, part, place),
+                })
+                && (!self.has_more || self.passes(filter, part, place))
         })
+    }
+
+    /// Looks for the ID of a document in the lists if they are in order, for as many documents as take a
+    /// fraction of the time of `resolve_ids`.
+    #[inline(never)]
+    fn first_ids(&self, idf: &IdFilter, part: &L0Part<'_>, place: u32) -> bool {
+        let left = self.first.get().unwrap_or_else(|| {
+            let lists = || [&idf.ids, &idf.exclude_ids].into_iter().flatten();
+            let count = lists().map(Vec::len).sum::<usize>();
+            self.ticks.tick((count / 256) as u32);
+            if lists().all(|ids| ids.is_sorted()) {
+                (count as u64 / FIRST_IDS) as u32
+            } else {
+                0
+            }
+        });
+        if left == 0 {
+            return self.resolved(part, idf).allows(place);
+        }
+        self.first.set(Some(left - 1));
+        let id = part.docs[place as usize].doc.id;
+        let has = |ids: &Vec<u64>| ids.binary_search(&id).is_ok();
+        idf.ids.as_ref().is_none_or(has) && !idf.exclude_ids.as_ref().is_some_and(has)
     }
 
     /// A call of its own, or `allows` gets too large to be inlined into the loops over documents.
@@ -531,23 +585,12 @@ impl<'a> TableFilter<'a> {
         if self.steps > 1 {
             self.ticks.tick(self.steps);
         }
-        (!self.has_more || self.passes_more(filter, part, place))
+        (!self.has_built_in || filter.matches_built_in_without_ids(&part.docs[place as usize].doc))
             && part.own.passes(place, &self.own)
             && self
                 .any
                 .as_deref()
                 .is_none_or(|groups| passes_any_table_filters(groups, part, place))
-    }
-
-    #[inline(never)]
-    fn passes_more(&self, filter: &FilterSpec, part: &L0Part<'_>, place: u32) -> bool {
-        if let Some(idf) = filter.id_filter.as_deref() {
-            if !self.ids.get_or_init(|| Box::new(resolve_ids(part, idf, self.ticks))).allows(place)
-            {
-                return false;
-            }
-        }
-        !self.has_built_in || filter.matches_built_in_without_ids(&part.docs[place as usize].doc)
     }
 }
 
@@ -2190,6 +2233,9 @@ impl L0Memtable {
                 continue;
             }
             let wanted = Wanted::new(part, &ticks, filter, exclude, field_mask, field_weights);
+            let listed: Vec<_> = lists.iter().map(|(l, _)| wanted.filter.listed(part, l)).collect();
+            let lists: Vec<Rest<'_>> =
+                listed.iter().zip(&lists).map(|(list, (_, idf))| (&**list, *idf)).collect();
             // Where each word is in what `found` gives, and the most that all words as typed add.
             let typed = typed.map(|typed| {
                 let has_list = |stem: &&String| part.postings.contains_key(*stem);
@@ -2346,6 +2392,11 @@ impl L0Memtable {
                 continue;
             }
             let wanted = Wanted::new(part, &ticks, filter, exclude, field_mask, field_weights);
+            let all: Vec<Rest<'_>> = lists.iter().flatten().copied().collect();
+            let listed: Vec<_> = all.iter().map(|(l, _)| wanted.filter.listed(part, l)).collect();
+            for (list, listed) in lists.iter_mut().flatten().zip(&listed) {
+                list.0 = listed;
+            }
             // For each group its lists, with where each word is in what `found` gives, and the most that all
             // words as typed add.
             let typed = typed.map(|typed| {
@@ -2474,6 +2525,8 @@ impl L0Memtable {
                 idfs.push(tidf);
             }
             let wanted = Wanted::new(guard, &ticks, filter, exclude, field_mask, field_weights);
+            let listed: Vec<_> = lists.iter().map(|l| wanted.filter.listed(guard, l)).collect();
+            let lists: Vec<&[L0Posting]> = listed.iter().map(|list| &**list).collect();
             let mut cursors = vec![0usize; lists.len()];
             let mut term_pos: Vec<&[u32]> = Vec::with_capacity(stems.len());
             let steps = 1 + lists.len() as u32 / 8;
@@ -3121,6 +3174,16 @@ impl<'a> Wanted<'a> {
         !self.excluded.get(place as usize).is_some_and(|&excluded| excluded)
             && self.live.as_ref().is_none_or(|live| live.has(place))
             && self.filter.allows(self.part, place)
+    }
+
+    /// The places of the documents whose IDs the filter lists, for a search that reads `postings`, unless
+    /// those are so few that asking about each takes less time.
+    pub(crate) fn listed(&self, postings: u64) -> Option<&[u32]> {
+        let ids = self.filter.filter?.id_filter.as_deref()?.ids.as_ref()?;
+        if postings <= ids.len() as u64 / FIRST_IDS {
+            return None;
+        }
+        self.filter.included_places(self.part)
     }
 
     /// The score of a word in a document, unless the document or the field it is in is not wanted.

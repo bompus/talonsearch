@@ -5,8 +5,8 @@ use crate::analyzer::{damerau_levenshtein_bounded, lowercase, Analyzer};
 use crate::codec::{from_whole_score, whole_score};
 use crate::combined::simpler_phrase;
 use crate::doc::{
-    CompleteRequest, DocInput, FieldMask, FieldWeights, FilterSpec, ParsedSearchRequest, QueryKind,
-    SearchRequest, SearchResponse, SortBy,
+    CompleteRequest, DocInput, FieldMask, FieldWeights, FilterSpec, IdFilter, ParsedSearchRequest,
+    QueryKind, SearchRequest, SearchResponse, SortBy,
 };
 use crate::memtable::canonical_key;
 use crate::parser::parse_query;
@@ -1835,6 +1835,90 @@ fn expanded_searches_give_the_same_answers_with_or_without_workers() {
         };
         assert_eq!(search(false), search(true), "{q}");
     }
+    drop(engine);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// A search in memory looks for few IDs in the lists of the words, asks about the first documents of a long
+/// list one by one, and looks up the whole list for more.
+#[test]
+fn a_list_of_ids_leaves_scores_and_order_as_they_are() {
+    check_lists_of_ids("id_lists", Vec::new());
+    check_lists_of_ids("id_lists_synonyms", vec![vec!["red".into(), "nurse".into()]]);
+}
+
+fn check_lists_of_ids(name: &str, synonyms: Vec<Vec<String>>) {
+    const IDS: usize = 1_500;
+    let mut random = Random(43);
+    let mut docs: Vec<DocInput> = (1..=IDS as u64).map(|id| random.doc(id)).collect();
+    docs[700].body = "xba".to_owned();
+    let dir = std::env::temp_dir().join(format!("talon_{name}_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let schema = IndexSchema { synonyms: synonyms.into(), ..IndexSchema::default() };
+    let engine = TalonEngine::create_empty(&dir, schema).unwrap();
+    engine.upsert(docs).unwrap();
+    // Replaced and deleted documents stay in the lists.
+    for _ in 0..2 {
+        engine.upsert((0..200).map(|at| random.doc(at * 7 + 1)).collect()).unwrap();
+        let gone: Vec<u64> = (0..40).map(|_| random.below(IDS) as u64).collect();
+        engine.delete_batch_live(&gone).unwrap();
+    }
+    let mut lists = Vec::new();
+    for length in [0, 1, 3, 10, 31, 33, 400, 3_000] {
+        let mut list: Vec<u64> = (0..length).map(|_| random.below(IDS * 2) as u64).collect();
+        lists.push(list.clone());
+        list.sort_unstable();
+        lists.push(list);
+    }
+    let ids = |ids: &[u64]| FilterSpec {
+        id_filter: Some(Box::new(IdFilter { ids: Some(ids.to_vec()), ..IdFilter::default() })),
+        ..FilterSpec::default()
+    };
+    let (mut some, mut narrow) = (0, 0);
+    for round in 0..250 {
+        let part = random.part();
+        let query = match round % 6 {
+            0 => QueryKind::MatchAll,
+            1 => terms(&["xba", "red"], false, FieldMask::All),
+            2 => terms(&["red", "leave"], true, FieldMask::All),
+            3 => combined([vec![part], vec![random.part(), random.part()], vec![], vec![]]).query,
+            _ => part,
+        };
+        let sort_by = random.one(&[SortBy::Relevance, SortBy::IdDesc, SortBy::YearDesc]);
+        let all = SearchRequest {
+            query,
+            sort_by,
+            limit: 10_000,
+            need_exact_total: true,
+            ..SearchRequest::default()
+        };
+        let every = engine.search_unclamped(&all).unwrap().hits;
+        let list = random.one(&lists);
+        let only = ids(&list);
+        let mut without = FilterSpec::default();
+        without.id_filter_mut().exclude_ids = Some(list.clone());
+        let mut both = without.clone();
+        both.id_filter_mut().ids = Some((0..IDS as u64).step_by(90).collect());
+        both.year_min = Some(2021);
+        let mut any = FilterSpec::default();
+        let live = FilterSpec { status: Some("live".to_owned()), ..FilterSpec::default() };
+        any.push_any_group(vec![only.clone(), live]);
+        for filter in [only, without, both, any] {
+            let passes = |id| filter.matches_doc(&engine.get_doc(id).unwrap().unwrap());
+            let kept = every.iter().filter(|hit| passes(hit.id));
+            let want: Vec<_> = kept.map(|hit| (hit.id, hit.score.to_bits())).collect();
+            for limit in [5, 10_000] {
+                let req = SearchRequest { filter: filter.clone(), limit, ..all.clone() };
+                let found = engine.search_unclamped(&req).unwrap();
+                let hits: Vec<_> = found.hits.iter().map(|h| (h.id, h.score.to_bits())).collect();
+                assert_eq!(hits, want[..want.len().min(limit)], "{req:?}");
+                assert_eq!(found.total_hits, want.len() as u64, "{req:?}");
+            }
+            some += usize::from(!want.is_empty());
+            narrow += usize::from(list.len() < 31 && !want.is_empty());
+        }
+    }
+    assert!(some > 500 && narrow > 150, "{some} {narrow}");
     drop(engine);
     std::fs::remove_dir_all(dir).unwrap();
 }
