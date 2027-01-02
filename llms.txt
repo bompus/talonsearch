@@ -133,7 +133,7 @@ An empty source is refused unless you allow it. `filter` limits what may be dele
 | `customer` | the whole number (0 to 4294967295) that keeps customers apart |
 | `filter`, `number`, `date` | to filter, count and sort by: texts and yes/no, numbers, dates |
 | `keep` | only returned |
-| `private` | a text on its own, or `private html`: out of searches, suggestions and returned documents unless the caller sets `include_private: true` |
+| `private` | a text on its own, or `private html`: out of searches, suggestions and the documents that a search returns unless the caller sets `include_private: true`. Reading a document by its ID returns it, so leave it out yourself before you show that document |
 
 - At most one of `title`, `heading`, `code`, `text`, and one of `filter`, `number`, `date`. The ID can only be a `title` or `code` too, and `customer` stands alone: for more, send the value in a second field. Several fields can have the same word. Any field can have a list of values.
 - Every field comes back as it was sent. Titles with marks and snippets have no tags left, and are escaped for HTML.
