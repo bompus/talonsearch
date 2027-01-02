@@ -15,6 +15,7 @@ import {
   canonicalDirPath,
   type ConfigSource,
   customerFieldName,
+  fieldsThatAre,
   readIndexConfig,
   readLiveBundleSchemaJson,
   readRequireCustomerFilter,
@@ -876,15 +877,26 @@ export function nativeIndexClass(
         if (requireCustomer && !configuredCustomer) {
           throw new Error("`require_customer_filter` requires a `customer` field in `fields`");
         }
+        const privates = fieldsThatAre("private", schema.fields);
         const index = TalonNativeIndex.openReadOnlyLive<D, Id>(dir, { libPath });
-        if (requireCustomer) {
-          let stored: IndexSchema;
+        let stored: IndexSchema | undefined;
+        if (requireCustomer || privates.length > 0) {
           try {
             stored = index.stats().schema;
           } catch (e) {
             index.close();
             throw e;
           }
+          const kept = fieldsThatAre("private", stored.fields);
+          const open = privates.find((name) => !kept.includes(name));
+          if (open !== undefined) {
+            index.close();
+            throw new Error(
+              `index '${dir}' was created before \`${open}\` was \`private\`; rebuild it to change it`,
+            );
+          }
+        }
+        if (requireCustomer && stored) {
           if (stored.require_customer_filter !== true) {
             index.close();
             throw new Error(

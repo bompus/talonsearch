@@ -46,10 +46,19 @@ export function readRequireCustomerFilter(schema: Record<string, unknown>): bool
 }
 
 export function customerFieldName(fields: unknown): string | undefined {
-  if (typeof fields !== "object" || fields === null || Array.isArray(fields)) {
-    return undefined;
+  const [found, other] = fieldsThatAre("customer", fields);
+  if (other !== undefined) {
+    throw new Error(`\`fields\` has two of \`customer\`: \`${found}\` and \`${other}\``);
   }
-  let found: string | undefined;
+  return found;
+}
+
+/** The names of the fields that are `word`, beside whatever else they are. */
+export function fieldsThatAre(word: string, fields: unknown): string[] {
+  if (typeof fields !== "object" || fields === null || Array.isArray(fields)) {
+    return [];
+  }
+  const found: string[] = [];
   for (const [name, spec] of Object.entries(fields)) {
     const words =
       typeof spec === "string"
@@ -59,11 +68,8 @@ export function customerFieldName(fields: unknown): string | undefined {
             typeof (spec as { is?: unknown }).is === "string"
           ? (spec as { is: string }).is
           : undefined;
-    if (words?.trim().split(/\s+/).includes("customer")) {
-      if (found !== undefined) {
-        throw new Error(`\`fields\` has two of \`customer\`: \`${found}\` and \`${name}\``);
-      }
-      found = name;
+    if (words?.trim().split(/\s+/).includes(word)) {
+      found.push(name);
     }
   }
   return found;

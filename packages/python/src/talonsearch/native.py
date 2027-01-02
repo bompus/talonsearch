@@ -199,19 +199,23 @@ def _read_require_customer_filter(schema: Mapping[str, Any]) -> bool:
 
 
 def _customer_field_name(fields: Any) -> str | None:
-    if not isinstance(fields, Mapping):
-        return None
-    found: str | None = None
-    for name, spec in fields.items():
+    found = _fields_that_are("customer", fields)
+    if len(found) > 1:
+        raise ValueError(f"`fields` has two of `customer`: `{found[0]}` and `{found[1]}`")
+    return found[0] if found else None
+
+
+def _fields_that_are(word: str, fields: Any) -> list[str]:
+    """The names of the fields that are ``word``, beside whatever else they are."""
+    found: list[str] = []
+    for name, spec in fields.items() if isinstance(fields, Mapping) else ():
         words = (
             spec
             if isinstance(spec, str)
             else (spec.get("is") if isinstance(spec, Mapping) else None)
         )
-        if isinstance(words, str) and "customer" in words.split():
-            if found is not None:
-                raise ValueError(f"`fields` has two of `customer`: `{found}` and `{name}`")
-            found = str(name)
+        if isinstance(words, str) and word in words.split():
+            found.append(str(name))
     return found
 
 
@@ -310,13 +314,24 @@ class TalonNativeIndex:
                 raise ValueError(
                     "`require_customer_filter` requires a `customer` field in `fields`"
                 )
+            privates = _fields_that_are("private", schema.get("fields"))
             idx = cls.open_read_only_live(index_dir, lib_path=lib_path)
-            if require_customer:
+            stored_schema: dict[str, Any] = {}
+            if require_customer or privates:
                 try:
                     stored_schema = idx.stats().get("schema") or {}
                 except Exception:
                     idx.close()
                     raise
+                kept = _fields_that_are("private", stored_schema.get("fields"))
+                for name in privates:
+                    if name not in kept:
+                        idx.close()
+                        raise RuntimeError(
+                            f"index '{index_dir}' was created before `{name}` was `private`; "
+                            "rebuild it to change it"
+                        )
+            if require_customer:
                 if stored_schema.get("require_customer_filter") is not True:
                     idx.close()
                     raise RuntimeError(

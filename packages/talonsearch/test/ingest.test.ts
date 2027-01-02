@@ -191,6 +191,25 @@ describe("mapped documents, update and sync", () => {
     expect(() => TalonNativeIndex.fromConfig("nope", { config })).toThrow("it has products");
   });
 
+  test("fromConfig readOnly refuses an index from before a field was private", () => {
+    const dir = path.join(tmpDir, "private_cfg");
+    fs.mkdirSync(dir, { recursive: true });
+    const config = path.join(dir, "talonsearch.json");
+    const write = (notes: string) =>
+      fs.writeFileSync(
+        config,
+        JSON.stringify({ indexes: { shops: { fields: { name: "title", notes } } } }),
+      );
+    write("text html");
+    TalonNativeIndex.fromConfig("shops", { config }).close();
+    write("private html");
+    const open = () => TalonNativeIndex.fromConfig("shops", { config, readOnly: true });
+    expect(open).toThrow("was created before `notes` was `private`");
+    fs.rmSync(path.join(dir, "talonsearch-data"), { recursive: true });
+    TalonNativeIndex.fromConfig("shops", { config }).close();
+    open().close();
+  });
+
   test("fromConfig readOnly enforces require_customer_filter mismatch and recovers after rebuild", () => {
     const dir = path.join(tmpDir, "strict_cfg");
     fs.mkdirSync(dir, { recursive: true });

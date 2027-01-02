@@ -62,6 +62,17 @@ func customerFieldName(fields Fields) (string, error) {
 	return found, nil
 }
 
+// privateFieldNames are the fields that only a search with IncludePrivate looks at.
+func privateFieldNames(fields Fields) []string {
+	var found []string
+	for _, f := range fields {
+		if slices.Contains(strings.Fields(f.Is), "private") {
+			found = append(found, f.Name)
+		}
+	}
+	return found
+}
+
 func parseReadOnlyCustomerConfig(schemaRaw json.RawMessage) (bool, string, error) {
 	var rawMap map[string]json.RawMessage
 	if err := json.Unmarshal(schemaRaw, &rawMap); err != nil {
@@ -116,16 +127,33 @@ func OpenReadOnlyFromConfig(name, configPath string) (*TalonNativeIndex, error) 
 	if err != nil {
 		return nil, err
 	}
+	var configured struct {
+		Fields Fields `json:"fields"`
+	}
+	if err := json.Unmarshal(schemaRaw, &configured); err != nil {
+		return nil, err
+	}
+	privates := privateFieldNames(configured.Fields)
 	idx, err := OpenReadOnlyLive(dir, nil)
 	if err != nil {
 		return nil, err
 	}
-	if requireCustomer {
-		stats, err := idx.Stats()
-		if err != nil {
+	if !requireCustomer && len(privates) == 0 {
+		return idx, nil
+	}
+	stats, err := idx.Stats()
+	if err != nil {
+		idx.Close()
+		return nil, err
+	}
+	kept := privateFieldNames(stats.Schema.Fields)
+	for _, name := range privates {
+		if !slices.Contains(kept, name) {
 			idx.Close()
-			return nil, err
+			return nil, fmt.Errorf("index '%s' was created before `%s` was `private`; rebuild it to change it", dir, name)
 		}
+	}
+	if requireCustomer {
 		if !stats.Schema.RequireCustomerFilter {
 			idx.Close()
 			return nil, fmt.Errorf("index '%s' was created without `require_customer_filter`; rebuild it to change it", dir)

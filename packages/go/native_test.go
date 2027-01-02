@@ -365,6 +365,42 @@ func TestOpenFromConfig(t *testing.T) {
 	}
 }
 
+func TestOpenReadOnlyFromConfigPrivateField(t *testing.T) {
+	dir := t.TempDir()
+	config := filepath.Join(dir, "talonsearch.json")
+	build := func(notes string) {
+		raw := `{"data_dir": "data", "indexes": {"shops": {"fields": {"name": "title", "notes": "` + notes + `"}}}}`
+		if err := os.WriteFile(config, []byte(raw), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	create := func() {
+		writer, err := OpenFromConfig("shops", config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		writer.Close()
+	}
+	build("text")
+	create()
+	build("private")
+	if r, err := OpenReadOnlyFromConfig("shops", config); err == nil {
+		r.Close()
+		t.Fatal("opened an index from before a field was private")
+	} else if !strings.Contains(err.Error(), "before `notes` was `private`") {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(filepath.Join(dir, "data")); err != nil {
+		t.Fatal(err)
+	}
+	create()
+	r, err := OpenReadOnlyFromConfig("shops", config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Close()
+}
+
 func TestOpenReadOnlyFromConfigRequireCustomerFilter(t *testing.T) {
 	dir := t.TempDir()
 	config := filepath.Join(dir, "talonsearch.json")

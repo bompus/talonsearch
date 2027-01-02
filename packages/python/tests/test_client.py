@@ -182,6 +182,17 @@ class TalonPythonClientTest(unittest.TestCase):
             with self.assertRaisesRegex(KeyError, "it has products"):
                 TalonNativeIndex.from_config("nope", config=config)
 
+            # So it does when a field became private after the index was built.
+            notes = '{"data_dir": "notes", "indexes": {"shops": {"fields": {"name": "title", "notes": "ROLE"}}}}'
+            config.write_text(notes.replace("ROLE", "text"))
+            TalonNativeIndex.from_config("shops", config=config).close()
+            config.write_text(notes.replace("ROLE", "private"))
+            with self.assertRaisesRegex(RuntimeError, "before `notes` was `private`"):
+                TalonNativeIndex.from_config("shops", config=config, read_only=True)
+            shutil.rmtree(Path(tmp) / "notes")
+            TalonNativeIndex.from_config("shops", config=config).close()
+            TalonNativeIndex.from_config("shops", config=config, read_only=True).close()
+
             # Read-only config open refuses mismatch when require_customer_filter is enabled, and recovers after rebuild.
             config.write_text(
                 '{"data_dir": "strict_data", "indexes": {"shops": {"fields": {"name": "title", "shop": "customer"}}}}'

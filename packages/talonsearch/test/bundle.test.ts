@@ -56,7 +56,7 @@ describe("TalonNativeIndex.writeBundle with fromConfig", () => {
       expect(fs.existsSync(validBundle)).toBe(true);
     }
 
-    // Marking `notes` as `private` in config without rebuilding must refuse writeBundle and create no file.
+    // With `notes` marked as `private` and no rebuild, there is no index to write a bundle from.
     for (const privateSpec of ["private", "private html", { is: "private" }]) {
       fs.writeFileSync(
         config,
@@ -67,10 +67,9 @@ describe("TalonNativeIndex.writeBundle with fromConfig", () => {
           },
         }),
       );
-      const blockedBundle = path.join(dir, "blocked-private.tsb");
-      using reader = TalonNativeIndex.fromConfig("docs", { config, readOnly: true });
-      expect(() => reader.writeBundle(blockedBundle)).toThrow(/private/);
-      expect(fs.existsSync(blockedBundle)).toBe(false);
+      expect(() => TalonNativeIndex.fromConfig("docs", { config, readOnly: true })).toThrow(
+        /private/,
+      );
     }
 
     // Changing a field role or removing a field in config without rebuilding must also refuse writeBundle.

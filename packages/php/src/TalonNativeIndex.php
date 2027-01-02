@@ -171,14 +171,26 @@ final class TalonNativeIndex
                     '`require_customer_filter` requires a `customer` field in `fields`',
                 );
             }
+            $privates = self::fieldsThatAre('private', $schema['fields'] ?? null);
             $index = self::openReadOnlyLive($dir, $libPath);
-            if ($requireCustomer) {
+            $storedSchema = [];
+            if ($requireCustomer || $privates !== []) {
                 try {
                     $storedSchema = $index->stats()['schema'] ?? [];
                 } catch (\Throwable $e) {
                     $index->close();
                     throw $e;
                 }
+                $open = array_diff($privates, self::fieldsThatAre('private', $storedSchema['fields'] ?? null));
+                if ($open !== []) {
+                    $index->close();
+                    $name = reset($open);
+                    throw new RuntimeException(
+                        "index '{$dir}' was created before `{$name}` was `private`; rebuild it to change it",
+                    );
+                }
+            }
+            if ($requireCustomer) {
                 if (($storedSchema['require_customer_filter'] ?? false) !== true) {
                     $index->close();
                     throw new RuntimeException(
@@ -218,21 +230,29 @@ final class TalonNativeIndex
 
     private static function customerFieldName(mixed $fields): ?string
     {
-        if (!is_array($fields)) {
-            return null;
+        $found = self::fieldsThatAre('customer', $fields);
+        if (count($found) > 1) {
+            throw new InvalidArgumentException(
+                "`fields` has two of `customer`: `{$found[0]}` and `{$found[1]}`",
+            );
         }
-        $found = null;
-        foreach ($fields as $name => $spec) {
+        return $found[0] ?? null;
+    }
+
+    /**
+     * The names of the fields that are `$word`, beside whatever else they are.
+     *
+     * @return list<string>
+     */
+    private static function fieldsThatAre(string $word, mixed $fields): array
+    {
+        $found = [];
+        foreach (is_array($fields) ? $fields : [] as $name => $spec) {
             $words = is_string($spec)
                 ? $spec
                 : (is_array($spec) && is_string($spec['is'] ?? null) ? $spec['is'] : null);
-            if ($words !== null && in_array('customer', preg_split('/\s+/', trim($words)) ?: [], true)) {
-                if ($found !== null) {
-                    throw new InvalidArgumentException(
-                        "`fields` has two of `customer`: `{$found}` and `{$name}`",
-                    );
-                }
-                $found = (string) $name;
+            if ($words !== null && in_array($word, preg_split('/\s+/', trim($words)) ?: [], true)) {
+                $found[] = (string) $name;
             }
         }
         return $found;
