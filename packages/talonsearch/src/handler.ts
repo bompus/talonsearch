@@ -23,6 +23,7 @@ import {
   parseStrictFilterObject,
   parseStrictUintParam,
   readBoundedText,
+  setEscape,
   SWITCHES,
 } from "./handler-input.ts";
 import { TalonHttpError, type TalonHttpClient } from "./http.ts";
@@ -527,6 +528,8 @@ export function createTalonHandler(
   const defaultLimit = clampLimit(options.defaultLimit ?? 20, 20, maxLimit);
   const maxBodyBytes = Math.max(1024, Math.floor(options.maxBodyBytes ?? 65_536));
   const corsOrigin = options.corsOrigin;
+  // As they are now: the app may change the object for the next handler.
+  const allowed = { ...options };
   const filterFields = new Set(options.filterFields);
   const facetFields = new Set(options.facetFields);
   const sortFields = new Set(options.sortFields);
@@ -609,9 +612,7 @@ export function createTalonHandler(
         for (const [name, off] of SWITCH_LIST) {
           shared[name] = parseBoolParam(name, params.get(name), off);
         }
-        if (shared.highlight_escape_html === undefined) {
-          delete shared.highlight_escape_html;
-        }
+        setEscape(shared);
         // After a space there is nothing to complete, and a trailing space ends a prefix_last_term word.
         simpleQuery = complete || shared.prefix_last_term ? rawQ : rawQ.trim();
         includeDocs = parseBoolParam("include_docs", params.get("include_docs"), false);
@@ -670,9 +671,7 @@ export function createTalonHandler(
         for (const [name, off] of SWITCH_LIST) {
           shared[name] = parseStrictBoolField(name, body[name], off);
         }
-        if (shared.highlight_escape_html === undefined) {
-          delete shared.highlight_escape_html;
-        }
+        setEscape(shared);
         includeDocs = parseStrictBoolField("include_docs", body["include_docs"], false);
         // The index says what is wrong with one of these.
         for (const name of AS_SENT) {
@@ -724,7 +723,7 @@ export function createTalonHandler(
         }
       }
 
-      const disabled = disabledOption(shared, includeDocs, options);
+      const disabled = disabledOption(shared, includeDocs, allowed);
       if (disabled) {
         return jsonResponse(403, { ok: false, ...disabled }, corsOrigin);
       }

@@ -981,7 +981,22 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
     }
   });
 
-  test("sends highlight_escape_html only when it is given over GET and POST", async () => {
+  test("keeps the permissions that it was made with", async () => {
+    const options = { allowIncludeDocs: false, allowHighlightMarkup: false, allowExplain: false };
+    const backend = {
+      search: () => ({ hits: [], total_hits: 0, total_hits_exact: true, took_ms: 0 }),
+    };
+    const first = createTalonHandler(backend, options);
+    Object.assign(options, { allowIncludeDocs: true, allowHighlightMarkup: true });
+    options.allowExplain = true;
+    const second = createTalonHandler(backend, options);
+    for (const asked of ["include_docs=true", "highlight_pre=[[", "explain=true"]) {
+      const get = () => new Request(`http://localhost/search?q=mug&${asked}`);
+      expect([(await first(get())).status, (await second(get())).status]).toEqual([403, 200]);
+    }
+  });
+
+  test("sends highlight_escape_html when it is given or something is marked", async () => {
     const seen: Record<string, unknown>[] = [];
     const seenStructured: Record<string, unknown>[] = [];
     const handler = createTalonHandler(
@@ -1033,6 +1048,8 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
       { query: { kind: "terms", terms: ["mug"] } },
       { query: { kind: "terms", terms: ["mug"] }, highlight_escape_html: false },
       { query: { kind: "terms", terms: ["mug"] }, highlight_escape_html: true },
+      { query: { kind: "terms", terms: ["mug"] }, highlight: true },
+      { q: "mug", highlight: true },
     ]) {
       expect(
         (
@@ -1046,9 +1063,10 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
         ).status,
       ).toBe(200);
     }
+    await handler(new Request("http://localhost/search?q=mug&highlight=true"));
     const sent = (all: Record<string, unknown>[]) => all.map((o) => o["highlight_escape_html"]);
-    expect(sent(seenStructured)).toEqual([undefined, false, true]);
-    expect(sent(seen)).toEqual([undefined, false, undefined, true, false]);
+    expect(sent(seenStructured)).toEqual([undefined, false, true, true]);
+    expect(sent(seen)).toEqual([undefined, false, undefined, true, false, true, true]);
     expect("highlight_escape_html" in seen[0]!).toBe(false);
   });
 

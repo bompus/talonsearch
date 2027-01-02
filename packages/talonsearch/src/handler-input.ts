@@ -110,7 +110,7 @@ export const SWITCHES = {
   need_exact_total: false,
   enable_proximity_boost: true,
   highlight: false,
-  // As the engine has it: on. Left out, ordinary searches keep the native binary fast path.
+  // On, which `setEscape` says where it matters.
   highlight_escape_html: undefined,
   explain: false,
   allow_typos: false,
@@ -496,6 +496,18 @@ export async function readBoundedText(req: Request, maxBodyBytes: number): Promi
     off += c.byteLength;
   }
   return new TextDecoder().decode(merged);
+}
+
+/**
+ * Says with marked text that it is escaped, because a server of an earlier version leaves it as it is.
+ * Ordinary searches say nothing, which keeps the native binary fast path.
+ */
+export function setEscape(shared: SimpleSearchOptions): void {
+  if (shared.highlight) {
+    shared.highlight_escape_html ??= true;
+  } else if (shared.highlight_escape_html === undefined) {
+    delete shared.highlight_escape_html;
+  }
 }
 
 /** An option that the caller sent and that the handler takes only when it is turned on. */
