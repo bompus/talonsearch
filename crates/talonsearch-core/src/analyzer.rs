@@ -641,22 +641,23 @@ impl Analyzer {
         let Some(alg) = snowball_algorithm(self.mode) else {
             return f(lower);
         };
-        EXTRA_STEMMER.with(|cell| {
+        let word = fold::with_ending(lower, self.mode);
+        // `f` can come back here, so the stemmer is free again before it runs.
+        let stemmed = EXTRA_STEMMER.with(|cell| {
             let mut slot = cell.borrow_mut();
             if slot.as_ref().is_none_or(|(m, _)| *m != self.mode) {
                 *slot = Some((self.mode, Stemmer::create(alg)));
             }
-            let word = fold::with_ending(lower, self.mode);
-            let stemmed = slot.as_ref().unwrap().1.stem(&word);
-            if stemmed.is_empty() {
-                // Some short words in Greek and Turkish are all ending, and would all be one word.
-                f(&lowercase(&word))
-            } else if stemmed.is_ascii() {
-                f(stemmed.as_ref())
-            } else {
-                f(&lowercase(&stemmed))
-            }
-        })
+            slot.as_ref().unwrap().1.stem(&word)
+        });
+        if stemmed.is_empty() {
+            // Some short words in Greek and Turkish are all ending, and would all be one word.
+            f(&lowercase(&word))
+        } else if stemmed.is_ascii() {
+            f(stemmed.as_ref())
+        } else {
+            f(&lowercase(&stemmed))
+        }
     }
 
     #[inline]
@@ -1634,6 +1635,16 @@ mod tests {
             assert_eq!(plural.as_bytes()[0], stem.as_bytes()[0]);
             english.with_stem_lower(plural, |s| assert_eq!(s, stem));
             assert_eq!(Analyzer::new(StemmerMode::None).stem_owned(plural), plural);
+        }
+    }
+
+    #[test]
+    fn a_stem_can_be_looked_up_while_another_is_used() {
+        let long = "donaudampfschifffahrtsgesellschaften";
+        for mode in [StemmerMode::German, StemmerMode::English] {
+            let analyzer = Analyzer::new(mode);
+            let inner = analyzer.with_stem_lower(long, |_| analyzer.stem_owned(long));
+            assert_eq!(inner, analyzer.stem_owned(long));
         }
     }
 
