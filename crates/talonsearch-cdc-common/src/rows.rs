@@ -579,6 +579,10 @@ fn list_items(text: &str) -> Option<Vec<Option<String>>> {
     None
 }
 
+fn is_list_of_values(value: &Value) -> bool {
+    value.as_array().is_some_and(|list| !list.iter().any(|v| v.is_array() || v.is_object()))
+}
+
 impl ColumnKind {
     fn value(self, text: &str) -> Value {
         let json = |text| -> Option<Value> { serde_json::from_str(&with_all_digits(text)).ok() };
@@ -595,7 +599,8 @@ impl ColumnKind {
                 serde_json::from_str(text).ok().filter(Value::is_number).filter(is_kept)
             }
             Self::TextOrList if !text.starts_with('[') => None,
-            Self::TextOrList => json(text).filter(Value::is_array),
+            // A list of anything else is no list of values, so it is a text that looks like one.
+            Self::TextOrList => json(text).filter(is_list_of_values),
             Self::Json => json(text),
             Self::TextList => Self::Text.list(text),
             Self::NumberList => Self::Number.list(text),
@@ -1039,6 +1044,23 @@ mod tests {
             let layout = reader.layout("t", &columns, ignore_case).unwrap();
             assert_eq!(layout.id_index(), 39);
             assert!(reader.any_column(&layout, |i| i == expected));
+        }
+    }
+
+    #[test]
+    fn a_text_is_a_list_only_when_it_lists_values() {
+        for text in [r#"["a","b"]"#, r#"["a",1,true,null]"#, "[]"] {
+            assert!(ColumnKind::TextOrList.value(text).is_array(), "{text}");
+        }
+        let schema = serde_json::from_value(json!({"fields":{"brand":"filter"}})).unwrap();
+        let reader = RowReader::for_index(&Arc::new(DocMapper::new(&schema)), None);
+        let columns = [("id", ColumnKind::Number), ("brand", ColumnKind::Text)];
+        let columns = columns.map(|(name, kind)| Column { name: name.into(), kind });
+        let layout = reader.layout("t", &columns, false).unwrap();
+        for text in ["[{}]", "[[]]", r#"["a",{"b":1}]"#, r#"[["a"]]"#, "[a]", "["] {
+            assert_eq!(ColumnKind::TextOrList.value(text), json!(text));
+            let cell = |i| Some(Cow::from(["1", text][i]));
+            reader.read_doc(&layout, cell).unwrap();
         }
     }
 
