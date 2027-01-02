@@ -37,10 +37,13 @@ pub fn take_rights(new: &Path, old: &Path) -> io::Result<()> {
 
 #[cfg(unix)]
 mod unix {
+    use std::ffi::{CString, OsStr};
     use std::fs;
     use std::io;
-    use std::os::unix::fs::{fchown, lchown, MetadataExt, OpenOptionsExt, PermissionsExt};
-    use std::path::{Path, PathBuf};
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{fchown, MetadataExt, OpenOptionsExt, PermissionsExt};
+    use std::path::Path;
 
     /// With this bit, what is made in a folder gets the group of the folder.
     const PASSES_ITS_GROUP_ON: u32 = 0o2000;
@@ -52,7 +55,7 @@ mod unix {
 
     /// The new folder itself. Another user can own the folder around it, and could put a link to something else
     /// in its place before its rights are changed.
-    fn open_dir(new: &Path) -> io::Result<fs::File> {
+    pub(super) fn open_dir(new: &Path) -> io::Result<fs::File> {
         fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
@@ -84,7 +87,6 @@ mod unix {
     /// 0700 keeps all of them out as well.
     #[cfg(target_os = "linux")]
     fn has_access_list(dir: &fs::File) -> io::Result<bool> {
-        use std::os::fd::AsRawFd;
         // Some file systems tell the mode as a list of its three parts, which lets nobody else in.
         const ONLY_THE_MODE: isize = 4 + 3 * 8;
         for (kind, harmless) in
@@ -107,29 +109,33 @@ mod unix {
         Ok(false)
     }
 
-    /// A path to what is in the open folder, also when something else has its name now. macOS has none, and
-    /// Linux only with `/proc`.
-    fn inside(dir: &fs::File) -> Option<PathBuf> {
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::fd::AsRawFd;
-            let fixed = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
-            if fixed.is_dir() {
-                return Some(fixed);
+    /// Opens what has this name in an open folder, whatever has the path of that folder now.
+    fn open_in(dir: &fs::File, name: &OsStr) -> io::Result<fs::File> {
+        let name = CString::new(name.as_bytes())?;
+        let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+        #[expect(unsafe_code, reason = "the standard library opens only by path")]
+        // SAFETY: the folder is open, the name ends with a zero, and the file has no other owner.
+        unsafe {
+            match libc::openat(dir.as_raw_fd(), name.as_ptr(), flags) {
+                -1 => Err(io::Error::last_os_error()),
+                file => Ok(fs::File::from_raw_fd(file)),
             }
         }
-        let _ = dir;
-        None
     }
 
-    /// Gives the folder and all in it to the user and the group of `was`, which only the administrator can do.
-    fn give(path: &Path, was: &fs::Metadata) -> io::Result<()> {
-        if fs::symlink_metadata(path)?.is_dir() {
-            for file in fs::read_dir(path)? {
-                give(&file?.path(), was)?;
+    /// Gives the folder and all in it to this user and group, which only the administrator can do. Of `path`
+    /// it takes only names: another user can have put something else there.
+    pub(super) fn give(dir: &fs::File, path: &Path, uid: u32, gid: u32) -> io::Result<()> {
+        for entry in fs::read_dir(path)? {
+            let name = entry?.file_name();
+            let file = open_in(dir, &name)?;
+            if file.metadata()?.is_dir() {
+                give(&file, &path.join(name), uid, gid)?;
+            } else {
+                fchown(&file, Some(uid), Some(gid))?;
             }
         }
-        lchown(path, Some(was.uid()), Some(was.gid()))
+        fchown(dir, Some(uid), Some(gid))
     }
 
     /// Why nobody but this user may enter the new folder, if so.
@@ -164,23 +170,13 @@ mod unix {
         Some(format!("the new folder could not get the group {} of the old one: {e}", was.gid()))
     }
 
-    pub(super) fn take_rights(new: &Path, old: &Path) -> io::Result<()> {
+    pub(super) fn take_rights(path: &Path, old: &Path) -> io::Result<()> {
         let was = fs::metadata(old)?;
         // Or the program that searches it, under a user of its own, could not enter it after a rebuild by the
         // administrator. Another user cannot give it away, and keeps it.
-        let new = &open_dir(new)?;
+        let new = &open_dir(path)?;
         if new.metadata()?.uid() == 0 && was.uid() != 0 {
-            if let Some(inside) = inside(new) {
-                for file in fs::read_dir(inside)? {
-                    give(&file?.path(), &was)?;
-                }
-                fchown(new, Some(was.uid()), Some(was.gid()))?;
-            } else {
-                crate::log!(
-                    "talonsearch: {} now belongs to the administrator. Give it back to its user by hand",
-                    old.display()
-                );
-            }
+            give(new, path, was.uid(), was.gid())?;
         }
         if let Some(why) = why_closed(new, old, &was) {
             crate::log!(
@@ -325,6 +321,42 @@ mod tests {
         fs::remove_dir_all(&root).unwrap();
     }
 
+    /// Also while it is given to its user, who owns the folder around it.
+    #[test]
+    fn only_what_is_in_the_open_folder_is_given_away() {
+        let root = std::env::temp_dir().join(format!("talon_give_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let (new, moved, other) = (root.join("new"), root.join("moved"), root.join("other"));
+        for dir in [&new, &other] {
+            fs::create_dir_all(dir.join("seg_1")).unwrap();
+            fs::write(dir.join("seg_1/meta.json"), "").unwrap();
+        }
+        let open = unix::open_dir(&new).unwrap();
+        fs::rename(&new, &moved).unwrap();
+        std::os::unix::fs::symlink("other", &new).unwrap();
+        let ours = fs::metadata(&other).unwrap();
+        // Anyone can give a file to another group of their own.
+        let to = other_group(ours.gid()).unwrap_or(ours.gid());
+        unix::give(&open, &new, ours.uid(), to).unwrap();
+        for name in ["", "seg_1", "seg_1/meta.json"] {
+            let group = |dir: &Path| fs::metadata(dir.join(name)).unwrap().gid();
+            assert_eq!((group(&moved), group(&other)), (to, ours.gid()), "{name}");
+        }
+        // A link in it leads nowhere, and a name that only the other one has is not found.
+        std::os::unix::fs::symlink("../other", moved.join("link")).unwrap();
+        assert!(unix::give(&open, &moved, ours.uid(), to).is_err());
+        fs::write(other.join("more"), "").unwrap();
+        assert!(unix::give(&open, &new, ours.uid(), to).is_err());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A group of this user that is not `ours`, if there is one.
+    fn other_group(ours: u32) -> Option<u32> {
+        let groups = std::process::Command::new("id").arg("-G").output().unwrap().stdout;
+        let groups = String::from_utf8(groups).unwrap();
+        groups.split_whitespace().map(|g| g.parse().unwrap()).find(|g| *g != ours)
+    }
+
     /// `talonsearch` has a test of all the rest with an index.
     #[test]
     fn a_folder_that_cannot_get_the_group_stays_closed() {
@@ -335,11 +367,8 @@ mod tests {
         fs::create_dir(&old).unwrap();
         fs::set_permissions(&old, fs::Permissions::from_mode(0o750)).unwrap();
         let ours = fs::metadata(&old).unwrap().gid();
-        let groups = std::process::Command::new("id").arg("-G").output().unwrap().stdout;
-        let groups = String::from_utf8(groups).unwrap();
-        let mut groups = groups.split_whitespace().map(|g| g.parse::<u32>().unwrap());
         // With one group only, there is no other to get.
-        if let Some(other) = groups.find(|g| *g != ours) {
+        if let Some(other) = other_group(ours) {
             std::os::unix::fs::chown(&old, None, Some(other)).unwrap();
             unix::NO_CHOWN.set(true);
             create_dir_for(&new, &old).unwrap();

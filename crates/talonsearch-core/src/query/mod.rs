@@ -1049,13 +1049,18 @@ fn rank_scored_ids(
         if segments.is_empty() && l0.is_empty() {
             return Ok((Vec::new(), 0, near.similar));
         }
-        let search = |most| rank(part, exec_schema, also, None, (0, most), None, None);
-        // Counts first, as ranking keeps the documents of each segment until the end.
-        let too_many = || search(0).total_hits > MOST_SCORES as u64;
+        let search =
+            |req: &SearchRequest, most| rank(part, exec_schema, req, None, (0, most), None, None);
+        // Counts first, as ranking keeps the documents of each segment until the end. Those that get a
+        // bonus for words that are near each other are kept also when none is asked for.
+        let too_many = || {
+            let count = SearchRequest { enable_proximity_boost: false, ..also.clone() };
+            search(&count, 0).total_hits > MOST_SCORES as u64
+        };
         if limit.is_none() && documents(segments, l0) > MOST_SCORES && too_many() {
             return Err(Stopped::Scores(MOST_SCORES).into());
         }
-        let ranked = search(limit.unwrap_or(MOST_SCORES));
+        let ranked = search(also, limit.unwrap_or(MOST_SCORES));
         Ok((ranked.hits, ranked.total_hits, near.similar))
     })
 }

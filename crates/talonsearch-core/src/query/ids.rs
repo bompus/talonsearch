@@ -1756,7 +1756,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let eng = TalonEngine::open_or_create(&dir, IndexSchema::default()).unwrap();
         let most = MOST_SCORES as u64;
-        let doc = |id| DocInput { id, title: "mug".into(), ..DocInput::default() };
+        let doc = |id| DocInput { id, title: "red tea mug".into(), ..DocInput::default() };
         eng.upsert_batch_live((1..=most).map(doc).collect()).unwrap();
         let req = crate::parser::parse_query("mug", 20);
         assert_eq!(eng.search_ids_scored(&req, None).unwrap().left(), most);
@@ -1772,6 +1772,20 @@ mod tests {
         for limit in [None, Some(most + 1)] {
             let err = eng.search_ids_scored(&req, limit).unwrap_err();
             assert!(crate::is_search_too_large(&err), "{err}");
+        }
+        // Nor for the bonus of words that are near each other.
+        for words in ["tea mug", "red tea mug"] {
+            let mut req = crate::parser::parse_query(words, 20);
+            for weights in [None, Some(crate::FieldWeights { title: 2.0, ..Default::default() })] {
+                req.field_weights = weights;
+                crate::query::scorers::reset_prox_high_water();
+                crate::memtable::reset_l0_high_water();
+                let err = eng.search_ids_scored(&req, None).unwrap_err();
+                assert!(crate::is_search_too_large(&err), "{err}");
+                let kept =
+                    (crate::query::scorers::prox_high_water(), crate::memtable::l0_high_water().1);
+                assert!(kept.0 == 0 && kept.1 <= 64, "{words}: {kept:?}");
+            }
         }
         let found = eng.search_ids_scored(&req, Some(most)).unwrap();
         assert_eq!((found.left(), found.total()), (most, most + 1));
