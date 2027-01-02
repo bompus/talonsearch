@@ -54,6 +54,28 @@ fn cjk_open_phrase_parts(text: &str, want_open_start: bool, want_open_end: bool)
     (start + end).max(1)
 }
 
+/// The word that is cut at the start of a phrase, or at its `end`, as `normalize_query` splits the phrase.
+fn cut_word(terms: &[String], open_start: bool, end: bool) -> &str {
+    let term = if end { terms.last() } else { terms.first() };
+    let Some(term) = term else { return "" };
+    let of = |text, other| {
+        let mut words = words_with_cont(text).map(|(word, _)| word);
+        if end { words.last() } else { words.next() }.unwrap_or(other)
+    };
+    if open_start && (!end || terms.len() == 1) && term.starts_with(is_cut_mark) {
+        if !cut_start_needs_expand(term) {
+            return term;
+        }
+        let (first, rest, _) = split_cut_start_marks(term);
+        return if end { of(rest, first) } else { first };
+    }
+    if is_cjk_compound(term) {
+        of(term, term)
+    } else {
+        term
+    }
+}
+
 /// How many parts a cut end of a phrase counts as. Few letters stand for so many words that each search
 /// can have only a few such ends.
 fn cut_end(letters: &str) -> usize {
@@ -121,20 +143,8 @@ fn add_up(query: &QueryKind, depth: usize, in_none: bool, size: &mut Size) -> Re
                     .sum();
                 size.words += words;
                 size.phrase_words += words;
-                let first = terms.first().filter(|_| *open_start);
-                let last = terms.last().filter(|_| *open_end);
-                let start = first.map_or(0, |t| match split_cut_start_marks(t) {
-                    (marks, ..) if cut_start_needs_expand(t) => cut_end(marks),
-                    _ if is_cjk_compound(t) => cjk_open_phrase_parts(t, true, false),
-                    _ => cut_end(t),
-                });
-                let end = last.map_or(0, |t| {
-                    if is_cjk_compound(t) {
-                        cjk_open_phrase_parts(t, false, true)
-                    } else {
-                        cut_end(t)
-                    }
-                });
+                let start = if *open_start { cut_end(cut_word(terms, true, false)) } else { 0 };
+                let end = if *open_end { cut_end(cut_word(terms, *open_start, true)) } else { 0 };
                 size.parts += (start + end).max(1);
                 return Ok(());
             }

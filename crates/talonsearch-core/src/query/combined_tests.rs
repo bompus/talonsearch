@@ -1689,6 +1689,11 @@ fn a_limit_is_the_same_for_a_search_as_text_and_as_json() {
         // The cut end is one letter of Chinese after a word.
         ("\"mily?*\"", "mily?", false, true, 4, 0x6c34),
         ("\"*?mily\"", "?mily", true, false, 4, 0x6c34),
+        // Of more letters, two make a word.
+        ("\"*水?\"", "水?", true, false, 8, 0x6c34),
+        ("\"*水火?\"", "水火?", true, false, 8, 0x6c34),
+        ("\"水火?*\"", "水火?", false, true, 8, 0x6c34),
+        ("\"mily水?*\"", "mily水?", false, true, 8, 0x6c34),
     ] {
         for count in [most, most + 1] {
             let letter = |i: usize| char::from_u32(first + i as u32).unwrap().to_string();
