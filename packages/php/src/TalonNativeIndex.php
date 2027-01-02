@@ -251,7 +251,7 @@ final class TalonNativeIndex
             $words = is_string($spec)
                 ? $spec
                 : (is_array($spec) && is_string($spec['is'] ?? null) ? $spec['is'] : null);
-            if ($words !== null && in_array($word, preg_split('/\s+/', trim($words)) ?: [], true)) {
+            if ($words !== null && in_array($word, preg_split('/[\s\x{85}\p{Z}]+/u', $words) ?: [], true)) {
                 $found[] = (string) $name;
             }
         }

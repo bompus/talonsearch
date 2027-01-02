@@ -202,9 +202,11 @@ describe("mapped documents, update and sync", () => {
       );
     write("text html");
     TalonNativeIndex.fromConfig("shops", { config }).close();
-    write("private html");
     const open = () => TalonNativeIndex.fromConfig("shops", { config, readOnly: true });
-    expect(open).toThrow("was created before `notes` was `private`");
+    for (const space of [" ", "\u0085", "\u00a0"]) {
+      write(`private${space}html`);
+      expect(open).toThrow("was created before `notes` was `private`");
+    }
     fs.rmSync(path.join(dir, "talonsearch-data"), { recursive: true });
     TalonNativeIndex.fromConfig("shops", { config }).close();
     open().close();

@@ -68,7 +68,7 @@ export function fieldsThatAre(word: string, fields: unknown): string[] {
             typeof (spec as { is?: unknown }).is === "string"
           ? (spec as { is: string }).is
           : undefined;
-    if (words?.trim().split(/\s+/).includes(word)) {
+    if (words?.split(/[\s\u0085]+/).includes(word)) {
       found.push(name);
     }
   }

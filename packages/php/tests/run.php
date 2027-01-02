@@ -684,12 +684,14 @@ try {
             $notes = static fn(string $role): string => '{"data_dir": "notes", "indexes": {"shops": {"fields": {"name": "title", "notes": "' . $role . '"}}}}';
             file_put_contents($privateCfg, $notes('text'));
             TalonNativeIndex::fromConfig('shops', $privateCfg)->close();
-            file_put_contents($privateCfg, $notes('private'));
-            try {
-                TalonNativeIndex::fromConfig('shops', $privateCfg, true);
-                assertTrue(false, 'fromConfig readOnly must reject an index from before a field was private');
-            } catch (RuntimeException $e) {
-                assertTrue(str_contains($e->getMessage(), 'before `notes` was `private`'), $e->getMessage());
+            foreach (['private', "private\u{85}html", "private\u{a0}html"] as $role) {
+                file_put_contents($privateCfg, $notes($role));
+                try {
+                    TalonNativeIndex::fromConfig('shops', $privateCfg, true);
+                    assertTrue(false, 'fromConfig readOnly must reject an index from before a field was private');
+                } catch (RuntimeException $e) {
+                    assertTrue(str_contains($e->getMessage(), 'before `notes` was `private`'), $e->getMessage());
+                }
             }
 
             $strictCfg = $tmpDir . '/strict.json';
