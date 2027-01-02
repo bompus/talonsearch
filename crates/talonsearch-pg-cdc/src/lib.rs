@@ -684,11 +684,7 @@ impl CdcProcessor {
                             // this row was never indexed and must not emit a delete.
                             return Ok(());
                         }
-                        let new_id = self
-                            .extract_engine_and_id(rel_id, &new_tuple)
-                            .ok()
-                            .flatten()
-                            .map(|(_, id)| id);
+                        let new_id = self.new_id(rel_id, &new_tuple, old_tuple.is_some())?;
                         let mut deleted = false;
                         if let Some(old_id) = old_id {
                             if new_id.as_ref() != Some(&old_id) {
@@ -729,11 +725,7 @@ impl CdcProcessor {
                     RowCheck::NeedsFetch => {
                         let fetched =
                             self.fetch_live_doc(rel_id, &new_tuple, old_tuple.as_deref())?;
-                        let new_id = self
-                            .extract_engine_and_id(rel_id, &new_tuple)
-                            .ok()
-                            .flatten()
-                            .map(|(_, id)| id);
+                        let new_id = self.new_id(rel_id, &new_tuple, old_tuple.is_some())?;
                         if let Some(doc) = fetched {
                             if let Some(old_id) =
                                 old_id.filter(|o| new_id.as_ref().is_none_or(|n| o != n))
@@ -835,6 +827,20 @@ impl CdcProcessor {
             Ok(id) => Ok(Some((rel.engine_idx, id))),
             Err(_) if has_cell && rel.reader.has_row_filter() => Ok(None),
             Err(e) => Err(e),
+        }
+    }
+
+    /// The ID of the new version of a row. Without one it is an error, unless the old version came too,
+    /// which then says what document to delete.
+    fn new_id(
+        &self,
+        rel_id: u32,
+        tuple: &[TupleValue],
+        has_old: bool,
+    ) -> io::Result<Option<DocRef>> {
+        match self.extract_representable_id(rel_id, tuple) {
+            Err(_) if has_old => Ok(None),
+            id => Ok(id?.map(|(_, id)| id)),
         }
     }
 
@@ -1911,6 +1917,20 @@ mod tests {
         .unwrap();
         assert!(engine.get_doc(2).unwrap().is_none());
         assert_eq!(proc.stats.deletes, 1);
+
+        // Without the ID there is no telling what to delete, unless the old version says it.
+        let hidden = || {
+            let text = TupleValue::Text("visible".into());
+            let mut row = tuple("2", "Live Post", text, "t", "archived", None, None, None);
+            row[0] = TupleValue::UnchangedToast;
+            row
+        };
+        let update = |old_tuple| PgOutputMsg::Update { rel_id: 10, old_tuple, new_tuple: hidden() };
+        assert!(proc.apply_message(update(None)).is_err());
+        let text = TupleValue::Text("visible".into());
+        let old = tuple("2", "Live Post", text, "t", "active", None, None, None);
+        proc.apply_message(update(Some(old))).unwrap();
+        assert_eq!(proc.stats.deletes, 2);
 
         // UPDATE non-match -> match (published 'f' -> 't') inserts id=1 into index.
         proc.apply_message(PgOutputMsg::Update {
