@@ -3,34 +3,34 @@
   "docs": 200000,
   "rawMB": 121.28,
   "threads": 12,
-  "buildSec": 0.2,
+  "buildSec": 0.204,
   "diskMB": 34.44,
   "nativeQueries": {
     "keyword_common_ms": 0.0011,
     "stemming_ms": 0.0018,
     "boolean_or_ms": 0.0114,
-    "phrase_ms": 0.015,
+    "phrase_ms": 0.0149,
     "infix_admin_ms": 0.0033,
-    "rare_term_ms": 0.0009,
+    "rare_term_ms": 0.0008,
     "filtered_acl_ms": 0.0033,
-    "filtered_acl_slowest_ms": 0.0044,
+    "filtered_acl_slowest_ms": 0.006,
     "fuzzy_typo_ms": 0.0024,
-    "snippet_ms": 0.0381,
-    "group_by_ms": 3.6307,
-    "disjunctive_any_ms": 0.0512,
+    "snippet_ms": 0.0384,
+    "group_by_ms": 3.651,
+    "disjunctive_any_ms": 0.0504,
     "disjunctive_all_ms": 0.0036,
-    "id_filter_ms": 0.1333,
-    "scored_ids_ms": 2.9063
+    "id_filter_ms": 0.1284,
+    "scored_ids_ms": 3.1657
   },
   "withoutCustomer": {
-    "buildSec": 0.2,
+    "buildSec": 0.197,
     "diskMB": 34.27,
     "status": {
-      "mean_ms": 0.0036,
-      "slowest_ms": 0.0053
+      "mean_ms": 0.0037,
+      "slowest_ms": 0.0052
     },
     "status_and_year": {
-      "mean_ms": 0.0032,
+      "mean_ms": 0.0031,
       "slowest_ms": 0.0051
     },
     "year": {
@@ -40,14 +40,14 @@
   },
   "cjk": {
     "docs": 20000,
-    "buildSec": 0.028,
+    "buildSec": 0.018,
     "diskMB": 0.64,
     "bigram_ms": 0.0012,
-    "inside_ms": 0.1353
+    "inside_ms": 0.1356
   },
   "transportP50Ms": {
     "native_embedded_ms": 0.0011,
     "hybrid_live_reader_ms": 0.001,
-    "http_unix_ms": 0.0098
+    "http_unix_ms": 0.0099
   }
 }

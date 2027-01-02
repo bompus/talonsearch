@@ -223,77 +223,113 @@ bun run bench:full    # 200k Protocol v2 corpus (121.28 MiB / 127.17 MB JSONL)
 bun run bench:charts  # regenerate all dual-theme SVGs
 ```
 
-In this run, a common word takes 0.001 ms in process, a Boolean OR 0.011 ms, a phrase 0.015 ms and 20 highlighted snippets 0.037 ms. A common word over a Unix socket takes 0.009 ms.
+In this run, a common word takes 0.001 ms in process, a Boolean OR 0.011 ms, a phrase 0.015 ms and 20 highlighted snippets 0.038 ms. A common word over a Unix socket takes 0.010 ms.
 
 ## Since v0.1.0: before and after
 
-Measured on 2027-01-01 on the same machine, both sides built with `bun run build:native` and timed with `bun run bench:quick` at 50,000 documents (Protocol v2, seed `20261220`). The two versions took turns, 15 runs each. Times are the median of the runs, one search at a time; at this size most changes are inside run-to-run noise, so read the instruction counts under the table as the precise signal. The twelve-engine charts above are the separate 2026-12-22 to 2026-12-29 run and are not re-measured here; `bun run bench:charts` regenerates them unchanged.
+Measured on 2027-01-02, with both versions on the same quiet machine: `bun bench/release-metrics.ts` runs them in turns, 10 times each, with 200,000 documents (Protocol v2). A value is the middle one of the runs, and a change compares each run with the one of the other version beside it. Every run is in [release-metrics.json](../bench/results/release-metrics.json). The comparison with other search engines above is a separate run.
 
-Build time stayed at 0.072 s, and the index on disk went from 8.84 MiB to 8.65 MiB (-2.1% at 50,000 documents).
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="version-delta-dark.svg">
+  <img alt="Bars of the change from v0.1.0 to v0.2.0 in time, memory, sizes, build time and processor instructions" src="version-delta-light.svg" width="100%">
+</picture>
 
-| Search (median, in process)    | v0.1.0 ↓ (ms) | v0.2.0 ↓ (ms) | Change |
-| ------------------------------ | ------------: | ------------: | -----: |
-| Common word                    |         0.001 |         0.001 |  -8.3% |
-| Word forms                     |         0.002 |         0.002 |  -5.6% |
-| Either word                    |         0.011 |         0.011 |  +1.8% |
-| Phrase                         |         0.015 |         0.015 |  -0.7% |
-| Part of a word                 |         0.002 |         0.002 |  +0.0% |
-| Rare word                      |         0.001 |         0.001 |  +0.0% |
-| Filtered, mean of 20 customers |         0.003 |         0.003 |  -6.9% |
-| Filtered, slowest customer     |         0.004 |         0.004 |  +5.4% |
-| With a typo                    |         0.002 |         0.003 |  +8.3% |
-| With snippets                  |         0.037 |         0.037 |  +1.1% |
-| Status filter, mean            |         0.003 |         0.003 |  +0.0% |
-| Status and year, mean          |         0.003 |         0.003 |  -7.4% |
-| Year filter, mean              |         0.008 |         0.008 |  -2.6% |
+What a user waits for:
 
-Processor instructions per search (`bun bench/count.ts` against the v0.1.0 library, 100,000 documents; least of 300 runs per row, one core). The smaller index costs some searches up to 1.8% more instructions, as the packed document numbers and word positions have to be unpacked. Searches by year and merges need 13% to 16% fewer.
+| Time                               | v0.1.0 ↓ (ms) | v0.2.0 ↓ (ms) | Change |
+| ---------------------------------- | ------------: | ------------: | -----: |
+| Index 200,000 documents            |           200 |           200 |  -0.3% |
+| Open                               |         0.125 |         0.138 | +10.5% |
+| One word                           |        0.0012 |        0.0012 |   0.0% |
+| Rare word                          |        0.0010 |        0.0010 |  +2.3% |
+| Two words                          |        0.0051 |        0.0052 |  +1.3% |
+| Either of two words                |         0.011 |         0.011 |  -0.4% |
+| Phrase                             |         0.015 |         0.014 |  -1.6% |
+| Part of a word                     |        0.0031 |        0.0031 |  +1.2% |
+| Typo                               |        0.0021 |        0.0022 |  +7.3% |
+| As you type                        |         0.012 |         0.012 |  -2.7% |
+| Newest first                       |         0.027 |         0.028 |  +1.1% |
+| Page 50                            |         0.031 |         0.030 |  -1.8% |
+| With documents                     |         0.021 |         0.021 |  -1.6% |
+| With highlights                    |         0.031 |         0.031 |  -0.6% |
+| Facets                             |         0.032 |         0.032 |  -0.7% |
+| All matching IDs                   |          1.32 |          1.06 | -19.7% |
+| 20 customers                       |         0.055 |         0.055 |  -0.8% |
+| 3 statuses                         |        0.0070 |        0.0070 |  -0.5% |
+| 5 years                            |         0.016 |         0.013 | -16.1% |
+| One document by ID                 |        0.0026 |        0.0026 |  +0.1% |
+| Write one, find it                 |        0.0078 |        0.0075 |  -4.1% |
+| Replace 10,000                     |          22.6 |          21.9 |  -3.8% |
+| Delete 10,000                      |          1.91 |          0.83 | -56.3% |
+| Merge all                          |           142 |           134 |  -6.6% |
+| Replace 100,000 in tens, merge all |           383 |           380 |  -0.2% |
 
-| Search                |         v0.1.0 |        v0.2.0 |  Change |
+Opening an index takes about 0.01 ms longer, and a search with a typo about 0.0002 ms longer.
+
+| Most memory in use                    | v0.1.0 ↓ (MiB) | v0.2.0 ↓ (MiB) | Change |
+| ------------------------------------- | -------------: | -------------: | -----: |
+| Most while indexing 200,000 documents |            271 |            277 |  +2.5% |
+| Most, all operations                  |            414 |            433 |  +4.4% |
+| Most while searching                  |             74 |             75 |  +1.2% |
+
+What you download or store. The programs grew with what this version added. The browser engine can now leave out languages:
+
+| Size                                             | v0.1.0 ↓ (KiB) | v0.2.0 ↓ (KiB) | Change |
+| ------------------------------------------------ | -------------: | -------------: | -----: |
+| Library                                          |          9,420 |         10,701 | +13.6% |
+| Library, compressed                              |          3,490 |          3,988 | +14.3% |
+| Command talonsearch                              |         12,529 |         15,027 | +19.9% |
+| Command talonsearch, compressed                  |          4,974 |          5,945 | +19.5% |
+| Server talonsearchd                              |          9,524 |         11,100 | +16.5% |
+| Server talonsearchd, compressed                  |          3,665 |          4,273 | +16.6% |
+| Browser engine, English, compressed              |            982 |            508 | -48.3% |
+| Browser engine for a bundle, English, compressed |            982 |            560 | -42.9% |
+| Browser engine, all languages, compressed        |            982 |            625 | -36.3% |
+| Index of 200,000 documents                       |         35,933 |         35,271 |  -1.8% |
+
+Building TalonSearch from its source, 3 times each. With a prebuilt package you never wait for this:
+
+| Build                                    | v0.1.0 ↓ (s) | v0.2.0 ↓ (s) | Change |
+| ---------------------------------------- | -----------: | -----------: | -----: |
+| Release build                            |          102 |          127 | +23.3% |
+| Release build after a change to the core |           96 |          121 | +26.7% |
+
+Processor instructions (`bun bench/count.ts`, 100,000 documents, one core). Fewer instructions do not always mean less time:
+
+| Work                  |         v0.1.0 |        v0.2.0 |  Change |
 | --------------------- | -------------: | ------------: | ------: |
-| One word              |        138,158 |       133,699 |  -3.23% |
+| One word              |        138,172 |       133,699 |  -3.24% |
 | One rare word         |         57,592 |        58,332 |  +1.28% |
-| Two words             |        366,644 |       373,200 |  +1.79% |
-| Either of two words   |        528,824 |       534,824 |  +1.13% |
-| Phrase                |        727,709 |       722,041 |  -0.78% |
-| Part of a word        |        200,478 |       202,382 |  +0.95% |
-| Typo                  |        250,336 |       251,582 |  +0.50% |
-| Newest first          |        621,561 |       617,323 |  -0.68% |
-| With documents        |        485,999 |       482,956 |  -0.63% |
-| With highlights       |        940,349 |       953,851 |  +1.44% |
-| Customer filter       |        129,888 |       130,414 |  +0.40% |
-| Customer filter, most |        140,697 |       141,366 |  +0.48% |
+| Two words             |        366,630 |       373,206 |  +1.79% |
+| Either of two words   |        528,815 |       534,824 |  +1.14% |
+| Phrase                |        727,742 |       722,053 |  -0.78% |
+| Part of a word        |        200,469 |       202,382 |  +0.95% |
+| Typo                  |        250,324 |       251,582 |  +0.50% |
+| Newest first          |        621,629 |       652,482 |  +4.96% |
+| With documents        |        485,984 |       482,956 |  -0.62% |
+| With highlights       |        940,397 |       953,858 |  +1.43% |
+| Customer filter       |        129,891 |       130,414 |  +0.40% |
+| Customer filter, most |        140,689 |       141,366 |  +0.48% |
 | Status                |         67,671 |        68,033 |  +0.53% |
 | Status, most          |         71,671 |        72,034 |  +0.51% |
 | Status and year       |         64,181 |        64,529 |  +0.54% |
 | Status and year, most |         73,786 |        74,135 |  +0.47% |
-| Year                  |         85,090 |        72,012 | -15.37% |
-| Year, most            |         97,056 |        84,004 | -13.45% |
-| Write                 |    709,222,302 |   709,335,529 |  +0.02% |
-| Merge                 | 11,518,081,262 | 9,635,658,353 | -16.34% |
+| Year                  |         85,091 |        72,012 | -15.37% |
+| Year, most            |         97,058 |        84,004 | -13.45% |
+| Write                 |    709,160,322 |   709,403,886 |  +0.03% |
+| Merge                 | 11,518,223,654 | 9,635,568,881 | -16.35% |
 
-Most memory in one process, in MiB (same harness; the gate fails above +5% and 4 MiB).
+What v0.1.0 could not do, with 50,000 documents (CJK: 20,000 documents of CJK text, from the small index in [bench/run.ts](../bench/run.ts)):
 
-| Work         | v0.1.0 | v0.2.0 | Change |
-| ------------ | -----: | -----: | -----: |
-| Import       |  152.6 |  156.1 | +2.29% |
-| Own fields   |  128.5 |  129.1 | +0.49% |
-| One ID       |   79.7 |   81.1 | +1.66% |
-| One ID, own  |   62.8 |   64.0 | +1.88% |
-| Searches     |   58.9 |   59.9 | +1.82% |
-| Merge of all |  120.5 |  120.8 | +0.22% |
-
-Features that v0.1.0 did not have have no row there; their current times at 50,000 documents are (CJK rows at 20,000 documents of CJK text, from the small index in [bench/run.ts](../bench/run.ts)):
-
-| Feature                            | v0.2.0 ↓ (ms) | v0.1.0 |
-| ---------------------------------- | ------------: | ------ |
-| Grouped results (`group_by`)       |          0.87 | —      |
-| Filter: `any` branches             |         0.028 | —      |
-| Filter: nested `all`               |         0.003 | —      |
-| Filter by document ID              |         0.097 | —      |
-| Matching IDs with scores           |          0.64 | —      |
-| CJK sub-term (`検索`)              |         0.001 | —      |
-| CJK inside a compound (`京タワー`) |          0.14 | —      |
+| Feature                            | v0.2.0 ↓ (ms) |
+| ---------------------------------- | ------------: |
+| Grouped results (`group_by`)       |          0.86 |
+| Filter: `any` branches             |         0.028 |
+| Filter: nested `all`               |        0.0032 |
+| Filter by document ID              |         0.093 |
+| Matching IDs with scores           |          0.72 |
+| CJK sub-term (`検索`)              |        0.0011 |
+| CJK inside a compound (`京タワー`) |         0.134 |
 
 The pre-built `.tsb` browser bundle is timed in [the browser comparison](comparison.md#in-the-browser-measured). `talonsearch index-site` has no row here: the harness has no Markdown-site corpus, and `pulldown-cmark` is not a dependency of this repository, so no like-for-like run exists yet.
 

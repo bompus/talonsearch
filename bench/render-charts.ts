@@ -546,14 +546,13 @@ ${body}
 `;
 }
 
-/** The machine-readable record behind the version-delta chart: one family per metric kind. */
+/** Instructions since the last release, and what it could not do. */
 const versionDelta = JSON.parse(
   fs.readFileSync(path.join(REPO_ROOT, "bench/results/version-delta.json"), "utf8"),
 ) as {
-  previous: { label: string; ref: string };
-  current: { label: string; ref: string };
+  current: { label: string };
   date: string;
-  docs: { timed: number; instructions: number; cjk: number };
+  docs: { instructions: number };
   instructions: {
     id: string;
     label: string;
@@ -561,16 +560,14 @@ const versionDelta = JSON.parse(
     current: number;
     changePercent: number;
   }[];
-  timed: { id: string; label: string; previousMs: number; currentMs: number }[];
-  memory: {
-    id: string;
-    label: string;
-    previousMiB: number;
-    currentMiB: number;
-    changePercent: number;
-  }[];
-  diskBuild: { id: string; label: string; unit: string; previous: number; current: number }[];
   currentOnly: { id: string; label: string; currentMs: number; docs: number }[];
+};
+/** Every run of both versions, by bench/release-metrics.ts. */
+const releaseMetrics = JSON.parse(
+  fs.readFileSync(path.join(REPO_ROOT, "bench/results/release-metrics.json"), "utf8"),
+) as {
+  previous: string;
+  rows: { name: string; kind: string; unit: string; before: number[]; after: number[] }[];
 };
 
 /** Signed percent with the rounding the tables use; a value that rounds to zero reads +0.0%. */
@@ -589,7 +586,8 @@ function fmtDeltaPct(pct: number, digits: number): string {
  */
 function makeVersionDeltaSvg(theme: "dark" | "light"): string {
   const p = PALETTES[theme];
-  const { previous, current, date, docs } = versionDelta;
+  const { current, date, docs } = versionDelta;
+  const { previous } = releaseMetrics;
   const int = (v: number): string => v.toLocaleString("en-US", { maximumFractionDigits: 0 });
   const deltaRows = <
     R extends { label: string; previous: number; current: number; changePercent?: number },
@@ -613,49 +611,47 @@ function makeVersionDeltaSvg(theme: "dark" | "light"): string {
     digits: number;
     rows: { label: string; pct: number; absolute: string }[];
   }
+  const middle = (values: number[]): number => {
+    const sorted = values.toSorted((x, y) => x - y);
+    return (sorted[(sorted.length - 1) >> 1]! + sorted[sorted.length >> 1]!) / 2;
+  };
+  const measured = (title: string, note: string, kinds: string[]): Panel => ({
+    title: `${title} (% change) ↓`,
+    note,
+    digits: 1,
+    rows: releaseMetrics.rows
+      .filter((row) => kinds.includes(row.kind))
+      .map(({ name, unit, before, after }) => {
+        const [old, now] = [middle(before), middle(after)];
+        const text = (value: number): string =>
+          unit === "ms"
+            ? value < 0.01
+              ? `${value.toFixed(4)} ms`
+              : ms(value)
+            : `${value.toLocaleString("en-US", { maximumFractionDigits: 1 })} ${unit}`;
+        return {
+          label: name[0]!.toUpperCase() + name.slice(1),
+          // Each run is compared with the run of the other version right beside it.
+          pct: middle(before.map((value, run) => (after[run]! / value - 1) * 100)),
+          absolute: `${text(old)} → ${text(now)}`,
+        };
+      })
+      .toSorted((x, y) => x.pct - y.pct),
+  });
   const panels: Panel[] = [
-    {
-      title: "Timed searches (% change) ↓",
-      note: `Median in process at ${docs.timed.toLocaleString("en-US")} documents; most changes are within run-to-run noise.`,
-      digits: 1,
-      rows: deltaRows(
-        versionDelta.timed.map((r) => ({
-          label: r.label,
-          previous: r.previousMs,
-          current: r.currentMs,
-        })),
-        (r) => `${ms(r.previous)} → ${ms(r.current)}`,
-      ),
-    },
+    measured(
+      "Time",
+      "What a user waits for, with 200,000 documents. The versions took turns, 10 runs each.",
+      ["time"],
+    ),
+    measured("Most memory in use", "With 200,000 documents, 10 runs each.", ["memory"]),
+    measured("Sizes", "Programs, browser files and the index of 200,000 documents.", ["size"]),
+    measured("Building TalonSearch", "For those who compile it themselves.", ["build", "rebuild"]),
     {
       title: "Processor instructions (% change) ↓",
-      note: `${docs.instructions.toLocaleString("en-US")} documents, one core; write and merge are single operations, not searches.`,
+      note: `${docs.instructions.toLocaleString("en-US")} documents, one core. Fewer instructions do not always mean less time.`,
       digits: 2,
       rows: deltaRows(versionDelta.instructions, (r) => `${int(r.previous)} → ${int(r.current)}`),
-    },
-    {
-      title: "Peak memory (% change) ↓",
-      note: "Most memory in one process, same count harness.",
-      digits: 2,
-      rows: deltaRows(
-        versionDelta.memory.map((r) => ({
-          label: r.label,
-          previous: r.previousMiB,
-          current: r.currentMiB,
-          changePercent: r.changePercent,
-        })),
-        (r) => `${r.previous.toFixed(1)} MiB → ${r.current.toFixed(1)} MiB`,
-      ),
-    },
-    {
-      title: "Build time and index size (% change) ↓",
-      note: `At ${docs.timed.toLocaleString("en-US")} documents; the axis is percent change and the units differ per row.`,
-      digits: 1,
-      rows: deltaRows(versionDelta.diskBuild, (r) =>
-        r.unit === "s"
-          ? `${r.previous.toFixed(3)} s → ${r.current.toFixed(3)} s`
-          : `${r.previous.toFixed(2)} MiB → ${r.current.toFixed(2)} MiB`,
-      ),
     },
   ];
   const W = 960;
@@ -742,26 +738,27 @@ ${tickText}`);
     })
     .join("\n");
   body.push(`  <rect x="16" y="${y}" width="${panelW}" height="${panelH(versionDelta.currentOnly.length) - axisH + 14}" rx="10" fill="${p.panel}" stroke="${p.border}"/>
-  <text x="32" y="${y + 26}" font-size="15" font-weight="700" fill="${p.text}">New since ${esc(previous.label)} (current only) — no baseline</text>
-  <text x="32" y="${y + 44}" font-size="11.5" fill="${p.muted}">No ${esc(previous.label)} value exists for these, so no change is shown.</text>
+  <text x="32" y="${y + 26}" font-size="15" font-weight="700" fill="${p.text}">What ${esc(previous)} could not do</text>
+  <text x="32" y="${y + 44}" font-size="11.5" fill="${p.muted}">So there is no change to show.</text>
 ${coRows}`);
   y += panelH(versionDelta.currentOnly.length) - axisH + 14 + 16;
   const H = y + 52;
-  const [timedPanel, instrPanel, memPanel, diskPanel] = panels as [Panel, Panel, Panel, Panel];
-  const at = (panel: Panel, i: number): string =>
-    `${panel.rows[i]!.label} ${fmtDeltaPct(panel.rows[i]!.pct, panel.digits)}`;
-  const desc = `Four percent-change panels plus a current-only list, each panel sorted by percent change from ${previous.label} to ${current.label.toLowerCase()}, lower is better (left of 0%). Timed searches: best ${at(timedPanel, 0)}, worst ${at(timedPanel, timedPanel.rows.length - 1)}; most are within run-to-run noise at ${int(docs.timed)} documents. Instructions: best ${at(instrPanel, 0)}, worst ${at(instrPanel, instrPanel.rows.length - 1)}. Peak memory: from ${fmtDeltaPct(memPanel.rows[0]!.pct, memPanel.digits)} to ${fmtDeltaPct(memPanel.rows.at(-1)!.pct, memPanel.digits)}. Build and disk: ${diskPanel.rows.map((r) => `${r.label} ${fmtDeltaPct(r.pct, diskPanel.digits)}`).join(", ")}. ${versionDelta.currentOnly.length} newer features are listed with current values only and no invented baseline. The tables on the page have every number.`;
+  const at = ({ rows, digits }: Panel, i: number): string =>
+    `${rows.at(i)!.label} ${fmtDeltaPct(rows.at(i)!.pct, digits)}`;
+  const ends = panels.map(
+    (panel) => `${panel.title.split(" (")[0]}: best ${at(panel, 0)}, worst ${at(panel, -1)}.`,
+  );
+  const desc = `Percent change from ${previous} to ${current.label}, lower is better (left of 0%). ${ends.join(" ")} ${versionDelta.currentOnly.length} newer features are listed with current values only. The tables on the page have every number.`;
   return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-labelledby="t d">
-  <title id="t">TalonSearch since ${esc(previous.label)}: percent change in timed searches, instructions, memory, build time and index size</title>
+  <title id="t">TalonSearch since ${esc(previous)}: percent change in time, memory, sizes, builds and instructions</title>
   <desc id="d">${esc(desc)}</desc>
   <rect width="${W}" height="${H}" rx="12" fill="${p.bg}"/>
   <g font-family="${FONT}">
-  <text x="16" y="32" font-size="19" font-weight="700" fill="${p.text}">Since ${esc(previous.label)}</text>
+  <text x="16" y="32" font-size="19" font-weight="700" fill="${p.text}">Since ${esc(previous)}</text>
   <text x="16" y="53" font-size="12.5" fill="${p.muted}">Percent change to ${esc(current.label.toLowerCase())}; left of 0% is better in every panel. Measured ${esc(date)}.</text>
 ${body.join("\n")}
-  <text x="16" y="${H - 42}" font-size="11" fill="${p.muted}">Percentages come from bench/results/version-delta.json; instruction and memory percentages use unrounded harness values.</text>
-  <text x="16" y="${H - 28}" font-size="11" fill="${p.muted}">Shown millisecond, MiB and second values are rounded as in the tables.</text>
-  <text x="16" y="${H - 14}" font-size="11" fill="${p.muted}">Instruction counts do not stand in for timed performance, memory or disk: each family above is measured separately.</text>
+  <text x="16" y="${H - 28}" font-size="11" fill="${p.muted}">Values are the middle of the runs. Changes compare each run with the one of the other version beside it.</text>
+  <text x="16" y="${H - 14}" font-size="11" fill="${p.muted}">From bench/results/release-metrics.json and bench/results/version-delta.json.</text>
   </g>
 </svg>
 `;

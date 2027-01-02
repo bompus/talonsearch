@@ -7,33 +7,28 @@
     "label": "v0.2.0",
     "ref": "v0.2.0"
   },
-  "date": "2027-01-01",
+  "date": "2027-01-02",
   "docs": {
-    "timed": 50000,
     "instructions": 100000,
-    "cjk": 20000
+    "cjk": 20000,
+    "timed": 50000
   },
   "notes": [
-    "Timed rows are medians in process from bench:quick (Protocol v2, seed 20261220) on both builds, each built with bun run build:native. The two builds took turns, 15 runs each, and each value is the median of the runs. At 50,000 documents most timed changes are within run-to-run noise; the instruction counts are the precise signal.",
-    "Instruction and peak-memory rows are from bench/count.ts against the v0.1.0 library at 100,000 documents, one core. Instruction counts do not stand in for timed performance, memory or disk; each family is measured separately.",
-    "Current is the release commit of v0.2.0. Instruction and memory rows carry changePercent from the count harness (computed from unrounded values); other percentages are computed by bench/render-charts.ts from the previous/current values here.",
-    "Rows in currentOnly have no v0.1.0 baseline; their current values are recorded and no change is shown for them."
+    "Instructions are from bench/count.ts against the library of v0.1.0, with 100,000 documents on one core. They do not stand in for time, which bench/results/release-metrics.json has, with memory, sizes and builds.",
+    "currentOnly is what v0.1.0 could not do, from bun run bench:quick: no change is shown for it."
   ],
   "regeneration": [
-    "In a clean checkout of the previous release: bun run build:native, then copy target/release/libtalonsearch_ffi.so aside.",
-    "On the previous build: bun run bench:quick (50,000 documents) and save the JSON it prints.",
-    "On the current build: bun run build:native, then bun run bench:quick and save the JSON it prints. Expect roughly two minutes per native build.",
-    "Compare instructions and peak memory: bun bench/count.ts <previous libtalonsearch_ffi.so> (it rebuilds the current library unless --no-build or --lib is given).",
-    "Assemble this file from the two bench:quick outputs and the count output: previous/current refs and labels, date, docs counts, and per-row previous/current values per family; rows with no baseline go in currentOnly.",
-    "Regenerate and verify: bun run bench:charts, bun bench/render-charts.ts --check, bun bench/check-benchmarked.mjs --docs."
+    "Record bench/results/release-metrics.json and bench/results/last-release.json as AGENTS.md, Releases, says.",
+    "Copy the instructions from bench/results/last-release.json, and the rows of currentOnly from the JSON that bun run bench:quick prints.",
+    "bun run bench:charts, bun bench/render-charts.ts --check, bun bench/check-benchmarked.mjs --docs"
   ],
   "instructions": [
     {
       "id": "one word",
       "label": "One word",
-      "previous": 138158,
+      "previous": 138172,
       "current": 133699,
-      "changePercent": -3.23
+      "changePercent": -3.24
     },
     {
       "id": "one rare word",
@@ -45,70 +40,70 @@
     {
       "id": "two words",
       "label": "Two words",
-      "previous": 366644,
-      "current": 373200,
+      "previous": 366630,
+      "current": 373206,
       "changePercent": 1.79
     },
     {
       "id": "either of two words",
       "label": "Either of two words",
-      "previous": 528824,
+      "previous": 528815,
       "current": 534824,
-      "changePercent": 1.13
+      "changePercent": 1.14
     },
     {
       "id": "phrase",
       "label": "Phrase",
-      "previous": 727709,
-      "current": 722041,
+      "previous": 727742,
+      "current": 722053,
       "changePercent": -0.78
     },
     {
       "id": "part of a word",
       "label": "Part of a word",
-      "previous": 200478,
+      "previous": 200469,
       "current": 202382,
       "changePercent": 0.95
     },
     {
       "id": "typo",
       "label": "Typo",
-      "previous": 250336,
+      "previous": 250324,
       "current": 251582,
       "changePercent": 0.5
     },
     {
       "id": "newest first",
       "label": "Newest first",
-      "previous": 621561,
-      "current": 617323,
-      "changePercent": -0.68
+      "previous": 621629,
+      "current": 652482,
+      "changePercent": 4.96
     },
     {
       "id": "with documents",
       "label": "With documents",
-      "previous": 485999,
+      "previous": 485984,
       "current": 482956,
-      "changePercent": -0.63
+      "changePercent": -0.62
     },
     {
       "id": "with highlights",
       "label": "With highlights",
-      "previous": 940349,
-      "current": 953851,
-      "changePercent": 1.44
+      "previous": 940397,
+      "current": 953858,
+      "changePercent": 1.43
     },
     {
       "id": "customer filter",
       "label": "Customer filter",
-      "previous": 129888,
+      "previous": 129891,
       "current": 130414,
       "changePercent": 0.4
     },
     {
       "id": "customer filter, most",
       "label": "Customer filter, most",
-      "previous": 140697,
+      "previous": 140689,
       "current": 141366,
       "changePercent": 0.48
     },
@@ -143,177 +138,37 @@
     {
       "id": "year",
       "label": "Year",
-      "previous": 85090,
+      "previous": 85091,
       "current": 72012,
       "changePercent": -15.37
     },
     {
       "id": "year, most",
       "label": "Year, most",
-      "previous": 97056,
+      "previous": 97058,
       "current": 84004,
       "changePercent": -13.45
     },
     {
       "id": "write",
       "label": "Write",
-      "previous": 709222302,
-      "current": 709335529,
-      "changePercent": 0.02
+      "previous": 709160322,
+      "current": 709403886,
+      "changePercent": 0.03
     },
     {
       "id": "merge",
       "label": "Merge",
-      "previous": 11518081262,
-      "current": 9635658353,
-      "changePercent": -16.34
-    }
-  ],
-  "timed": [
-    {
-      "id": "keyword_common_ms",
-      "label": "Common word",
-      "previousMs": 0.0012,
-      "currentMs": 0.0011
-    },
-    {
-      "id": "stemming_ms",
-      "label": "Word forms",
-      "previousMs": 0.0018,
-      "currentMs": 0.0017
-    },
-    {
-      "id": "boolean_or_ms",
-      "label": "Either word",
-      "previousMs": 0.0111,
-      "currentMs": 0.0113
-    },
-    {
-      "id": "phrase_ms",
-      "label": "Phrase",
-      "previousMs": 0.0146,
-      "currentMs": 0.0145
-    },
-    {
-      "id": "infix_admin_ms",
-      "label": "Part of a word",
-      "previousMs": 0.0023,
-      "currentMs": 0.0023
-    },
-    {
-      "id": "rare_term_ms",
-      "label": "Rare word",
-      "previousMs": 0.0011,
-      "currentMs": 0.0011
-    },
-    {
-      "id": "filtered_acl_ms",
-      "label": "Filtered, mean of 20 customers",
-      "previousMs": 0.0029,
-      "currentMs": 0.0027
-    },
-    {
-      "id": "filtered_acl_slowest_ms",
-      "label": "Filtered, slowest customer",
-      "previousMs": 0.0037,
-      "currentMs": 0.0039
-    },
-    {
-      "id": "fuzzy_typo_ms",
-      "label": "With a typo",
-      "previousMs": 0.0024,
-      "currentMs": 0.0026
-    },
-    {
-      "id": "snippet_ms",
-      "label": "With snippets",
-      "previousMs": 0.0371,
-      "currentMs": 0.0375
-    },
-    {
-      "id": "status_mean_ms",
-      "label": "Status filter, mean",
-      "previousMs": 0.0027,
-      "currentMs": 0.0027
-    },
-    {
-      "id": "status_and_year_mean_ms",
-      "label": "Status and year, mean",
-      "previousMs": 0.0027,
-      "currentMs": 0.0025
-    },
-    {
-      "id": "year_mean_ms",
-      "label": "Year filter, mean",
-      "previousMs": 0.0078,
-      "currentMs": 0.0076
-    }
-  ],
-  "memory": [
-    {
-      "id": "import",
-      "label": "Import",
-      "previousMiB": 152.6,
-      "currentMiB": 156.1,
-      "changePercent": 2.29
-    },
-    {
-      "id": "own fields",
-      "label": "Own fields",
-      "previousMiB": 128.5,
-      "currentMiB": 129.1,
-      "changePercent": 0.49
-    },
-    {
-      "id": "one ID",
-      "label": "One ID",
-      "previousMiB": 79.7,
-      "currentMiB": 81.1,
-      "changePercent": 1.66
-    },
-    {
-      "id": "one ID, own",
-      "label": "One ID, own",
-      "previousMiB": 62.8,
-      "currentMiB": 64.0,
-      "changePercent": 1.88
-    },
-    {
-      "id": "searches",
-      "label": "Searches",
-      "previousMiB": 58.9,
-      "currentMiB": 59.9,
-      "changePercent": 1.82
-    },
-    {
-      "id": "merge of all",
-      "label": "Merge of all",
-      "previousMiB": 120.5,
-      "currentMiB": 120.8,
-      "changePercent": 0.22
-    }
-  ],
-  "diskBuild": [
-    {
-      "id": "buildSec",
-      "label": "Time to build the index",
-      "unit": "s",
-      "previous": 0.072,
-      "current": 0.072
-    },
-    {
-      "id": "indexDiskMB",
-      "label": "Index on disk",
-      "unit": "MiB",
-      "previous": 8.84,
-      "current": 8.65
+      "previous": 11518223654,
+      "current": 9635568881,
+      "changePercent": -16.35
     }
   ],
   "currentOnly": [
     {
       "id": "group_by_ms",
       "label": "Grouped results (group_by)",
-      "currentMs": 0.8656,
+      "currentMs": 0.8639,
       "docs": 50000
     },
     {
@@ -331,13 +186,13 @@
     {
       "id": "id_filter_ms",
       "label": "Filter by document ID",
-      "currentMs": 0.0973,
+      "currentMs": 0.0933,
       "docs": 50000
     },
     {
       "id": "scored_ids_ms",
       "label": "Matching IDs with scores",
-      "currentMs": 0.6368,
+      "currentMs": 0.7151,
       "docs": 50000
     },
     {
@@ -349,7 +204,7 @@
     {
       "id": "cjk_inside_ms",
       "label": "CJK inside a compound (京タワー)",
-      "currentMs": 0.1361,
+      "currentMs": 0.1344,
       "docs": 20000
     }
   ]
