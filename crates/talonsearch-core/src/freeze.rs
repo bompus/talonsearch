@@ -171,6 +171,8 @@ struct Pair {
     /// The generation and log length of the private index.
     version: (u64, u64),
     manifest: Manifest,
+    /// Kept open, so that no other file can get its number.
+    _file: fs::File,
 }
 
 /// Reads which state of the private index belongs to `primary`, which is published in `root`. `None` while a
@@ -184,24 +186,24 @@ fn pair_of(root: &Path, private: &Path, primary: (u64, u64)) -> io::Result<Optio
     let Some(stamp) = crate::read_private_sync(private).filter(|s| s.primary == primary) else {
         return Ok(None);
     };
+    let file = crate::own_file::open_read_regular(&private.join("manifest.json"))?;
     let manifest = read_manifest(private)?;
     let Some(version) = published(private)? else { return Ok(None) };
-    // An older stamp does not name the state of the private index. Then nothing may have changed meanwhile.
-    let is_pair = stamp.companion.is_none_or(|c| c == version)
+    // A writer that opens an index with an older stamp, which does not name that state, writes a new one.
+    let is_pair = stamp.companion == Some(version)
         && published(root)? == Some(primary)
         && crate::read_private_sync(private) == Some(stamp);
-    let stamp = crate::PrivateStamp { companion: Some(version), ..stamp };
-    Ok(is_pair.then_some(Pair { stamp, version, manifest }))
+    Ok(is_pair.then_some(Pair { stamp, version, manifest, _file: file }))
 }
 
 /// `None` when the writer replaced the segments or the log meanwhile. `ahead` is what was published when the
-/// log was first seen to go on after that. `at` is the generation and log length to copy, when that is known.
+/// log was first seen to go on after that. `at` is the state to copy, when that is known.
 fn try_freeze(
     root: &Path,
     to: &Path,
     refusals: &mut Refusals,
     ahead: &mut Option<(u64, u64)>,
-    at: Option<(u64, u64)>,
+    at: Option<&Pair>,
 ) -> io::Result<Option<Frozen>> {
     // Kept open, so that no other file can get its number.
     let _manifest = crate::own_file::open_read_regular(&root.join("manifest.json"))?;
@@ -210,7 +212,13 @@ fn try_freeze(
     let read = read_manifest(root)?;
     let raw_manifest = &read.2;
     let manifest = EngineManifest::read(root, raw_manifest)?;
-    let before = if at.is_some() { at } else { published(root)? };
+    if at.is_some_and(|at| at.manifest != read) {
+        return Ok(None);
+    }
+    let before = match at {
+        Some(at) => Some(at.version),
+        None => published(root)?,
+    };
     // The rules of a live reader (`load_reader_snapshot`). Bytes past the published length can belong
     // to a write that is about to fail. The whole log is right when no writer is left, or when the
     // writer stands between a new manifest and publishing it, as long as neither changes meanwhile.
@@ -242,9 +250,10 @@ fn try_freeze(
     let priv_src = root.join("private");
     let has_companion = fs::symlink_metadata(&priv_src).is_ok_and(|m| m.is_dir())
         && priv_src.join("manifest.json").exists();
-    // With both states known before anything is copied, writes can go on during the copies.
+    // With both states known before anything is copied, writes can go on during the copies. Without a writer
+    // there are none, and the private index can have saved writes that were never published.
     let pair = match before {
-        Some(primary) if has_companion && length.is_some() => {
+        Some(primary) if has_companion && length.is_some() && EngineCore::has_writer(root)? => {
             let Some(pair) = pair_of(root, &priv_src, primary)? else { return Ok(None) };
             Some(pair)
         }
@@ -325,8 +334,7 @@ fn try_freeze(
         refuse_outdated(&priv_src, refusals)?;
         let priv_to = to.join("private");
         refusals.step(|| create_private_dir(&priv_to))?;
-        let Some(frozen) =
-            try_freeze(&priv_src, &priv_to, refusals, &mut None, Some(pair.version))?
+        let Some(frozen) = try_freeze(&priv_src, &priv_to, refusals, &mut None, Some(&pair))?
         else {
             return Ok(None);
         };
@@ -338,8 +346,8 @@ fn try_freeze(
             files.push(sync_rel);
         }
         files.sort_unstable();
-        // Another index, or a private index that was built again, can have the same numbers.
-        if read_manifest(root)? != read || read_manifest(&priv_src)? != pair.manifest {
+        // Another index can have the same numbers.
+        if read_manifest(root)? != read {
             return Ok(None);
         }
     } else if has_companion {
@@ -933,6 +941,85 @@ mod tests {
         let copy2 = dir.join("copy2");
         freeze(&copy, &copy2).unwrap();
         assert_eq!(crate::read_private_sync(&copy2.join("private")), Some(stamp));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// After a power loss the saved writes of the private index can be more than its `state.shm` says.
+    #[test]
+    fn a_copy_without_a_writer_has_every_saved_write_of_the_private_index() {
+        let dir = std::env::temp_dir().join(format!("talon_freeze_lost_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let root = dir.join("index");
+        let fields = serde_json::json!({ "fields": { "title": "title", "notes": "private" } });
+        let eng =
+            TalonEngine::create_empty(&root, serde_json::from_value(fields).unwrap()).unwrap();
+        let write = |word: &str| {
+            let doc = format!(r#"[{{"id":1,"title":"t","notes":"{word}"}}]"#);
+            eng.upsert_batch_live(eng.mapper().parse_docs(doc.as_bytes()).unwrap()).unwrap();
+        };
+        write("before");
+        let private = root.join("private");
+        let earlier = published(&private).unwrap().unwrap();
+        write("after");
+        drop(eng);
+        let stamp = crate::read_private_sync(&private).unwrap();
+        // An older stamp does not name the state of the private index.
+        for (companion, lost) in [(stamp.companion, false), (stamp.companion, true), (None, false)]
+        {
+            crate::write_private_sync(&private, crate::PrivateStamp { companion, ..stamp })
+                .unwrap();
+            let state = private.join("state.shm");
+            fs::remove_file(&state).unwrap();
+            if !lost {
+                drop(ShmWriter::open_or_create(&state, earlier.0, earlier.1).unwrap());
+            }
+            let to = dir.join("copy");
+            freeze(&root, &to).unwrap();
+            let copy = TalonEngine::open_read_only_live(&to).unwrap();
+            let mut req = parse_query("after", 1);
+            req.include_private = true;
+            let found = copy.search(&req).unwrap().total_hits;
+            assert_eq!(found, 1, "{companion:?}, lost: {lost}");
+            drop(copy);
+            remove_copy(&to).unwrap();
+            if lost {
+                drop(ShmWriter::open_or_create(&state, earlier.0, earlier.1).unwrap());
+            }
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// One that is built again begins with the same numbers, but with a shorter log.
+    #[test]
+    fn a_private_index_that_was_replaced_during_the_copy_is_a_change() {
+        let dir = std::env::temp_dir().join(format!("talon_freeze_swap_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let root = dir.join("index");
+        let fields = serde_json::json!({ "fields": { "title": "title", "notes": "private" } });
+        let eng =
+            TalonEngine::create_empty(&root, serde_json::from_value(fields).unwrap()).unwrap();
+        let private = root.join("private");
+        fs::create_dir(dir.join("empty")).unwrap();
+        for file in ["manifest.json", "schema.json", "l0.wal"] {
+            if private.join(file).exists() {
+                fs::copy(private.join(file), dir.join("empty").join(file)).unwrap();
+            }
+        }
+        let doc = br#"[{"id":1,"title":"t","notes":"secret"}]"#;
+        eng.upsert_batch_live(eng.mapper().parse_docs(doc).unwrap()).unwrap();
+        let pair = pair_of(&root, &private, published(&root).unwrap().unwrap()).unwrap().unwrap();
+        drop(eng);
+        let copy = |to: &str| {
+            fs::create_dir(dir.join(to)).unwrap();
+            let refusals = &mut Refusals::default();
+            try_freeze(&private, &dir.join(to), refusals, &mut None, Some(&pair))
+        };
+        assert_eq!(copy("one").unwrap().unwrap().documents, 1);
+        fs::rename(&private, dir.join("old")).unwrap();
+        fs::rename(dir.join("empty"), &private).unwrap();
+        assert!(copy("two").unwrap().is_none());
         fs::remove_dir_all(&dir).unwrap();
     }
 
