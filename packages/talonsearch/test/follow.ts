@@ -875,7 +875,7 @@ export function databaseSuite(
         // Its document goes, as it shows what the row had before.
         db.exec("UPDATE deals SET sold = 'never' WHERE id = 1");
         await until(p.log, async () => (await client.search("live", "lamp")).total_hits === 2);
-        expect(p.log()).toContain("row 1: column `sold` must be a date");
+        await p.says("row 1: column `sold` must be a date");
         await p.stop();
         p = startProgram("talonsearch", ["serve"], dir, db.url);
         await p.says("READY");
