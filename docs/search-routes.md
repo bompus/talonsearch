@@ -69,6 +69,12 @@ createTalonHandler(
 
 A field that `authorize` filters by cannot be counted, because a count leaves out the filter on its own field and would show what is hidden.
 
+## Marks and explanations
+
+With `highlight: true`, a title or snippet is ready for the HTML of your page: the text is escaped and only `<mark>` is HTML. So that it stays that way, a visitor who sends `highlight_pre`, `highlight_post` or `highlight_escape_html: false` gets `403`. Set `allowHighlightMarkup: true` if your own page sends them, and put the text into the page as text, not as HTML.
+
+`explain` shows how each hit got its score, and `include_docs` returns whole documents. Visitors get them with `allowExplain: true` and `allowIncludeDocs: true`.
+
 ## Private text fields
 
 Fields marked `private` or `private html` in the schema are never searched, completed, or returned by default, and visitors cannot pass `include_private` in query strings or POST bodies. To unlock them for privileged roles, return `{ filter: ..., include_private: true }` from `authorize`.

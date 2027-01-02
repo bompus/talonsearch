@@ -1,7 +1,15 @@
 /** Reads and checks what a caller sends to a search route: query parameters and JSON bodies. */
 import { lacksValue, noFilterValue } from "./batch.ts";
 import { closest } from "./options.ts";
-import type { AnyDoc, DefaultOperator, Facet, Filter, GroupBy, QueryKind } from "./types.ts";
+import type {
+  AnyDoc,
+  DefaultOperator,
+  Facet,
+  Filter,
+  GroupBy,
+  QueryKind,
+  SimpleSearchOptions,
+} from "./types.ts";
 
 export class BadRequestError extends Error {
   readonly code: string;
@@ -488,4 +496,32 @@ export async function readBoundedText(req: Request, maxBodyBytes: number): Promi
     off += c.byteLength;
   }
   return new TextDecoder().decode(merged);
+}
+
+/** An option that the caller sent and that the handler takes only when it is turned on. */
+export function disabledOption(
+  sent: SimpleSearchOptions,
+  includeDocs: boolean,
+  on: { allowIncludeDocs?: boolean; allowHighlightMarkup?: boolean; allowExplain?: boolean },
+): { code: string; error: string } | undefined {
+  const markup =
+    sent.highlight_pre !== undefined
+      ? "highlight_pre"
+      : sent.highlight_post !== undefined
+        ? "highlight_post"
+        : sent.highlight_escape_html === false && "highlight_escape_html=false";
+  const say = (what: string, code: string, option: string) => ({
+    code,
+    error: `${what} is disabled on this handler (opt in via ${option}: true)`,
+  });
+  if (includeDocs && on.allowIncludeDocs !== true) {
+    return say("include_docs", "include_docs_disabled", "allowIncludeDocs");
+  }
+  if (markup && on.allowHighlightMarkup !== true) {
+    return say(markup, "highlight_markup_disabled", "allowHighlightMarkup");
+  }
+  if (sent.explain && on.allowExplain !== true) {
+    return say("explain", "explain_disabled", "allowExplain");
+  }
+  return undefined;
 }

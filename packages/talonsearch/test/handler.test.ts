@@ -257,7 +257,34 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
     expect(withDocData.hits[0]?.doc?.id).toBe(1);
 
     // 9. GET parity for sort, custom snippet tags, and fail-closed POST types
-    const getExtended = await handler(
+    const marksHandler = createTalonHandler(index, {
+      allowHighlightMarkup: true,
+      allowExplain: true,
+      sortFields: ["id"],
+      authorize: () => ({ tenant_id: 7 }),
+    });
+    for (const [code, search, body] of [
+      ["highlight_markup_disabled", "highlight_pre=[[", { highlight_pre: "[[" }],
+      ["highlight_markup_disabled", "highlight_post=]]", { highlight_post: "" }],
+      ["highlight_markup_disabled", "highlight_escape_html=0", { highlight_escape_html: false }],
+      ["explain_disabled", "explain=true", { explain: true }],
+    ] as const) {
+      for (const send of [
+        () => new Request(`http://localhost/search?q=family&${search}`),
+        () => post({ q: "family", ...body }),
+        () => post({ query: { kind: "match_all" }, ...body }),
+      ]) {
+        const refused = await handler(send());
+        expect([refused.status, await refused.json()]).toEqual([
+          403,
+          expect.objectContaining({ code }),
+        ]);
+        expect((await marksHandler(send())).status).toBe(200);
+      }
+    }
+    const asBefore = { highlight: true, highlight_escape_html: true, explain: false };
+    expect((await handler(post({ q: "family", ...asBefore }))).status).toBe(200);
+    const getExtended = await marksHandler(
       new Request(
         "http://localhost/search?q=family&sort=-id&highlight=true&highlight_pre=[[&highlight_post=]]",
       ),
@@ -957,16 +984,19 @@ describe("talonsearch/handler (Fetch + Node adapters)", () => {
   test("sends highlight_escape_html only when it is given over GET and POST", async () => {
     const seen: Record<string, unknown>[] = [];
     const seenStructured: Record<string, unknown>[] = [];
-    const handler = createTalonHandler({
-      search(_q, opts) {
-        seen.push({ ...opts });
-        return { hits: [], total_hits: 0, total_hits_exact: true, took_ms: 0 };
+    const handler = createTalonHandler(
+      {
+        search(_q, opts) {
+          seen.push({ ...opts });
+          return { hits: [], total_hits: 0, total_hits_exact: true, took_ms: 0 };
+        },
+        searchStructured(req) {
+          seenStructured.push({ ...req });
+          return { hits: [], total_hits: 0, total_hits_exact: true, took_ms: 0 };
+        },
       },
-      searchStructured(req) {
-        seenStructured.push({ ...req });
-        return { hits: [], total_hits: 0, total_hits_exact: true, took_ms: 0 };
-      },
-    });
+      { allowHighlightMarkup: true },
+    );
     expect((await handler(new Request("http://localhost/search?q=mug"))).status).toBe(200);
     expect(
       (await handler(new Request("http://localhost/search?q=mug&highlight_escape_html=false")))

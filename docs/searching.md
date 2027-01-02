@@ -265,7 +265,7 @@ Pass either a field name shorthand (`"group_by": "page_url"`, which keeps 1 hit 
 - **`highlight_pre` and `highlight_post`** replace `<mark>` and `</mark>`. A title or snippet has at most 32 KiB of them, which ordinary marks never reach. What is found after that has no mark.
 - **Both are safe to put into the HTML of a page.** `&`, `<`, `>`, `"` and `'` of the document are written as `&amp;`, `&lt;` and so on, and `snippet_chars` counts each as one. Only the marks are HTML.
 - **`highlight_escape_html: false`** gives the text as it is, for a terminal or for a page that sets it as text. Do not put that into HTML.
-- **`highlight_pre` and `highlight_post` are never escaped.** When your server passes on the options that a visitor sends, leave these three out or set them yourself.
+- **`highlight_pre` and `highlight_post` are never escaped.** When your server passes on the options that a visitor sends, leave these three out or set them yourself. [`talonsearch/handler`](search-routes.md#marks-and-explanations) refuses them unless you allow them.
 - `*` and an empty search have neither.
 
 ## Why a search found nothing

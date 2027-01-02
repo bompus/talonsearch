@@ -52,7 +52,7 @@ The first release that you can install. If you built the code of the tag `v0.1.0
 - **In the browser:** `talonsearch/browser` runs the engine in a web page without a server, and the browser keeps the documents for the next visit. A page downloads 504 KiB for English documents, or 622 KiB for 28 languages and, with `cjk: true`, for searches inside Chinese, Japanese and Korean text.
 - **Ready-made files for the browser:** `talonsearch bundle` writes an index to one `.tsb` file, and `openBundle` searches it in a web page without building it again.
 - **For static sites:** `talonsearch index-site` makes an index of a folder of HTML and Markdown.
-- **On a web page with a server:** `talonsearch/handler` makes a search route, with an `authorize` function that adds each visitor's filters.
+- **On a web page with a server:** `talonsearch/handler` makes a search route, with an `authorize` function that adds each visitor's filters. A visitor cannot change the marks of a highlight or turn its escaping off unless you allow it.
 - **In an Android app:** a Kotlin package with the same calls, for phones with ARM64 or x86-64 from Android 7.0.
 - **As a server:** the same over HTTP, on TCP or a Unix socket, with `GET /health`, `GET /metrics` for Prometheus and `GET /slow` for slow searches. `docs/openapi.yaml` describes every route.
 - **Several indexes together:** `POST /search` and `POST /complete` search up to 64 indexes as if they were one. `POST /msearch` runs up to 128 searches in one request, each in an index of its own.

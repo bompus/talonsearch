@@ -36,6 +36,8 @@ const HANDLER = namesOf<TalonHandlerOptions>({
   maxBodyBytes: true,
   corsOrigin: true,
   allowIncludeDocs: true,
+  allowHighlightMarkup: true,
+  allowExplain: true,
 });
 const CLIENT = namesOf<HttpClientOptions>({
   baseUrl: true,

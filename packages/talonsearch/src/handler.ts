@@ -9,6 +9,7 @@ import {
   clampLimit,
   clampOffset,
   facetField,
+  disabledOption,
   filterFromParams,
   listParam,
   MAX_FILTER_BRANCHES,
@@ -94,6 +95,13 @@ export interface TalonHandlerOptions {
    * public search endpoints never accidentally expose full stored document bodies).
    */
   allowIncludeDocs?: boolean;
+  /**
+   * Allow callers to set `highlight_pre`, `highlight_post` and `highlight_escape_html: false` (default
+   * `false`). They decide what HTML a title or snippet has, so then your page must insert it as text.
+   */
+  allowHighlightMarkup?: boolean;
+  /** Allow callers to ask how each hit got its score with `explain` (default `false`). */
+  allowExplain?: boolean;
   /**
    * Server-side auth hook that keeps customers apart. Return a `Response` to reject (e.g. 401/403),
    * or return a filter / `{ filter, limit }` whose fields override any client-supplied values. Returning nothing, a field that is `undefined` or `null`, or one
@@ -519,7 +527,6 @@ export function createTalonHandler(
   const defaultLimit = clampLimit(options.defaultLimit ?? 20, 20, maxLimit);
   const maxBodyBytes = Math.max(1024, Math.floor(options.maxBodyBytes ?? 65_536));
   const corsOrigin = options.corsOrigin;
-  const allowIncludeDocs = options.allowIncludeDocs === true;
   const filterFields = new Set(options.filterFields);
   const facetFields = new Set(options.facetFields);
   const sortFields = new Set(options.sortFields);
@@ -717,16 +724,9 @@ export function createTalonHandler(
         }
       }
 
-      if (includeDocs && !allowIncludeDocs) {
-        return jsonResponse(
-          403,
-          {
-            ok: false,
-            code: "include_docs_disabled",
-            error: "include_docs is disabled on this handler (opt in via allowIncludeDocs: true)",
-          },
-          corsOrigin,
-        );
+      const disabled = disabledOption(shared, includeDocs, options);
+      if (disabled) {
+        return jsonResponse(403, { ok: false, ...disabled }, corsOrigin);
       }
 
       let includePrivate = false;
